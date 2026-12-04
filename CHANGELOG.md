@@ -35,6 +35,8 @@ This release adds isolated execution, a capability for running pure work on untr
 ### Changed
 
 - `jasil.testing.install_test_platform` selects `inline://` when `isolation.uri` is unset, unless the settings describe a multi-process deployment that enforces consistency. A host's tests then start no processes.
+- Refreshed the locked dependency graph, in all extras and groups, to the newest releases allowed by the supply-chain cooldown, uv included (0.13.10 in the lock; `required-version` already admits the newest 0.13 release). Raised every minimum to its locked version: `sqlalchemy` 2.1.9, `pydantic` 2.14.4, `redis` 8.2.0, `boto3` 1.44.12 and `fastapi` 0.165.0 among the runtime extras.
+- Updated the pinned GitHub Actions to their newest releases outside the cooldown: `astral-sh/setup-uv` 10.4.0, `github/codeql-action` 4.39.5 and `ossf/scorecard-action` 2.6.0. Every other action was already on its newest release.
 
 ## [0.25.0] - 2026-11-24
 

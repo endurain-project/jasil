@@ -219,7 +219,7 @@ class BoundedPool:
             self._pending -= 1
             self._changed.notify()
 
-    def _finished(self, job: str, future: Future[object]) -> None:
+    def _finished[T](self, job: str, future: Future[T]) -> None:
         """Give the job's slot back and log an exception that escaped it.
 
         Args:
