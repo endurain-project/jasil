@@ -24,6 +24,10 @@ class PoolFullError(RuntimeError):
     """A :class:`BoundedPool` already holds its limit of jobs; the job was not taken."""
 
 
+class _NotRunningError(Exception):
+    """The pool has no running threads and the job may not start them; the job was not taken."""
+
+
 class BoundedPool:
     """Thread pool that holds at most ``max_pending`` jobs, running and queued together.
 
@@ -66,7 +70,10 @@ class BoundedPool:
         self._prepare_context = prepare_context
         self._pending = 0
         self._executor: ThreadPoolExecutor | None = None
-        # Re-entrant (an RLock): submit_if_running takes a slot while it holds the condition.
+        # Executors a shutdown released whose threads may still run a job, for a later waited shutdown to join.
+        self._released: list[ThreadPoolExecutor] = []
+        # Holds ``workers`` across executors, so jobs on released threads and on new ones never exceed it together.
+        self._running = threading.BoundedSemaphore(workers)
         self._changed = threading.Condition()
 
     def has_capacity(self) -> bool:
@@ -124,7 +131,7 @@ class BoundedPool:
         Raises:
             PoolFullError: When the pool still holds ``max_pending`` jobs after the wait.
         """
-        return self._hand_over(self._take_slot(wait_seconds), run, *args, **kwargs)
+        return self._hand_over(wait_seconds, True, run, *args, **kwargs)
 
     def submit_if_running[**P, R](self, run: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> Future[R] | None:
         """Run a job on the pool's running threads, without starting them again after :meth:`shutdown`.
@@ -143,74 +150,96 @@ class BoundedPool:
         Raises:
             PoolFullError: When the pool holds ``max_pending`` jobs.
         """
-        with self._changed:
-            if self._executor is None:
-                return None
-            executor = self._take_slot(0)
-        return self._hand_over(executor, run, *args, **kwargs)
+        try:
+            return self._hand_over(0, False, run, *args, **kwargs)
+        except _NotRunningError:
+            return None
 
     def shutdown(self, *, wait: bool = False) -> None:
         """Stop accepting jobs on the current threads, cancel the queued ones and release the threads.
 
-        A later submit starts new threads; :meth:`submit_if_running` does not.
+        A later submit starts new threads; :meth:`submit_if_running` does not. Jobs still running on released
+        threads count against ``workers`` until they end.
 
         Args:
-            wait: Whether to wait for the jobs still running.
+            wait: Whether to wait for the jobs still running, those on threads an earlier shutdown released included.
         """
         with self._changed:
-            executor, self._executor = self._executor, None
-        if executor is not None:
+            if self._executor is not None:
+                self._released.append(self._executor)
+                self._executor = None
+            released = list(self._released)
+        for executor in released:
             executor.shutdown(wait=wait, cancel_futures=True)
+        if wait:
+            with self._changed:
+                self._released = [executor for executor in self._released if executor not in released]
 
     def _full(self) -> PoolFullError:
         """Build the error for a pool that holds its limit."""
         return PoolFullError(f"Too many {self.name} jobs in progress; try again shortly")
 
-    def _take_slot(self, wait_seconds: float) -> ThreadPoolExecutor:
-        """Take a slot for a job, starting the threads when none run.
+    def _hand_over[**P, R](
+        self, wait_seconds: float, start: bool, run: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
+    ) -> Future[R]:
+        """Take a slot and queue a job on it, under a prepared copy of the submitter's context.
+
+        The slot is taken and the job queued under the pool's lock, so a :meth:`shutdown` lands before or after the
+        whole hand-over, never between the slot and the queue. A job the executor queued and then failed on (it
+        could not start a thread) is given up: it holds no slot and its body never runs.
+
+        The caller gets the pool's own future, not the executor's, and the slot is given back when the job leaves
+        the executor's queue: run, skipped because its future was cancelled, or cancelled by :meth:`shutdown`. A job
+        cancelled while queued keeps its slot until then, so what the queue holds stays within ``max_pending``.
 
         Args:
             wait_seconds: How long to wait for a slot when the pool is full; ``0`` refuses at once.
-
-        Returns:
-            The executor the job is to run on.
-
-        Raises:
-            PoolFullError: When the pool still holds ``max_pending`` jobs after the wait.
-        """
-        with self._changed:
-            if not self._changed.wait_for(lambda: self._pending < self._max_pending, timeout=wait_seconds):
-                raise self._full()
-            self._pending += 1
-            executor = self._executor
-            if executor is None:
-                executor = self._executor = ThreadPoolExecutor(max_workers=self._workers, thread_name_prefix=self.name)
-            return executor
-
-    def _hand_over[**P, R](
-        self, executor: ThreadPoolExecutor, run: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
-    ) -> Future[R]:
-        """Queue a job that holds a slot on ``executor``, under a prepared copy of the submitter's context.
-
-        The slot is given back if the job never reaches the executor: ``prepare_context`` raised, or the executor
-        refused it.
+            start: Whether to start the threads when none run.
+            run: The job body.
+            *args: Arguments for the job body.
+            **kwargs: Keyword arguments for the job body.
 
         Returns:
             The job's future.
+
+        Raises:
+            PoolFullError: When the pool still holds ``max_pending`` jobs after the wait.
+            _NotRunningError: When no threads run and ``start`` is false; the job was not taken.
         """
-        try:
-            context = contextvars.copy_context()
-            if self._prepare_context is not None:
-                context.run(self._prepare_context)
+        label = getattr(run, "__name__", repr(run))
+        context = contextvars.copy_context()
+        if self._prepare_context is not None:
+            context.run(self._prepare_context)
+        future: Future[R] = Future()
+        handed_over = False
 
-            def job() -> R:
-                return context.run(run, *args, **kwargs)
+        def job() -> None:
+            # The submitter holds the lock until it knows whether the hand-over succeeded.
+            with self._changed:
+                if not handed_over:
+                    return
+            with self._running:
+                if not future.set_running_or_notify_cancel():
+                    return
+                try:
+                    result = context.run(run, *args, **kwargs)
+                except BaseException as error:  # the job's outcome, handed to its future as the executor would
+                    future.set_exception(error)
+                else:
+                    future.set_result(result)
 
-            future = executor.submit(job)
-        except BaseException:
-            self._release()
-            raise
-        future.add_done_callback(functools.partial(self._finished, getattr(run, "__name__", repr(run))))
+        with self._changed:
+            if not self._changed.wait_for(lambda: self._pending < self._max_pending, timeout=wait_seconds):
+                raise self._full()
+            executor = self._executor
+            if executor is None:
+                if not start:
+                    raise _NotRunningError
+                executor = self._executor = ThreadPoolExecutor(max_workers=self._workers, thread_name_prefix=self.name)
+            queued = executor.submit(job)
+            self._pending += 1
+            handed_over = True
+        queued.add_done_callback(functools.partial(self._finished, label, future))
         return future
 
     def _release(self) -> None:
@@ -219,14 +248,17 @@ class BoundedPool:
             self._pending -= 1
             self._changed.notify()
 
-    def _finished[T](self, job: str, future: Future[T]) -> None:
-        """Give the job's slot back and log an exception that escaped it.
+    def _finished[T](self, job: str, future: Future[T], queued: Future[None]) -> None:
+        """Give back the slot of a job that left the executor's queue, and log an exception that escaped it.
 
         Args:
             job: The job body's name, for the log line.
-            future: The finished job.
+            future: The job's future, as its submitter holds it.
+            queued: The executor's future for the job: done once the job left the queue.
         """
         self._release()
+        if queued.cancelled():  # shutdown cancelled it before it ran
+            future.cancel()
         if future.cancelled():
             return
         error = future.exception()

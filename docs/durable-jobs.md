@@ -751,17 +751,24 @@ future = imports.submit(import_activity, upload_id)
 | `submit_waiting(wait_seconds, run, ...)` | Wait up to `wait_seconds` for a slot, then raise `PoolFullError`. |
 | `submit_if_running(run, ...)` | Queue the job only while the threads are running, and return `None` after `shutdown()`. For a job that queues its own continuation, so the chain ends at shutdown. |
 | `has_capacity()` / `require_capacity()` | Advisory checks. Another thread may take the slot before you submit. |
-| `shutdown(*, wait=False)` | Stop taking jobs on the current threads, cancel the queued ones and release the threads. |
+| `shutdown(*, wait=False)` | Stop taking jobs on the current threads, cancel the queued ones and release the threads. With `wait=True`, wait for the jobs still running, including those on threads an earlier shutdown released. |
 
 - **Threads start on the first job**, and a submit after `shutdown()` starts them
   again. `submit_if_running` does not, so a chain ends at shutdown instead of
-  starting threads the interpreter would wait for at exit.
+  starting threads the interpreter would wait for at exit; it also returns `None`
+  when a shutdown lands while it prepares the job.
+- **`workers` holds across a restart.** A job still running on threads a
+  shutdown released counts against it, so a job on the new threads waits for a
+  free worker.
 - **Each job runs under a copy of the submitter's `contextvars` context**, so a
   correlation id or request id still reaches its logs. `prepare_context` runs
   inside that copy, on the submitting thread, before the job is queued. Clear
   there what belongs to the request and not to the job, such as the request an
   audit trail reads its actor from. The submitter's own context is untouched.
-- **A slot is released when a job ends**, however it ends. An exception that
+- **A slot is released when the job leaves the queue**: it ran, however it
+  ended, or it was cancelled. A job cancelled while queued keeps its slot until
+  a thread takes it off the queue, so the queue never holds more than
+  `max_pending` jobs. An exception that
   escapes a job is logged at ERROR with the pool's and the job's name, so nobody
   has to read the future.
 - `PoolFullError` is a `RuntimeError`. Map it to your own "service unavailable"

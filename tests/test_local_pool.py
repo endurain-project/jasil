@@ -83,12 +83,19 @@ class TestTheBound:
 
         assert result["job"].result(timeout=30) == "late"
 
-    def test_a_wait_that_ends_with_the_pool_still_full_is_refused(self, pool):
-        blocker = _fill(pool)
+    def test_a_wait_that_ends_with_the_pool_still_full_is_refused(self, pool, monkeypatch):
+        waited: list[float | None] = []
+
+        def wait_for(_predicate, timeout=None):
+            waited.append(timeout)
+            return False
+
+        monkeypatch.setattr(pool._changed, "wait_for", wait_for)
 
         with pytest.raises(PoolFullError):
-            pool.submit_waiting(0.01, lambda: None)
-        blocker.release.set()
+            pool.submit_waiting(7.5, lambda: None)
+        assert waited == [7.5]
+        assert pool._pending == 0
 
     def test_a_failing_job_frees_its_slot(self, pool):
         def boom() -> None:
@@ -102,11 +109,45 @@ class TestTheBound:
 
     def test_a_job_the_executor_refuses_frees_its_slot(self, pool, monkeypatch):
         pool.submit(lambda: None).result(timeout=30)
-        executor = pool._executor
-        monkeypatch.setattr(executor, "submit", _refuse)
+        _wait_until_idle(pool)
+        monkeypatch.setattr(pool._executor, "submit", _refuse)
 
         with pytest.raises(RuntimeError, match="refused"):
             pool.submit(lambda: None)
+
+        assert pool._pending == 0
+
+    def test_a_job_queued_by_a_submit_that_then_failed_never_runs(self, pool, monkeypatch):
+        """The executor can queue the job and then fail to start a thread for it: the job is refused, not run."""
+        pool.submit(lambda: None).result(timeout=30)
+        executor = pool._executor
+        submit = executor.submit
+
+        def queue_then_fail(job):
+            submit(job)
+            raise RuntimeError("can't start new thread")
+
+        ran = threading.Event()
+        monkeypatch.setattr(executor, "submit", queue_then_fail)
+        with pytest.raises(RuntimeError, match="new thread"):
+            pool.submit(ran.set)
+        monkeypatch.setattr(executor, "submit", submit)
+
+        # One worker runs the queue in order, so the refused job has been dequeued once this one ran.
+        pool.submit(lambda: None).result(timeout=30)
+        _wait_until_idle(pool)
+        assert not ran.is_set()
+
+    def test_a_job_whose_name_cannot_be_read_is_refused_before_it_is_queued(self, pool):
+        class Unnamed:
+            def __call__(self) -> None:
+                raise AssertionError("must not run")
+
+            def __repr__(self) -> str:
+                raise LookupError("no repr")
+
+        with pytest.raises(LookupError):
+            pool.submit(Unnamed())
 
         assert pool._pending == 0
 
@@ -121,6 +162,12 @@ class TestTheBound:
 
 def _refuse(*_args, **_kwargs):
     raise RuntimeError("refused")
+
+
+def _wait_until_idle(pool: BoundedPool) -> None:
+    """Wait until every job's slot is back: a future reports done before its callbacks have run."""
+    with pool._changed:
+        assert pool._changed.wait_for(lambda: pool._pending == 0, timeout=30)
 
 
 class TestTheThreads:
@@ -147,6 +194,19 @@ class TestTheThreads:
         assert queued.cancelled()
         assert pool.has_capacity()
 
+    def test_a_cancelled_job_holds_its_slot_until_it_leaves_the_queue(self, pool):
+        blocker, ran = _Blocker(), threading.Event()
+        pool.submit(blocker)
+        blocker.started.wait(timeout=30)
+        queued = pool.submit(ran.set)
+
+        assert queued.cancel()
+        assert not pool.has_capacity()
+
+        blocker.release.set()
+        _wait_until_idle(pool)
+        assert not ran.is_set()
+
     def test_shutting_down_a_pool_that_never_ran_is_a_no_op(self):
         BoundedPool("idle", workers=1, max_pending=1).shutdown()
 
@@ -163,6 +223,56 @@ class TestTheThreads:
         assert pool.submit_if_running(lambda: "late") is None
         assert pool.has_capacity()
         assert pool._executor is None
+
+    def test_submit_if_running_declines_when_a_shutdown_lands_while_it_prepares_the_job(self, pool):
+        pool.submit(lambda: None).result(timeout=30)
+        _wait_until_idle(pool)
+        pool._prepare_context = lambda: pool.shutdown(wait=True)
+
+        assert pool.submit_if_running(lambda: "late") is None
+        assert pool._pending == 0
+
+    def test_the_worker_limit_holds_across_a_restart(self, pool):
+        blocker, running = _Blocker(), threading.Event()
+
+        def first() -> None:
+            running.set()
+            blocker()
+            running.clear()
+
+        pool.submit(first)
+        blocker.started.wait(timeout=30)
+        pool.shutdown()
+        overlapped = pool.submit(running.is_set)
+        blocker.release.set()
+
+        assert overlapped.result(timeout=30) is False
+
+    def test_a_waited_shutdown_also_waits_for_threads_an_earlier_shutdown_released(self, pool, monkeypatch):
+        blocker, threads = _Blocker(), []
+
+        def job() -> None:
+            threads.append(threading.current_thread())
+            blocker()
+
+        pool.submit(job)
+        blocker.started.wait(timeout=30)
+        released = pool._executor
+        shutdown = released.shutdown
+
+        def release_then_shut_down(*, wait: bool, cancel_futures: bool) -> None:
+            if wait:
+                blocker.release.set()
+            shutdown(wait=wait, cancel_futures=cancel_futures)
+
+        monkeypatch.setattr(released, "shutdown", release_then_shut_down)
+        try:
+            pool.shutdown()
+            pool.shutdown(wait=True)
+
+            assert not threads[0].is_alive()
+        finally:
+            blocker.release.set()
 
     def test_submit_if_running_refuses_a_full_pool(self, pool):
         blocker = _fill(pool)
