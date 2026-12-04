@@ -1023,6 +1023,161 @@ In a test, `jasil.testing.capture_hints(platform)` returns a list that collects
 every hint published afterwards as `(key, hint)`. It needs the in-process backend and raises `TypeError`
 otherwise.
 
+## IsolationProvider
+
+Runs one call away from the caller's process, with a hard timeout and a memory
+limit. It is for pure work on untrusted input, such as parsing an uploaded file,
+that may loop forever, exhaust memory, hold the GIL or crash. Python cannot kill
+a thread, but it can kill a process.
+
+```python
+from myapp.parsing import parse_activity  # a module-level function
+
+summary = platform.isolation.run(parse_activity, path, sport, timeout=120.0, memory_limit=2 * 1024**3)
+```
+
+`run(target, /, *args, timeout, memory_limit=None)` returns what `target`
+returned, re-raises what it raised, or raises one of these, all subclasses of
+`IsolationError` (a `RuntimeError`):
+
+| Error | When |
+|---|---|
+| `IsolationTimeoutError` | The call ran past `timeout`. Its process was killed and reaped. |
+| `IsolationMemoryError` | The call ran out of memory: it hit `memory_limit`, or the machine had none left. |
+| `IsolationCrashedError` | The call ended without delivering a result or an exception. The process exited (`exitcode`) or was killed by a signal (`signal`), or the result or exception could not be pickled. |
+
+The contract is the same for every backend, so a caller does not change when
+the backend does:
+
+- `target` is a **module-level callable**, and every argument and the result are
+  **picklable**: `process://` passes them by value, so neither side may rely on
+  sharing an object with the other. Only positional arguments are passed.
+- An exception the target raises reaches the caller with its **type and
+  message**, and the child's traceback as an exception note. It is pickled too:
+  one that cannot be pickled or rebuilt is an `IsolationCrashedError`.
+- `timeout` is wall-clock seconds, the child's start included, and is required.
+  `memory_limit` is in bytes; `None` sets no limit.
+- The call is **synchronous** and blocks the calling thread. There is no pool
+  and no added concurrency, so the caller's own threads bound how many calls
+  run at once.
+
+| Backend | URI | Notes |
+|---|---|---|
+| `ProcessIsolation` | `process://` | One child process per call, killed at the timeout. The default in every profile. |
+| `InlineIsolation` | `inline://` | Runs the call in the calling thread with no timeout, no memory limit and no isolation. For development and tests; refused in a multi-process deployment. |
+
+### How `process://` runs a call
+
+- **One child per call**, started from the caller's thread and reaped before
+  `run` returns, so no zombie is left. It is a daemon, so the parent ends it
+  when the parent exits normally.
+- **The threaded parent is never forked.** On POSIX the child comes from an
+  explicit `forkserver` context: a fresh, single-threaded interpreter that forks
+  each child. It is the default start method only from Python 3.14. Where there
+  is no fork server (Windows), `spawn` starts each child from scratch.
+- **Waiting does not hold the GIL.** The caller blocks on the child's pipe and
+  its exit sentinel, so the parent's other threads keep running.
+- **At the timeout only that child is killed**, with `SIGKILL`, and other calls
+  in flight are untouched. A child that has sent its result but has not exited
+  by the deadline is killed too, and the caller still gets the result.
+- **Not killed:** processes the target starts itself. Daemon children cannot
+  start `multiprocessing` children. A parent killed with `SIGKILL` cannot end its
+  children, so a call in flight then runs until it finishes on its own.
+
+### Preloading modules
+
+Each child imports what its target needs. A child forked from a fork server
+that has already imported those modules skips that cost. List them in
+`isolation.preload`:
+
+```python
+import jasil.settings as jasil_settings
+
+jasil_settings.configure(
+    jasil_settings.JasilSettings(
+        isolation=jasil_settings.IsolationSettings(preload=("numpy", "myapp.parsing")),
+    )
+)
+```
+
+Time to start a child, run a target that imports numpy, fitdecode and
+defusedxml, and get its answer (median of 30, Python 3.15 on an 8-core aarch64
+Linux machine):
+
+| Start method | Per call |
+|---|---|
+| fork server, modules preloaded | 7 ms |
+| fork server, nothing preloaded | 41 ms |
+| `spawn` | 80 ms |
+
+`build_platform` hands the preload to the fork server, and the fork server
+starts on the first isolated call. Building the platform at startup is therefore
+the hook: no other call is needed. The fork server is **process-wide** and reads
+the preload only when it starts, so the first platform built in a process sets
+it. A preload set after the fork server is running, or under `spawn`, has no
+effect.
+
+Every child is forked from the fork server, so a module that **starts threads
+when imported** belongs in the preload only if it handles a fork. numpy does:
+OpenBLAS starts one thread per core at import and registers fork handlers that
+start them again in the child. Linear algebra in children forked from a fork
+server that preloaded numpy was checked to work. A module that does not handle
+a fork can deadlock its children; leave it out and let each child import it.
+
+### Memory limits
+
+On Linux, `process://` caps the child's data segment with `RLIMIT_DATA` before
+the target runs. It sets the soft and the hard limit, so the target cannot raise
+it back. Since Linux 4.7 that limit counts every private writable mapping, so an
+allocation past it fails with `MemoryError`, whether it goes through `malloc` or
+`mmap`, numpy's included.
+
+`RLIMIT_AS` is not used because it charges memory the child never uses. What
+each one counted for the same child (`VmSize` and `VmData` in
+`/proc/self/status`):
+
+| Memory added to the child | `RLIMIT_AS` | `RLIMIT_DATA` |
+|---|---|---|
+| 8 threads (glibc reserves 64 MiB of address space per thread arena) | +577 MiB | +97 MiB |
+| A 1 GiB file mapped read-only | +1024 MiB | 0 |
+| `import numpy`, 8 OpenBLAS threads | +352 MiB | +320 MiB |
+| `import numpy`, `OPENBLAS_NUM_THREADS=1` | +72 MiB | +40 MiB |
+
+Both refuse an oversized numpy array at the same size. Only `RLIMIT_AS` also
+refuses work over reserved address space and file mappings.
+
+Keep three things in mind when sizing the limit:
+
+- **It covers the whole child**: the interpreter, the preloaded modules and their
+  buffers, not only the target's own data. OpenBLAS allocates a buffer per core
+  when numpy is imported. Set `OPENBLAS_NUM_THREADS=1` in the host's environment
+  when the target needs no parallel linear algebra.
+- **It is not resident memory.** Memory that is reserved writable but never
+  touched counts, and Linux has no limit on resident memory a process can set
+  on itself.
+- **Not every allocation failure is a `MemoryError`.** Native code that does not
+  check `malloc` may crash instead, which is an `IsolationCrashedError` carrying
+  `SIGSEGV` or `SIGABRT`. The kernel's OOM killer, or a container's memory
+  limit, ends the child with `SIGKILL`, which is a crash too.
+
+No other platform has a process limit that holds for `mmap`, so outside Linux
+`memory_limit` is checked and then **not applied**. Only the timeout is
+enforced, and `ProcessIsolation` logs a WARNING when it is built.
+
+### `inline://`
+
+The call runs in the caller's thread: no timeout, no memory limit, and a crash
+takes the caller's process with it. It still checks the rest of the contract.
+The target and its arguments are pickled before the call and the result after
+it, so a lambda or an unpicklable result fails in a test, not first in
+production. An exception that could not be pickled is an
+`IsolationCrashedError`. The pickling is only a check, so the target gets the
+caller's own objects: code that mutates an argument works here and not on
+`process://`. A `MemoryError` is the process's own and propagates as itself.
+
+`jasil.testing.install_test_platform` selects `inline://` when `isolation.uri`
+is unset, so a host's tests start no processes.
+
 ## Writing your own backend
 
 A backend is any object satisfying the protocol. The provider protocols are

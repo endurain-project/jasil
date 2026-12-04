@@ -62,6 +62,14 @@ version 1 (`{"v": 1, "user_id", "hint"}`, its `user_id` delivered as the key
 `str(user_id)`). The default 4096-byte cap may grow
 but will not shrink within a minor series.
 
+`IsolationProvider.run` and its contract are covered: a module-level target and
+picklable arguments and result, passed by value by a backend that isolates; the target's own exception
+re-raised with its type and message; `IsolationTimeoutError`,
+`IsolationMemoryError` and `IsolationCrashedError` (with `exitcode` and `signal`)
+as the backend's own failures, all subclasses of `IsolationError`; a
+synchronous call with no added concurrency. Which limit enforces `memory_limit`
+on `process://`, and on which platforms, is documented, not frozen.
+
 Adding a method to a protocol is **breaking** — every host-supplied backend would
 have to implement it. Adding an optional keyword argument with a default is not.
 
@@ -104,7 +112,7 @@ Removing a column is a major change. Adding a nullable one is not.
 
 `StateBackendUnavailableError`, `StorageBackendUnavailableError`,
 `StorageKeyConflictError`, `StorageSizeLimitError`, `StorageUploadSessionError`,
-`UnsupportedEventVersionError`, `UnknownAuditActionError`, `AuditDetailsError`, `AuditSinkConflictError`, and `CapabilityDisabledError` — what raises them and what they inherit from — and the `transient` keyword and attribute of `StorageBackendUnavailableError`.
+`UnsupportedEventVersionError`, `UnknownAuditActionError`, `AuditDetailsError`, `AuditSinkConflictError`, `CapabilityDisabledError`, `IsolationError`, `IsolationTimeoutError`, `IsolationMemoryError` and `IsolationCrashedError` — what raises them and what they inherit from — the `transient` keyword and attribute of `StorageBackendUnavailableError`, and the `exitcode` and `signal` attributes of `IsolationCrashedError`.
 
 ## Not covered
 
@@ -158,7 +166,7 @@ wiring and tests:
 ### Backend classes
 
 The classes in the `jasil.backends` modules (`MemoryState`, `RedisState`,
-`LocalStorage`, `S3Storage`, `SmtpMail` and the rest; none is exported from the
+`LocalStorage`, `S3Storage`, `SmtpMail`, `ProcessIsolation`, `InlineIsolation` and the rest; none is exported from the
 package itself), with their constructors and any method
 beyond the protocol they implement. A backend is chosen by its URI scheme, which
 is covered, and used through its provider protocol, which is covered too. The two

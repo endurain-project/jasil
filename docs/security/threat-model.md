@@ -241,6 +241,11 @@ never interpolated from input.
   cannot abort unrelated multipart operations. Configure an S3
   incomplete-multipart lifecycle rule as a final safety net for a process death
   between native upload creation and manifest persistence.
+- Work on untrusted input that a host runs through `platform.isolation`
+  (`process://`) is bounded by a wall-clock timeout, after which its child process
+  is killed, and on Linux by a memory limit. A crash ends only the child. The
+  host chooses the limits and runs the call; JASIL bounds nothing the host runs
+  directly. See [IsolationProvider](../providers-and-backends.md#isolationprovider).
 
 What is **not** bounded: event `payload` and `metadata` size. A producer can
 write an arbitrarily large payload into the outbox. JASIL also does not limit

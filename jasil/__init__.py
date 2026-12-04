@@ -10,6 +10,8 @@ Public (pure) surface — safe to import anywhere; pulls in no backends:
         - ``MailProvider`` / ``MailMessage`` and its ``MailError`` family.
         - ``CapabilityDisabledError`` - using a capability disabled with ``none://``.
         - ``RealtimeProvider`` - cross-process, best-effort keyed hints.
+        - ``IsolationProvider`` and its ``IsolationError`` family - a call run
+            away from the caller's process, with a timeout and a memory limit.
 
 The composition root (``Platform`` / ``build_platform``) lives in
 ``jasil.container`` and is imported explicitly where the platform is
@@ -26,6 +28,11 @@ from jasil.providers import (
     CapabilityDisabledError,
     ClockProvider,
     EventBusProvider,
+    IsolationCrashedError,
+    IsolationError,
+    IsolationMemoryError,
+    IsolationProvider,
+    IsolationTimeoutError,
     LockProvider,
     MailError,
     MailFailure,
@@ -69,6 +76,11 @@ __all__ = [
     "DeploymentProfile",
     "Event",
     "EventBusProvider",
+    "IsolationCrashedError",
+    "IsolationError",
+    "IsolationMemoryError",
+    "IsolationProvider",
+    "IsolationTimeoutError",
     "JobWorkerMode",
     "LockProvider",
     "MailError",

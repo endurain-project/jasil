@@ -19,6 +19,8 @@ from jasil.backends.events_inprocess import InProcessEventBus
 from jasil.backends.events_none import NullEventBus
 from jasil.backends.events_redis import RedisStreamEventBus
 from jasil.backends.geocoding_http import HttpGeocoding, NullGeocoding
+from jasil.backends.isolation_inline import InlineIsolation
+from jasil.backends.isolation_process import ProcessIsolation
 from jasil.backends.lock_noop import NoopLock
 from jasil.backends.lock_pg import PgAdvisoryLock
 from jasil.backends.mail_memory import MemoryMail, NullMail
@@ -339,6 +341,57 @@ class TestGeocodingResolution:
         provider = _geocoding(_settings(geocoding=settings.GeocodingSettings(uri="photon://p.test", rate_limit=0)))
 
         assert provider._min_interval == 0
+
+
+class TestIsolationResolution:
+    def test_an_unset_uri_selects_a_child_process(self):
+        assert isinstance(container._build_isolation(_settings()), ProcessIsolation)
+
+    def test_process_uri_selects_a_child_process(self):
+        isolation = container._build_isolation(_settings(isolation=settings.IsolationSettings(uri="process://")))
+
+        assert isinstance(isolation, ProcessIsolation)
+
+    def test_inline_uri_selects_the_in_thread_backend(self, caplog):
+        with caplog.at_level(logging.WARNING, logger=container.__name__):
+            isolation = container._build_isolation(_settings(isolation=settings.IsolationSettings(uri="inline://")))
+
+        assert isinstance(isolation, InlineIsolation)
+        assert "inline://" in caplog.text
+
+    def test_the_preload_reaches_the_fork_server(self, monkeypatch):
+        handed: list[tuple[str, ...]] = []
+        monkeypatch.setattr(container, "ProcessIsolation", lambda *, preload: handed.append(preload))
+
+        container._build_isolation(_settings(isolation=settings.IsolationSettings(preload=("json",))))
+
+        assert handed == [("json",)]
+
+    def test_an_unknown_scheme_is_refused(self):
+        with pytest.raises(ValueError, match=r"Unsupported isolation\.uri scheme: 'sandbox'"):
+            container._build_isolation(_settings(isolation=settings.IsolationSettings(uri="sandbox://fleet")))
+
+    @pytest.mark.parametrize("uri", ["process://host", "inline://x"])
+    def test_a_uri_with_more_than_a_scheme_is_refused(self, uri):
+        with pytest.raises(ValueError, match=r"isolation\.uri takes no host or path"):
+            container._build_isolation(_settings(isolation=settings.IsolationSettings(uri=uri)))
+
+    def test_a_local_platform_carries_a_child_process_backend(self, tmp_path):
+        platform = container.build_platform(_settings(data_dir=str(tmp_path)))
+
+        assert isinstance(platform.isolation, ProcessIsolation)
+
+    def test_a_hand_built_platform_runs_inline(self):
+        platform = container.Platform(
+            profile=DeploymentProfile.LOCAL,
+            state=MemoryState(SystemClock()),
+            storage=NullStorage(),
+            events=NullEventBus(),
+            lock=NoopLock(),
+            clock=SystemClock(),
+        )
+
+        assert isinstance(platform.isolation, InlineIsolation)
 
 
 class TestRealtimeResolution:

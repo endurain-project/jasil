@@ -8,6 +8,29 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-04
+
+This release adds isolated execution, a capability for running pure work on untrusted input away from the caller's process. Nothing existing changes: a platform built from the same settings gains `Platform.isolation` on `process://`, and no extra is needed.
+
+### Added
+
+- **`IsolationProvider`, a new capability on `Platform.isolation`.** `run(target, /, *args, timeout, memory_limit=None)` calls a module-level `target` with picklable arguments away from the caller's process and returns its picklable result. See [IsolationProvider](docs/providers-and-backends.md#isolationprovider).
+  - An exception the target raises reaches the caller with its type and message, and the child's traceback as an exception note.
+  - The backend's own failures are `IsolationTimeoutError`, `IsolationMemoryError` and `IsolationCrashedError` (with `exitcode` and `signal`), all subclasses of `IsolationError` (a `RuntimeError`). They are exported from `jasil`.
+- **`process://`**, the default in every profile, runs each call in its own daemon child process, started from the caller's thread.
+  - The child comes from an explicit `forkserver` context on POSIX, or from `spawn` where there is no fork server. The threaded parent is never forked.
+  - At the timeout only that child is killed, and it is always reaped. While the caller waits, the GIL is free for the parent's other threads.
+  - On Linux the child caps its memory with `RLIMIT_DATA` before the target runs. `RLIMIT_AS` was measured and rejected: it also charges reserved thread arenas and read-only file mappings. Outside Linux `memory_limit` is not applied, and the backend logs a WARNING when built.
+- **`inline://`** runs the call in the calling thread with no timeout, memory limit or isolation, for development and tests. It still refuses a call, result or exception that could not be pickled, as `process://` would.
+- **`IsolationSettings`** (`JasilSettings.isolation`):
+  - `uri`: `process://` or `inline://`. Unset, it resolves to `process://` (`JasilSettings.resolved_isolation_uri`).
+  - `preload`: modules the fork server imports once, so each child starts with them loaded. Measured on Python 3.15, a child that imports numpy, fitdecode and defusedxml starts in 7 ms with them preloaded, against 41 ms without and 80 ms under `spawn`. `build_platform` hands the preload to the fork server, which starts on the first isolated call. See [Preloading modules](docs/providers-and-backends.md#preloading-modules).
+- **A seventh deployment-consistency rule**, `jasil.capabilities.check_isolation_consistency`: `inline://` is refused in a multi-process deployment. The startup report has an `isolation` row.
+
+### Changed
+
+- `jasil.testing.install_test_platform` selects `inline://` when `isolation.uri` is unset, unless the settings describe a multi-process deployment that enforces consistency. A host's tests then start no processes.
+
 ## [0.25.0] - 2026-11-24
 
 **Breaking for a host that implements `ClockProvider` itself**: the protocol has a new method, `sleep`. Under `jasil.testing.install_test_platform`, `memory://` state now stands still until the test advances the clock; see **Upgrading**.

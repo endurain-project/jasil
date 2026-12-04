@@ -117,6 +117,16 @@ class TestCapabilityUriResolution:
 
         assert resolved.resolved_realtime_uri == "redis://hints:6379"
 
+    @pytest.mark.parametrize("profile", list(DeploymentProfile))
+    def test_isolation_defaults_to_a_child_process_in_every_profile(self, profile):
+        """A child process needs no host to point at, so no profile has to refuse to guess."""
+        assert settings.JasilSettings(profile=profile).resolved_isolation_uri == "process://"
+
+    def test_an_explicit_isolation_uri_wins(self):
+        resolved = settings.JasilSettings(isolation=settings.IsolationSettings(uri="inline://"))
+
+        assert resolved.resolved_isolation_uri == "inline://"
+
 
 class TestProfileValues:
     """Every rule compares by identity, so a plain string must not slip through as a profile nobody matches."""
