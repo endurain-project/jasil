@@ -37,6 +37,7 @@ modules:
 | `jasil.deps` | `get_platform`, `get_state`, `get_storage`, `get_events`, `get_lock`, `get_clock`, `get_mail`, `get_realtime`, `get_geocoding`, and the order they resolve a platform in. |
 | `jasil.jobs.service` | `start_job_worker`, `run_job_worker`, `stop_job_worker`, `schedule_job_maintenance`, `build_runner`. |
 | `jasil.retention` | `prune_expired_records`, `schedule_retention_maintenance`. |
+| `jasil.local_pool` | `BoundedPool` (its constructor, `name`, `has_capacity`, `require_capacity`, `submit`, `submit_waiting`, `submit_if_running`, `shutdown`, the bound counting running and queued jobs together, the submitter's context with `prepare_context` applied, and an escaped exception logged rather than raised) and `PoolFullError`. |
 | `jasil.audit` | Every name in its `__all__` except `reset`: the catalog (`AuditAction`, `AuditCatalog`, `Category`, `Severity`, `Outcome`, `get_catalog`, the built-in actions and their details models), the context (`AuditContext`, `ActorType`, `Source`, `set_context`, `get_context`, `audit_context`, `configure_provider`, `reset_context`), the write paths (`stage`, `stage_many`, `record_detached`, `AuditRecord`, `get_audit_health`, `ensure_instance_id`), the query surface (`list_entries`, `get_entry`, `summary`, `list_catalog`, `verify_checkpoints` and the schemas they return), maintenance (`run_audit_maintenance`, `schedule_audit_maintenance`, `sync_catalog`, `configure_retention_source`, `AuditRetention`) and the SQL helpers (`grants_sql`, `retention_floor_sql`). The underscore modules (`jasil.audit._postgres`) are private. A host's architecture test should treat `jasil.audit` as public surface. |
 | `jasil.jobs` | `lease_lost`, `DeferJob`, `ContinueJob`. |
 | `jasil.jobs.registry` | `JobHandlerRegistry` (including its queue registration contract and the `on_dead_letter` callback contract: at-least-once within 10 deliveries and a 7-day window, delivered by the scheduled sweep, idempotent), `DeadLetterCallback`, `DEFAULT_QUEUE`, `MAX_QUEUE_NAME_LENGTH`, `MAX_SUBSCRIBER_ID_LENGTH`, `validate_queue_name`, and the process-wide `registry`. |
@@ -112,7 +113,7 @@ Removing a column is a major change. Adding a nullable one is not.
 
 `StateBackendUnavailableError`, `StorageBackendUnavailableError`,
 `StorageKeyConflictError`, `StorageSizeLimitError`, `StorageUploadSessionError`,
-`UnsupportedEventVersionError`, `UnknownAuditActionError`, `AuditDetailsError`, `AuditSinkConflictError`, `CapabilityDisabledError`, `IsolationError`, `IsolationTimeoutError`, `IsolationMemoryError` and `IsolationCrashedError` — what raises them and what they inherit from — the `transient` keyword and attribute of `StorageBackendUnavailableError`, and the `exitcode` and `signal` attributes of `IsolationCrashedError`.
+`UnsupportedEventVersionError`, `UnknownAuditActionError`, `AuditDetailsError`, `AuditSinkConflictError`, `CapabilityDisabledError`, `IsolationError`, `IsolationTimeoutError`, `IsolationMemoryError`, `IsolationCrashedError` and `PoolFullError` — what raises them and what they inherit from — the `transient` keyword and attribute of `StorageBackendUnavailableError`, and the `exitcode` and `signal` attributes of `IsolationCrashedError`.
 
 ## Not covered
 

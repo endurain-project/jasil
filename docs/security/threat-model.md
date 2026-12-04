@@ -246,6 +246,8 @@ never interpolated from input.
   is killed, and on Linux by a memory limit. A crash ends only the child. The
   host chooses the limits and runs the call; JASIL bounds nothing the host runs
   directly. See [IsolationProvider](../providers-and-backends.md#isolationprovider).
+- `jasil.local_pool.BoundedPool` caps the background jobs a process holds and
+  refuses past the cap, so a burst of uploads cannot queue work without limit.
 
 What is **not** bounded: event `payload` and `metadata` size. A producer can
 write an arbitrarily large payload into the outbox. JASIL also does not limit

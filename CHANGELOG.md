@@ -10,7 +10,7 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [0.26.0] - 2026-12-04
 
-This release adds isolated execution, a capability for running pure work on untrusted input away from the caller's process. Nothing existing changes: a platform built from the same settings gains `Platform.isolation` on `process://`, and no extra is needed.
+This release adds isolated execution, a capability for running pure work on untrusted input away from the caller's process, and moves a bounded in-process thread pool into JASIL. Nothing existing changes: a platform built from the same settings gains `Platform.isolation` on `process://`, and no extra is needed.
 
 ### Added
 
@@ -26,6 +26,11 @@ This release adds isolated execution, a capability for running pure work on untr
   - `uri`: `process://` or `inline://`. Unset, it resolves to `process://` (`JasilSettings.resolved_isolation_uri`).
   - `preload`: modules the fork server imports once, so each child starts with them loaded. Measured on Python 3.15, a child that imports numpy, fitdecode and defusedxml starts in 7 ms with them preloaded, against 41 ms without and 80 ms under `spawn`. `build_platform` hands the preload to the fork server, which starts on the first isolated call. See [Preloading modules](docs/providers-and-backends.md#preloading-modules).
 - **A seventh deployment-consistency rule**, `jasil.capabilities.check_isolation_consistency`: `inline://` is refused in a multi-process deployment. The startup report has an `isolation` row.
+- **`jasil.local_pool.BoundedPool`** (with **`PoolFullError`**), a thread pool for background work without durable jobs. It holds at most `max_pending` jobs, running and queued together, and refuses one past that. See [Background work without durable jobs](docs/durable-jobs.md#background-work-without-durable-jobs).
+  - Its threads start lazily, and start again after `shutdown()`.
+  - Each job runs under a copy of the submitter's `contextvars` context, which an optional `prepare_context` hook adjusts first.
+  - An exception that escapes a job is logged at ERROR with the pool's and the job's name.
+  - Moved from Endurain. `PoolFullError` is a `RuntimeError` here; the host maps it to its own 503.
 
 ### Changed
 
