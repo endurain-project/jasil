@@ -56,6 +56,7 @@ fields.
 | `storage` | `StorageSettings()` | Options of the `local://` storage backend. |
 | `mail` | `MailSettings()` | Outbound mail backend. |
 | `network` | `NetworkSettings()` | Outbound egress. |
+| `isolation` | `IsolationSettings()` | [Isolated execution](providers-and-backends.md#isolationprovider). |
 
 ### `JobSettings`
 
@@ -156,6 +157,13 @@ that one case does need a working DNS resolver to boot.
 |---|---|---|
 | `ssrf_allowed_hosts` | `()` | Hostnames and CIDRs exempt from the SSRF address denylist. |
 
+### `IsolationSettings`
+
+| Field | Default | Meaning |
+|---|---|---|
+| `uri` | `None` | `process://` runs each call in a child process killed at its timeout; `inline://` runs it in the calling thread with no timeout or memory limit, for development and tests. Unset resolves to `process://` in every profile (`JasilSettings.resolved_isolation_uri`). The scheme alone: `process://host` is refused. `inline://` is refused in a multi-process deployment. |
+| `preload` | `()` | Modules the `process://` fork server imports once when it starts, so each child starts with them loaded. See [Preloading modules](providers-and-backends.md#preloading-modules). |
+
 ## Capability URIs
 
 Each capability resolves its backend by URI scheme, independently of the profile:
@@ -167,6 +175,7 @@ Each capability resolves its backend by URI scheme, independently of the profile
 | `events_uri` | `memory://`, `redis://`, `rediss://`, `unix://`, `none://` (disabled) |
 | `realtime_uri` | `memory://`, `redis://`, `rediss://`, `unix://`, `none://` (disabled); unset, it follows `events_uri` |
 | `lock_uri` | `noop://`, `postgres-advisory://` |
+| `isolation.uri` | `process://`, `inline://`; unset, `process://` in every profile |
 
 An unrecognised scheme raises `ValueError` at startup. Failing to start beats
 silently running on the wrong backend.

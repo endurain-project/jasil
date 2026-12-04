@@ -1465,3 +1465,87 @@ class RealtimeProvider(Protocol):
 
     def stop(self) -> None:
         """Stop receiving hints and wait for the subscriber to finish; idempotent and never raises."""
+
+
+class IsolationError(RuntimeError):
+    """An isolated call ended without a result of its own: the base of the failures :class:`IsolationProvider` adds.
+
+    An exception the target raises itself is not wrapped in one: it reaches the caller as its own type.
+    """
+
+
+class IsolationTimeoutError(IsolationError):
+    """The isolated call ran past its timeout and was stopped."""
+
+
+class IsolationMemoryError(IsolationError):
+    """The isolated call ran out of memory: it hit its memory limit, or the machine had none left."""
+
+
+class IsolationCrashedError(IsolationError):
+    """The isolated call ended without delivering a result or an exception.
+
+    The process exited or was killed by a signal before it answered, or the result or exception could not be
+    pickled across the boundary.
+
+    Attributes:
+        exitcode: The exit status the process ended with, or ``None`` when a signal ended it or no process
+            exited (an unpicklable result on the ``inline://`` backend).
+        signal: The number of the signal that killed the process, or ``None``.
+    """
+
+    def __init__(self, message: str, *, exitcode: int | None = None, signal: int | None = None) -> None:
+        super().__init__(message)
+        self.exitcode = exitcode
+        self.signal = signal
+
+
+@runtime_checkable
+class IsolationProvider(Protocol):
+    """Run one call away from the caller's process, with a hard timeout and a memory limit.
+
+    For pure work on untrusted input (parsing an uploaded file) that may run forever, exhaust memory, hold the GIL
+    or crash: the caller gets the result, its exception, or a distinct :class:`IsolationError`, and its own process
+    is unaffected.
+
+    **The contract** — the same for every backend, so a caller does not change when the backend does:
+
+    - ``target`` is a module-level callable and every argument and the result are picklable: a backend that
+      isolates passes them by value, so neither side may rely on sharing an object with the other. Only
+      positional arguments are passed.
+    - An exception the target raises reaches the caller with its type and message. It is pickled too: one that
+      cannot be pickled, or rebuilt, is an :class:`IsolationCrashedError`.
+    - The call is synchronous and blocks the calling thread. A backend adds no concurrency and no pool; the
+      caller's own threads bound how many calls run at once.
+
+    The backend decides what isolation the limits buy: ``process://`` enforces both, ``inline://`` neither.
+    """
+
+    def run[R, *Ts](
+        self,
+        target: Callable[[*Ts], R],
+        /,
+        *args: *Ts,
+        timeout: float,
+        memory_limit: int | None = None,
+    ) -> R:
+        """Call ``target(*args)`` in isolation and return its result.
+
+        Args:
+            target: The module-level callable to run.
+            *args: Its positional arguments.
+            timeout: Seconds the call may take, wall clock, start included; a positive, finite number.
+            memory_limit: Bytes of memory the call may use, or ``None`` for no limit; a positive integer.
+
+        Returns:
+            What ``target`` returned.
+
+        Raises:
+            IsolationTimeoutError: When the call ran past ``timeout``.
+            IsolationMemoryError: When the call ran out of memory.
+            IsolationCrashedError: When the call ended without a result or an exception it could deliver.
+            ValueError: When ``timeout`` or ``memory_limit`` is out of range.
+            TypeError: When an argument cannot be pickled. A ``target`` that cannot be pickled by name raises what
+                ``pickle`` raises for it: ``pickle.PicklingError`` for a lambda, and for a nested function too
+                from Python 3.14 (``AttributeError`` before).
+        """

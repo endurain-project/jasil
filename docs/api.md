@@ -86,6 +86,10 @@ The public surface is what `jasil.audit` exports. See [Audit trail](audit.md).
 
 ::: jasil.retention
 
+## Local thread pool
+
+::: jasil.local_pool
+
 ## Admin and dashboards
 
 ::: jasil.admin

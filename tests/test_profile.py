@@ -7,6 +7,7 @@ from jasil.capabilities import (
     build_capability_report,
     check_audit_sink_consistency,
     check_deployment_consistency,
+    check_isolation_consistency,
     check_job_worker_consistency,
     check_lock_consistency,
     check_mail_consistency,
@@ -23,7 +24,15 @@ from jasil.profile import (
     parse_profile,
     resolve_topology,
 )
-from jasil.settings import AuditSettings, GeocodingSettings, JasilSettings, JobSettings, MailSettings, RuntimeSources
+from jasil.settings import (
+    AuditSettings,
+    GeocodingSettings,
+    IsolationSettings,
+    JasilSettings,
+    JobSettings,
+    MailSettings,
+    RuntimeSources,
+)
 
 LOCAL = DeploymentProfile.LOCAL
 DISTRIBUTED = DeploymentProfile.DISTRIBUTED
@@ -181,7 +190,21 @@ class TestCapabilityReport:
         names = [row.name for row in report.rows]
 
         assert sorted(names) == sorted(set(names))
-        assert {"state", "storage", "events", "realtime", "lock", "mail", "geocoding", "clock"} == set(names)
+        assert {"state", "storage", "events", "realtime", "lock", "mail", "geocoding", "isolation", "clock"} == set(
+            names
+        )
+
+    def test_isolation_reports_the_process_default(self, report):
+        row = next(row for row in report.rows if row.name == "isolation")
+
+        assert (row.backend, row.source) == ("process", "profile default")
+
+    def test_isolation_reports_the_configured_scheme(self):
+        settings = JasilSettings(isolation=IsolationSettings(uri="inline://"))
+
+        row = next(row for row in build_capability_report(settings).rows if row.name == "isolation")
+
+        assert (row.backend, row.source) == ("inline", "isolation.uri")
 
     def test_mail_reports_disabled_when_unset(self, report):
         row = next(row for row in report.rows if row.name == "mail")
@@ -428,6 +451,22 @@ class TestDeploymentConsistency:
         topology = _topology(profile, web_workers)
 
         assert check_mail_consistency(topology=topology, mail_uri=uri, mail_label="m") == []
+
+    def test_multiple_workers_on_inline_isolation_are_refused(self):
+        """Several processes means a deployment that is not a developer's single process."""
+        issues = check_deployment_consistency(
+            JasilSettings(web_workers=4, isolation=IsolationSettings(uri="inline://"))
+        )
+
+        assert any("isolation.uri resolves to inline://" in issue for issue in issues)
+
+    def test_one_process_on_inline_isolation_is_accepted(self):
+        assert check_deployment_consistency(JasilSettings(isolation=IsolationSettings(uri="inline://"))) == []
+
+    def test_multiple_workers_on_the_default_isolation_are_accepted(self):
+        issues = check_deployment_consistency(JasilSettings(web_workers=4))
+
+        assert not any("isolation" in issue for issue in issues)
 
     def test_multiple_workers_on_a_no_op_lock_are_refused(self):
         """Otherwise every worker runs every scheduled job."""
@@ -727,3 +766,23 @@ class TestRulesTakeATopology:
         topology = _topology(DISTRIBUTED, 4, STANDALONE)
 
         assert check_lock_consistency(topology=topology, lock_uri="postgres-advisory://", lock_label="l") == []
+
+    @pytest.mark.parametrize(
+        ("topology", "refused"),
+        [
+            pytest.param(_topology(), False, id="single-process"),
+            pytest.param(_topology(CUSTOM), False, id="custom-single-process"),
+            pytest.param(_topology(web_workers=2), True, id="web-workers"),
+            pytest.param(_topology(job_worker_mode=STANDALONE), True, id="standalone-workers"),
+            pytest.param(_topology(DISTRIBUTED), True, id="separate-nodes"),
+        ],
+    )
+    def test_inline_isolation_follows_multi_process(self, topology, refused):
+        issues = check_isolation_consistency(topology=topology, isolation_uri=" INLINE:// ", isolation_label="i")
+
+        assert bool(issues) is refused
+
+    def test_process_isolation_is_always_accepted(self):
+        topology = _topology(DISTRIBUTED, 4, STANDALONE)
+
+        assert check_isolation_consistency(topology=topology, isolation_uri="process://", isolation_label="i") == []

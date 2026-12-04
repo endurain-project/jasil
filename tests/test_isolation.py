@@ -1,0 +1,557 @@
+"""The isolation backends: ``process://`` runs each call in a child it can kill, ``inline://`` in the caller.
+
+The ``process://`` tests start real child processes and wait on real wall-clock timeouts, which no injected clock
+can stand in for: what is under test is that the operating system kills and reaps the child. The timeouts are kept
+short and no test sleeps; a test that needs a child to hold still parks it on a ``multiprocessing`` event.
+
+The targets are module-level functions, so the child can import them by name, as a host's would be.
+"""
+
+import logging
+import math
+import multiprocessing
+import os
+import signal
+import struct
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+import jasil.backends.isolation_process as isolation_process
+from jasil.backends.isolation_inline import InlineIsolation
+from jasil.backends.isolation_process import ProcessIsolation
+from jasil.providers import (
+    IsolationCrashedError,
+    IsolationError,
+    IsolationMemoryError,
+    IsolationProvider,
+    IsolationTimeoutError,
+)
+
+MiB = 1024 * 1024
+
+#: The process that imported this module: the fork server when the module is preloaded, else each child.
+IMPORTED_IN = os.getpid()
+
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="memory limits are applied on Linux only")
+posix_only = pytest.mark.skipif(os.name != "posix", reason="needs POSIX signals and a fork server")
+
+
+def _add(left: int, right: int) -> int:
+    return left + right
+
+
+def _fail(message: str) -> None:
+    raise ValueError(message)
+
+
+def _spin(pid_file: str) -> None:
+    Path(pid_file).write_text(str(os.getpid()))
+    while True:
+        pass
+
+
+def _allocate(size: int) -> int:
+    return len(bytearray(size))
+
+
+def _exit_with(code: int) -> None:
+    os._exit(code)
+
+
+def _kill_self() -> None:
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+def _return_a_lock() -> object:
+    return threading.Lock()
+
+
+def _raise_carrying_a_lock() -> None:
+    raise ValueError(threading.Lock())
+
+
+class _NeedsTwoArgumentsError(Exception):
+    """Pickles, but cannot be rebuilt: unpickling calls ``__init__`` with the one formatted argument."""
+
+    def __init__(self, first: str, second: str) -> None:
+        super().__init__(f"{first} {second}")
+
+
+def _raise_unrebuildable() -> None:
+    raise _NeedsTwoArgumentsError("a", "b")
+
+
+def _return_unrebuildable() -> object:
+    return _NeedsTwoArgumentsError("a", "b")
+
+
+def _wait_for(event) -> str:
+    event.wait()
+    return "released"
+
+
+def _linger_after_returning() -> int:
+    # A non-daemon thread keeps the interpreter from exiting once the result is sent.
+    threading.Thread(target=threading.Event().wait).start()
+    return 1
+
+
+def _is_daemon() -> bool:
+    return multiprocessing.current_process().daemon
+
+
+def _imported_in() -> tuple[int, int]:
+    return IMPORTED_IN, os.getpid()
+
+
+def _thread_ident() -> int:
+    return threading.get_ident()
+
+
+def _busy() -> int:
+    return sum(range(2_000_000))
+
+
+class _StallsWhilePickled:
+    """An argument whose pickling, done by ``process.start()`` in the parent, waits for ``release``."""
+
+    def __init__(self, release: threading.Event, value: str) -> None:
+        self.release = release
+        self.value = value
+
+    def __reduce__(self) -> tuple[type[str], tuple[str]]:
+        self.release.wait()
+        return (str, (self.value,))
+
+
+def _send_part_of_a_frame(sender, *_) -> None:
+    """Stands in for the child's entry point: announce a 1 KiB message, write one byte of it and hold still."""
+    os.write(sender.fileno(), struct.pack("!i", 1024) + b"x")
+    threading.Event().wait()
+
+
+def _wait_for_reaping() -> None:
+    """Wait for the threads that reap abandoned and lingering children in the background."""
+    for thread in threading.enumerate():
+        if thread.name.startswith("jasil-isolation-"):
+            thread.join(timeout=30)
+
+
+def _gone(pid: int) -> bool:
+    """Whether ``pid`` has exited and been reaped: a zombie still answers signal 0."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+@pytest.fixture(scope="module")
+def isolation() -> ProcessIsolation:
+    return ProcessIsolation()
+
+
+class TestTheContract:
+    @pytest.mark.parametrize("backend", [ProcessIsolation, InlineIsolation])
+    def test_both_backends_are_isolation_providers(self, backend):
+        assert isinstance(backend(), IsolationProvider)
+
+    @pytest.mark.parametrize("error", [IsolationTimeoutError, IsolationMemoryError, IsolationCrashedError])
+    def test_every_failure_is_an_isolation_error(self, error):
+        assert issubclass(error, IsolationError)
+        assert issubclass(IsolationError, RuntimeError)
+
+    @pytest.mark.parametrize("backend", [ProcessIsolation, InlineIsolation])
+    @pytest.mark.parametrize("timeout", [0, -1, math.nan, math.inf])
+    def test_a_timeout_that_is_not_a_positive_finite_number_is_refused(self, backend, timeout):
+        with pytest.raises(ValueError, match="timeout"):
+            backend().run(_add, 1, 2, timeout=timeout)
+
+    @pytest.mark.parametrize("backend", [ProcessIsolation, InlineIsolation])
+    @pytest.mark.parametrize("memory_limit", [0, -1, True, 1.5])
+    def test_a_memory_limit_that_is_not_a_positive_integer_is_refused(self, backend, memory_limit):
+        with pytest.raises(ValueError, match="memory_limit"):
+            backend().run(_add, 1, 2, timeout=5, memory_limit=memory_limit)
+
+    @pytest.mark.parametrize("backend", [ProcessIsolation, InlineIsolation])
+    def test_an_argument_that_cannot_be_pickled_is_refused_before_the_call(self, backend):
+        with pytest.raises(TypeError, match="pickle"):
+            backend().run(_return_a_lock_from, threading.Lock(), timeout=5)
+
+    def test_a_crash_carries_its_exit_code_and_signal(self):
+        error = IsolationCrashedError("ended", exitcode=3)
+
+        assert (error.exitcode, error.signal, str(error)) == (3, None, "ended")
+
+
+def _return_a_lock_from(lock: object) -> object:
+    return lock
+
+
+@posix_only
+class TestProcessIsolation:
+    def test_returns_the_targets_result(self, isolation):
+        assert isolation.run(_add, 2, 3, timeout=30) == 5
+
+    def test_reraises_the_targets_exception_with_its_type_and_message(self, isolation):
+        with pytest.raises(ValueError) as caught:
+            isolation.run(_fail, "bad input", timeout=30)
+
+        assert str(caught.value) == "bad input"
+        assert any("_fail" in note for note in caught.value.__notes__)
+
+    def test_a_busy_target_is_killed_at_the_timeout_and_reaped(self, isolation, tmp_path):
+        pid_file = tmp_path / "pid"
+        started = time.monotonic()
+
+        with pytest.raises(IsolationTimeoutError, match=r"within 0\.5 s"):
+            isolation.run(_spin, str(pid_file), timeout=0.5)
+
+        assert time.monotonic() - started < 0.5 + 5
+        _wait_for_reaping()
+        assert _gone(int(pid_file.read_text()))
+        assert multiprocessing.active_children() == []
+
+    def test_a_start_that_stalls_is_bounded_by_the_timeout_and_its_late_child_killed(self, isolation, tmp_path):
+        release = threading.Event()
+        started = time.monotonic()
+
+        with pytest.raises(IsolationTimeoutError):
+            isolation.run(_spin, _StallsWhilePickled(release, str(tmp_path / "pid")), timeout=0.5)
+
+        assert time.monotonic() - started < 0.5 + 5
+        release.set()
+        _wait_for_reaping()
+        assert multiprocessing.active_children() == []
+
+    def test_a_child_that_stops_partway_through_its_answer_is_killed_at_the_timeout(self, isolation, monkeypatch):
+        monkeypatch.setattr(isolation_process, "_run_child", _send_part_of_a_frame)
+        started = time.monotonic()
+
+        with pytest.raises(IsolationTimeoutError):
+            isolation.run(_add, 1, 2, timeout=0.5)
+
+        assert time.monotonic() - started < 0.5 + 5
+        _wait_for_reaping()
+        assert multiprocessing.active_children() == []
+
+    def test_killing_one_call_leaves_another_running(self, isolation, tmp_path):
+        release = multiprocessing.get_context(isolation.start_method).Event()
+        outcome: dict[str, object] = {}
+        other = threading.Thread(target=lambda: outcome.update(result=isolation.run(_wait_for, release, timeout=60)))
+        other.start()
+
+        with pytest.raises(IsolationTimeoutError):
+            isolation.run(_spin, str(tmp_path / "pid"), timeout=0.5)
+        release.set()
+        other.join(timeout=60)
+
+        assert outcome == {"result": "released"}
+
+    def test_other_threads_keep_running_while_one_waits(self, isolation, tmp_path):
+        waiting = threading.Event()
+        done = threading.Event()
+        progress = 0
+
+        def count() -> None:
+            nonlocal progress
+            waiting.wait()
+            while not done.is_set():
+                progress += 1
+
+        counter = threading.Thread(target=count)
+        counter.start()
+        waiting.set()
+        try:
+            with pytest.raises(IsolationTimeoutError):
+                isolation.run(_spin, str(tmp_path / "pid"), timeout=0.5)
+        finally:
+            done.set()
+            counter.join()
+
+        # Half a second of a pure-Python loop counts into the millions; a waiter holding the GIL would starve it.
+        assert progress > 10_000
+
+    def test_a_result_is_returned_at_once_and_a_child_that_does_not_exit_is_killed_at_the_deadline(self, isolation):
+        started = time.monotonic()
+
+        assert isolation.run(_linger_after_returning, timeout=3) == 1
+        assert time.monotonic() - started < 3
+        _wait_for_reaping()
+        assert multiprocessing.active_children() == []
+
+    @linux_only
+    def test_an_allocation_past_the_limit_is_a_memory_error(self, isolation):
+        with pytest.raises(IsolationMemoryError, match="memory limit"):
+            isolation.run(_allocate, 2048 * MiB, timeout=30, memory_limit=512 * MiB)
+
+    @linux_only
+    def test_an_allocation_within_the_limit_succeeds(self, isolation):
+        assert isolation.run(_allocate, 16 * MiB, timeout=30, memory_limit=512 * MiB) == 16 * MiB
+
+    def test_an_exit_is_a_crash_with_its_exit_code(self, isolation):
+        with pytest.raises(IsolationCrashedError, match="exit code 3") as caught:
+            isolation.run(_exit_with, 3, timeout=30)
+
+        assert (caught.value.exitcode, caught.value.signal) == (3, None)
+
+    def test_a_signal_is_a_crash_with_its_signal(self, isolation):
+        with pytest.raises(IsolationCrashedError, match="SIGKILL") as caught:
+            isolation.run(_kill_self, timeout=30)
+
+        assert (caught.value.exitcode, caught.value.signal) == (None, signal.SIGKILL)
+
+    def test_a_result_that_cannot_be_pickled_is_a_crash(self, isolation):
+        with pytest.raises(IsolationCrashedError, match="result of type 'lock'"):
+            isolation.run(_return_a_lock, timeout=30)
+
+    def test_an_exception_that_cannot_be_pickled_is_a_crash(self, isolation):
+        with pytest.raises(IsolationCrashedError, match="exception of type 'ValueError'"):
+            isolation.run(_raise_carrying_a_lock, timeout=30)
+
+    def test_an_exception_that_cannot_be_rebuilt_is_a_crash(self, isolation):
+        with pytest.raises(IsolationCrashedError, match="could not be read") as caught:
+            isolation.run(_raise_unrebuildable, timeout=30)
+
+        assert isinstance(caught.value.__cause__, TypeError)
+
+    def test_a_result_that_cannot_be_rebuilt_is_a_crash(self, isolation):
+        with pytest.raises(IsolationCrashedError, match="could not be read"):
+            isolation.run(_return_unrebuildable, timeout=30)
+
+    def test_the_child_is_a_daemon(self, isolation):
+        assert isolation.run(_is_daemon, timeout=30) is True
+
+    def test_posix_uses_a_fork_server(self, isolation):
+        assert isolation.start_method == "forkserver"
+
+    def test_spawn_is_used_where_there_is_no_fork_server(self, monkeypatch):
+        monkeypatch.setattr(multiprocessing, "get_all_start_methods", lambda: ["spawn"])
+
+        backend = ProcessIsolation(preload=("json",))
+
+        assert backend.start_method == "spawn"
+        assert backend.run(_add, 1, 1, timeout=60) == 2
+
+    def test_the_preload_is_handed_to_the_fork_server(self, monkeypatch):
+        handed: list[list[str]] = []
+        monkeypatch.setattr(
+            multiprocessing.context.ForkServerContext, "set_forkserver_preload", lambda _, names: handed.append(names)
+        )
+
+        ProcessIsolation(preload=("json", "decimal"))
+        ProcessIsolation()
+
+        assert handed == [["json", "decimal"]]
+
+    def test_preloaded_modules_are_imported_once_in_the_fork_server(self):
+        """Run in a fresh interpreter: the fork server is process-wide and this suite's has long started."""
+        script = textwrap.dedent(
+            f"""
+            import sys
+            sys.path.insert(0, {str(Path(__file__).parent)!r})
+            from jasil.backends.isolation_process import ProcessIsolation
+            import test_isolation
+            isolation = ProcessIsolation(preload=("test_isolation",))
+            first = isolation.run(test_isolation._imported_in, timeout=60)
+            second = isolation.run(test_isolation._imported_in, timeout=60)
+            print(first[0] == second[0] and first[0] not in (first[1], second[1]))
+            """
+        )
+
+        completed = subprocess.run(  # noqa: S603 - the interpreter running this suite, with a fixed script
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=120, check=True
+        )
+
+        assert completed.stdout.strip() == "True"
+
+
+class TestProcessIsolationOutsideLinux:
+    def test_a_warning_says_memory_limits_are_not_applied(self, monkeypatch, caplog):
+        monkeypatch.setattr(isolation_process, "_APPLIES_MEMORY_LIMIT", False)
+
+        with caplog.at_level(logging.WARNING, logger=isolation_process.__name__):
+            ProcessIsolation()
+
+        assert "memory limits are not applied" in caplog.text
+
+    def test_the_child_applies_no_limit(self, monkeypatch):
+        monkeypatch.setattr(isolation_process, "_APPLIES_MEMORY_LIMIT", False)
+        monkeypatch.setattr(isolation_process, "_limit_memory", _must_not_be_called)
+
+        assert _child_outcome(_add, (1, 2), 64 * MiB) == (isolation_process._RESULT, 3)
+
+
+def _must_not_be_called(_: int) -> None:
+    raise AssertionError("no memory limit is applied outside Linux")
+
+
+def _child_outcome(target, args, memory_limit=None):
+    """Run the child's entry point in this process and return what it sends."""
+    receiver, sender = multiprocessing.Pipe(duplex=False)
+    isolation_process._run_child(sender, target, args, memory_limit)
+    with receiver:
+        return receiver.recv()
+
+
+class TestTheChildEntryPoint:
+    """The child's side, run in-process: coverage does not follow a forked child."""
+
+    def test_it_sends_the_result(self):
+        assert _child_outcome(_add, (2, 2)) == (isolation_process._RESULT, 4)
+
+    def test_it_sends_the_exception_with_the_traceback_as_a_note(self):
+        kind, error = _child_outcome(_fail, ("no",))
+
+        assert kind == isolation_process._RAISED
+        assert isinstance(error, ValueError) and str(error) == "no"
+        assert "Traceback" in error.__notes__[-1]
+
+    def test_it_reports_running_out_of_memory(self):
+        assert _child_outcome(_raise_memory_error, ()) == (isolation_process._OUT_OF_MEMORY, None)
+
+    def test_it_reports_a_result_it_cannot_send(self):
+        kind, reason = _child_outcome(_return_a_lock, ())
+
+        assert kind == isolation_process._UNSENDABLE
+        assert "result of type 'lock'" in reason
+
+    def test_it_reports_running_out_of_memory_while_sending(self):
+        receiver, sender = multiprocessing.Pipe(duplex=False)
+
+        isolation_process._run_child(_OutOfMemoryOnce(sender), _add, (1, 1), None)
+
+        with receiver:
+            assert receiver.recv() == (isolation_process._OUT_OF_MEMORY, None)
+
+    @posix_only
+    def test_a_child_that_closed_its_pipe_unanswered_has_no_message(self):
+        receiver, sender = multiprocessing.Pipe(duplex=False)
+        sender.close()
+        sentinel, exit_signal = os.pipe()
+        os.close(exit_signal)
+        exited = types.SimpleNamespace(sentinel=sentinel)
+
+        try:
+            with receiver:
+                assert isolation_process._receive(receiver, exited) is None
+        finally:
+            os.close(sentinel)
+
+    @posix_only
+    def test_an_exit_with_the_pipe_still_open_elsewhere_has_no_message(self):
+        """A process the target started may hold the write end: nothing to read, and no read that would block."""
+        receiver, sender = multiprocessing.Pipe(duplex=False)
+        sentinel, exit_signal = os.pipe()
+        os.close(exit_signal)
+        exited = types.SimpleNamespace(sentinel=sentinel)
+
+        try:
+            with receiver, sender:
+                assert isolation_process._receive(receiver, exited) is None
+        finally:
+            os.close(sentinel)
+
+    def test_a_signal_with_no_name_is_reported_by_number(self):
+        error = isolation_process._crashed("ended", -200)
+
+        assert (error.signal, error.exitcode, str(error)) == (200, None, "ended (killed by signal 200)")
+
+    @linux_only
+    def test_it_caps_its_data_segment_before_the_target_runs(self, monkeypatch):
+        applied: list[int] = []
+        monkeypatch.setattr(isolation_process, "_limit_memory", lambda limit: applied.append(limit))
+
+        _child_outcome(_add, (1, 1), 64 * MiB)
+
+        assert applied == [64 * MiB]
+
+
+def _raise_memory_error() -> None:
+    raise MemoryError
+
+
+class _OutOfMemoryOnce:
+    """A connection whose first ``send`` runs out of memory while pickling, as a large result can."""
+
+    def __init__(self, connection) -> None:
+        self._connection = connection
+        self._failed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self._connection.close()
+
+    def send(self, message) -> None:
+        if not self._failed:
+            self._failed = True
+            raise MemoryError
+        self._connection.send(message)
+
+
+@linux_only
+class TestTheMemoryLimit:
+    def test_it_sets_the_soft_and_hard_data_limit(self, monkeypatch):
+        set_to: list[tuple[int, tuple[int, int]]] = []
+        resource = pytest.importorskip("resource")
+        monkeypatch.setattr(resource, "getrlimit", lambda _: (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+        monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: set_to.append((kind, limits)))
+
+        isolation_process._limit_memory(64 * MiB)
+
+        assert set_to == [(resource.RLIMIT_DATA, (64 * MiB, 64 * MiB))]
+
+    def test_a_lower_hard_limit_stays_in_force(self, monkeypatch):
+        set_to: list[tuple[int, int]] = []
+        resource = pytest.importorskip("resource")
+        monkeypatch.setattr(resource, "getrlimit", lambda _: (resource.RLIM_INFINITY, 32 * MiB))
+        monkeypatch.setattr(resource, "setrlimit", lambda _, limits: set_to.append(limits))
+
+        isolation_process._limit_memory(64 * MiB)
+
+        assert set_to == [(32 * MiB, 32 * MiB)]
+
+
+class TestInlineIsolation:
+    def test_runs_in_the_calling_thread(self):
+        assert InlineIsolation().run(_thread_ident, timeout=5) == threading.get_ident()
+
+    def test_ignores_the_timeout_and_the_memory_limit(self):
+        assert InlineIsolation().run(_busy, timeout=1e-9, memory_limit=1) == sum(range(2_000_000))
+
+    def test_reraises_the_targets_exception(self):
+        with pytest.raises(ValueError) as caught:
+            InlineIsolation().run(_fail, "bad input", timeout=5)
+
+        assert str(caught.value) == "bad input"
+
+    def test_a_result_that_cannot_be_pickled_is_a_crash_as_in_a_child(self):
+        with pytest.raises(IsolationCrashedError, match="result of type 'lock'") as caught:
+            InlineIsolation().run(_return_a_lock, timeout=5)
+
+        assert (caught.value.exitcode, caught.value.signal) == (None, None)
+
+    def test_an_exception_that_cannot_be_pickled_is_a_crash_as_in_a_child(self):
+        with pytest.raises(IsolationCrashedError, match="exception of type 'ValueError'") as caught:
+            InlineIsolation().run(_raise_carrying_a_lock, timeout=5)
+
+        assert isinstance(caught.value.__cause__, ValueError)
+
+    def test_an_exception_that_cannot_be_rebuilt_is_a_crash_as_in_a_child(self):
+        with pytest.raises(IsolationCrashedError, match="exception of type '_NeedsTwoArgumentsError'") as caught:
+            InlineIsolation().run(_raise_unrebuildable, timeout=5)
+
+        assert isinstance(caught.value.__cause__, _NeedsTwoArgumentsError)
+
+    def test_a_result_that_cannot_be_rebuilt_is_a_crash_as_in_a_child(self):
+        with pytest.raises(IsolationCrashedError, match="result of type '_NeedsTwoArgumentsError'"):
+            InlineIsolation().run(_return_unrebuildable, timeout=5)

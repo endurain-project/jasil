@@ -129,6 +129,11 @@ multi-process: each process would record messages in its own memory and none
 would ever be delivered. Leaving mail unset is not flagged, because every send
 then raises.
 
+**Isolation.** `isolation.uri` must not be `inline://` when the deployment is
+multi-process. Inline runs untrusted work in the calling process with no timeout
+or memory limit, which a developer's single process can accept and a deployment
+of several processes should not. Leaving it unset resolves to `process://`.
+
 **Job workers.** `job_worker_mode=standalone` requires `jobs.enabled`: standalone
 workers consume durable jobs, so declaring them while the pipeline is dormant is
 a contradiction, not a shape.
@@ -141,6 +146,7 @@ What each shape requires:
 | State, events, realtime | memory | Redis | Redis |
 | Lock | `noop` or `postgres-advisory` | `postgres-advisory` | `postgres-advisory` |
 | Mail | `memory`, or SMTP | SMTP | SMTP |
+| Isolation | `process` or `inline` | `process` | `process` |
 | Storage | `local` | `local` on a shared volume, or S3 | S3 |
 | Audit sink, if any | `file` or S3 | `file` or S3 | S3 |
 | Jobs database | SQLite or a server database | PostgreSQL, MySQL 8.0.1+ or MariaDB 10.6+ | the same |
@@ -164,8 +170,8 @@ platform = jasil.container.build_platform(jasil_settings.get_settings())
 #     backend shared across them. ...
 ```
 
-The `custom` profile promises no defaults, but it is held to the same state, lock
-and mail rules: they compare the URIs you set with the topology you declared, and
+The `custom` profile promises no defaults, but it is held to the same state, lock,
+mail and isolation rules: they compare the URIs you set with the topology you declared, and
 a process-local backend contradicts several processes under any profile. A
 `custom` deployment that genuinely runs one process (`web_workers=1`, in-process
 jobs) may still use `memory://` and `noop://`.
@@ -231,6 +237,7 @@ Deployment profile: local (web_workers=1, job_worker_mode=in_process, multi_proc
   lock      -> noop  (source: profile default)
   mail      -> disabled  (source: not configured)
   geocoding -> disabled  (source: not configured)
+  isolation -> process  (source: profile default)
   clock     -> system  (source: always the system clock)
 ```
 

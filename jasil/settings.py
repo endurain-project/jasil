@@ -19,7 +19,7 @@ Every component reads the installed settings through :func:`get_settings`.
 
 **Shape.** Configuration is grouped by concern — :class:`JobSettings`,
 :class:`EventLogSettings`, :class:`AuditSettings`, :class:`GeocodingSettings`, :class:`MailSettings`,
-:class:`NetworkSettings`, :class:`StorageSettings` —
+:class:`NetworkSettings`, :class:`StorageSettings`, :class:`IsolationSettings` —
 rather than one flat list, so a host enabling durable jobs reads one small class.
 Only the values describing the *deployment shape* sit at the top level.
 
@@ -27,7 +27,8 @@ Only the values describing the *deployment shape* sit at the top level.
 the deployment profile supplies the default: ``local`` resolves to the
 single-process backends, while ``distributed`` and ``custom`` refuse to guess and
 raise, because a Redis host or bucket name cannot be inferred. The one exception
-is ``realtime_uri``, which follows ``events_uri`` in every profile when unset.
+is ``realtime_uri``, which follows ``events_uri`` in every profile when unset, and ``isolation.uri``, which
+resolves to ``process://`` in every profile: a child process needs no host to point at.
 """
 
 import base64
@@ -51,6 +52,7 @@ __all__ = [
     "AuditSettings",
     "EventLogSettings",
     "GeocodingSettings",
+    "IsolationSettings",
     "JasilSettings",
     "JobSettings",
     "MailProblem",
@@ -425,6 +427,26 @@ class StorageSettings:
     local_plain_areas: frozenset[str] = frozenset()
 
 
+@dataclass(frozen=True)
+class IsolationSettings:
+    """Isolated-execution backend configuration (see :class:`~jasil.providers.IsolationProvider`).
+
+    Attributes:
+        uri: ``process://`` runs each call in a child process killed at its timeout; ``inline://`` runs it in the
+            caller's thread with no timeout or memory limit, for development and tests, and is refused in a
+            multi-process deployment (see ``enforce_deployment_consistency``). Unset resolves to ``process://`` in
+            every profile.
+        preload: Modules the ``process://`` fork server imports once when it starts, so each child starts with
+            them loaded instead of importing them per call. The fork server is process-wide and starts on the
+            first isolated call, so the first platform built in a process sets it. The fork server forks every
+            child, so a module that starts threads when imported belongs here only if it handles a fork (numpy
+            does).
+    """
+
+    uri: str | None = None
+    preload: tuple[str, ...] = ()
+
+
 # Capability defaults for the single-process profile. The distributed and custom
 # profiles have no equivalent: a Redis host, bucket name, or DSN cannot be
 # guessed, so leaving one unset there is a configuration error rather than a
@@ -491,6 +513,7 @@ class JasilSettings:
         mail: Outbound-mail backend configuration.
         network: Outbound-egress configuration.
         storage: Settings of the ``local://`` storage backend.
+        isolation: Isolated-execution backend configuration.
     """
 
     profile: DeploymentProfile = DeploymentProfile.LOCAL
@@ -513,6 +536,7 @@ class JasilSettings:
     mail: MailSettings = field(default_factory=MailSettings)
     network: NetworkSettings = field(default_factory=NetworkSettings)
     storage: StorageSettings = field(default_factory=StorageSettings)
+    isolation: IsolationSettings = field(default_factory=IsolationSettings)
 
     def __post_init__(self) -> None:
         """Take ``profile`` and ``job_worker_mode`` as their names too, the way the parsers read them.
@@ -567,6 +591,11 @@ class JasilSettings:
             ValueError: When both are unset and the profile has no default.
         """
         return self.realtime_uri or self.resolved_events_uri
+
+    @property
+    def resolved_isolation_uri(self) -> str:
+        """The effective isolation URI: ``isolation.uri``, else ``process://`` in every profile."""
+        return self.isolation.uri or "process://"
 
 
 _settings: ConfigSlot[JasilSettings] = ConfigSlot(default_factory=JasilSettings)
