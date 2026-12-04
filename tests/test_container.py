@@ -625,6 +625,9 @@ class TestBuildPlatform:
         platform = container.build_platform(
             _settings(data_dir=str(tmp_path), storage_uri="none://", events_uri="none://", realtime_uri="none://")
         )
+        # What building logged (such as the process:// warning that memory limits are not applied off Linux) is not
+        # what closing logs.
+        caplog.clear()
 
         with caplog.at_level("WARNING"):
             platform.close()

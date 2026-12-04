@@ -375,7 +375,7 @@ class TestProcessIsolation:
 
 class TestProcessIsolationOutsideLinux:
     def test_a_warning_says_memory_limits_are_not_applied(self, monkeypatch, caplog):
-        monkeypatch.setattr(isolation_process.sys, "platform", "darwin")
+        monkeypatch.setattr(isolation_process, "_APPLIES_MEMORY_LIMIT", False)
 
         with caplog.at_level(logging.WARNING, logger=isolation_process.__name__):
             ProcessIsolation()
@@ -383,7 +383,7 @@ class TestProcessIsolationOutsideLinux:
         assert "memory limits are not applied" in caplog.text
 
     def test_the_child_applies_no_limit(self, monkeypatch):
-        monkeypatch.setattr(isolation_process.sys, "platform", "darwin")
+        monkeypatch.setattr(isolation_process, "_APPLIES_MEMORY_LIMIT", False)
         monkeypatch.setattr(isolation_process, "_limit_memory", _must_not_be_called)
 
         assert _child_outcome(_add, (1, 2), 64 * MiB) == (isolation_process._RESULT, 3)

@@ -45,6 +45,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Only Linux has a memory limit that holds for ``mmap`` too (``RLIMIT_DATA``, see the module docstring).
+_APPLIES_MEMORY_LIMIT = sys.platform == "linux"
+
 # What the child sends back: a tag, then the result, the exception or a description of what could not be sent.
 _RESULT = "result"
 _RAISED = "raised"
@@ -77,7 +80,7 @@ class ProcessIsolation:
         self.start_method = self._context.get_start_method()
         if preload and self.start_method == "forkserver":
             self._context.set_forkserver_preload(list(preload))
-        if sys.platform != "linux":
+        if not _APPLIES_MEMORY_LIMIT:
             logger.warning(
                 "Isolated calls run in a child process, but memory limits are not applied on %s; "
                 "only the timeout is enforced",
@@ -289,7 +292,7 @@ def _run_child(
     """The child's entry point: apply the memory limit, call the target and send back what happened."""
     message: tuple[str, object]
     try:
-        if memory_limit is not None and sys.platform == "linux":
+        if memory_limit is not None and _APPLIES_MEMORY_LIMIT:
             _limit_memory(memory_limit)
         message = (_RESULT, target(*args))
     except MemoryError:
