@@ -34,11 +34,14 @@ import time
 import traceback
 from collections.abc import Callable, Sequence
 from multiprocessing.connection import Connection, wait
-from multiprocessing.context import ForkServerContext, SpawnContext
 from multiprocessing.process import BaseProcess
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from jasil.providers import IsolationCrashedError, IsolationMemoryError, IsolationTimeoutError
+
+if TYPE_CHECKING:
+    # For the annotation only: ``ForkServerContext`` exists only on POSIX.
+    from multiprocessing.context import ForkServerContext, SpawnContext
 
 logger = logging.getLogger(__name__)
 
@@ -157,7 +160,8 @@ class _Call:
         """Start the child, read its answer, settle the outcome and reap the child."""
         try:
             try:
-                # Pickles the target and its arguments before any child exists, so a refusal leaves no child behind.
+                # On POSIX the target and its arguments are pickled before any child exists, so a refusal leaves
+                # no child behind; under Windows ``spawn`` the child exists first and exits when its pipe closes.
                 self._process.start()
             finally:
                 self._sender.close()
