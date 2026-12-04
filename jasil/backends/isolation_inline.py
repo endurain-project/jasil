@@ -2,13 +2,15 @@
 
 It isolates nothing: no timeout, no memory limit, and a crash takes the caller's process with it. What it checks is
 the rest of the contract, so code tested on it fails here where it would fail on ``process://``: the target and its
-arguments are pickled before the call and the result after it, so a lambda or an unpicklable result is refused, and
-an exception that could not cross a process boundary is an :class:`~jasil.providers.IsolationCrashedError`. The
-pickled bytes are only a check: the target gets the caller's own objects and the caller the target's, so code that
-mutates an argument works here and not on ``process://``. A ``MemoryError`` is the caller's own and propagates as
+arguments are pickled before the call, and the result after it is pickled and rebuilt, so a lambda or a result that
+could not be sent back is refused, and an exception that could not cross a process boundary is an
+:class:`~jasil.providers.IsolationCrashedError`. The pickled bytes and the rebuilt copy are only a check: the target
+gets the caller's own objects and the caller the target's, so code that mutates an argument works here and not on
+``process://``. A ``MemoryError`` is the caller's own and propagates as
 itself.
 """
 
+import copy
 import pickle
 from collections.abc import Callable
 
@@ -38,7 +40,8 @@ class InlineIsolation:
             What ``target`` returned.
 
         Raises:
-            IsolationCrashedError: When the result, or the exception the target raised, cannot be pickled.
+            IsolationCrashedError: When the result, or the exception the target raised, cannot be pickled and
+                rebuilt.
             ValueError: When ``timeout`` or ``memory_limit`` is out of range.
             TypeError: When an argument cannot be pickled.
         """
@@ -52,21 +55,34 @@ class InlineIsolation:
             result = target(*args)
         except Exception as error:
             try:
-                pickle.dumps(error)
+                _check_sendable(error)
             except Exception as refusal:
                 raise IsolationCrashedError(
                     f"Isolated call to {_name_of(target)} could not send its answer: the exception of type "
-                    f"{type(error).__qualname__!r} cannot be pickled ({refusal})"
+                    f"{type(error).__qualname__!r} cannot be pickled and rebuilt ({refusal})"
                 ) from error
             raise
         try:
-            pickle.dumps(result)
+            _check_sendable(result)
         except Exception as refusal:
             raise IsolationCrashedError(
                 f"Isolated call to {_name_of(target)} could not send its answer: the result of type "
-                f"{type(result).__qualname__!r} cannot be pickled ({refusal})"
+                f"{type(result).__qualname__!r} cannot be pickled and rebuilt ({refusal})"
             ) from refusal
         return result
+
+
+def _check_sendable(value: object) -> None:
+    """Pickle ``value`` and rebuild it, as a child's answer is pickled in the child and rebuilt in the caller.
+
+    ``copy.deepcopy`` rebuilds an object without its own ``__deepcopy__`` through the same ``__reduce_ex__`` that
+    unpickling uses, so an exception whose ``__init__`` does not accept its own ``args`` is refused here too.
+
+    Raises:
+        Exception: Whatever pickling or rebuilding raised.
+    """
+    pickle.dumps(value)
+    copy.deepcopy(value)
 
 
 def _name_of(target: Callable[..., object]) -> str:

@@ -245,7 +245,9 @@ never interpolated from input.
   (`process://`) is bounded by a wall-clock timeout, after which its child process
   is killed, and on Linux by a memory limit. A crash ends only the child. The
   host chooses the limits and runs the call; JASIL bounds nothing the host runs
-  directly. See [IsolationProvider](../providers-and-backends.md#isolationprovider).
+  directly. It is not a sandbox: the parent unpickles the child's answer, so a
+  child taken over through an exploit in the code it runs could run code in the
+  parent. See [IsolationProvider](../providers-and-backends.md#isolationprovider).
 - `jasil.local_pool.BoundedPool` caps the background jobs a process holds and
   refuses past the cap, so a burst of uploads cannot queue work without limit.
 

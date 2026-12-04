@@ -1,14 +1,19 @@
 """``process://`` isolation backend: each call runs in a child process that can be killed.
 
-Python cannot kill a thread, so work that may never end runs in a child: one per call, started from the caller's
-thread, killed at the timeout and reaped before the call returns. The caller waits on the child's pipe and its exit
-sentinel, which releases the GIL, so the parent's other threads keep running.
+Python cannot kill a thread, so work that may never end runs in a child: one per call, killed at the timeout. Every
+step that can block (starting the child, which pickles the target and its arguments and may wait for the fork server
+and its preload; reading the answer; unpickling it) runs on a helper thread, and the caller only waits for that
+thread's outcome until the deadline, so the call returns by its deadline whatever stalls. At the deadline the caller
+kills the child, or has the helper kill it the moment it exists, and the helper reaps it in the background. A child
+that answered is not waited for: the helper reaps it, killing it at the deadline if it has not exited by then.
 
 **Start method.** An explicit ``forkserver`` context on POSIX, ``spawn`` where there is no fork server (Windows).
 The threaded parent is never forked: the fork server is a fresh single-threaded interpreter, started on the first
 call, that forks each child. Modules named in the preload are imported once in the fork server, so a child starts
-with them already loaded. The preload has to be set before the fork server starts, and the fork server is
-process-wide, so the first platform built in a process sets it; ``spawn`` has no server and ignores it.
+with them already loaded; the first call in a process waits for that import, within its timeout. The preload has to
+be set before the fork server starts, and the fork server is process-wide, so the first platform built in a process
+sets it; ``spawn`` has no server and ignores it. The fork server is not started early: one started in a process that
+then forks its workers belongs to that parent, and every isolated call in the workers would fail.
 
 **Memory limit.** On Linux the child caps its data segment with ``RLIMIT_DATA`` before the target runs: since
 Linux 4.7 it counts every private writable mapping, so an allocation through ``malloc`` or ``mmap`` (numpy's
@@ -24,6 +29,7 @@ import logging
 import multiprocessing
 import signal
 import sys
+import threading
 import time
 import traceback
 from collections.abc import Callable, Sequence
@@ -41,7 +47,7 @@ _RESULT = "result"
 _RAISED = "raised"
 _OUT_OF_MEMORY = "out_of_memory"
 _UNSENDABLE = "unsendable"
-# Not sent by the child: the parent could not unpickle what it sent, or the deadline passed first.
+# Not sent by the child: the parent could not read or unpickle what it sent, or the deadline passed first.
 _UNREADABLE = "unreadable"
 _TIMED_OUT = "timed_out"
 
@@ -88,14 +94,16 @@ class ProcessIsolation:
         Args:
             target: The module-level callable to run.
             *args: Its positional arguments.
-            timeout: Seconds the call may take, wall clock, the child's start included.
+            timeout: Seconds the call may take, wall clock, the child's start included; the call returns by then
+                whatever stalls.
             memory_limit: Bytes the child may hold in private writable memory (Linux), or ``None``.
 
         Returns:
             What ``target`` returned.
 
         Raises:
-            IsolationTimeoutError: When the call ran past ``timeout``; the child was killed and reaped.
+            IsolationTimeoutError: When the call ran past ``timeout``; the child was killed, and is reaped in the
+                background.
             IsolationMemoryError: When the child ran out of memory.
             IsolationCrashedError: When the child ended without a result or an exception it could deliver.
             ValueError: When ``timeout`` or ``memory_limit`` is out of range.
@@ -103,29 +111,95 @@ class ProcessIsolation:
         """
         _check_limits(timeout, memory_limit)
         deadline = time.monotonic() + timeout
+        name = f"jasil-isolation-{_name_of(target)}"
         receiver, sender = self._context.Pipe(duplex=False)
         process = self._context.Process(
-            target=_run_child,
-            args=(sender, target, args, memory_limit),
-            name=f"jasil-isolation-{_name_of(target)}",
-            daemon=True,
+            target=_run_child, args=(sender, target, args, memory_limit), name=name, daemon=True
         )
+        call = _Call(process, receiver, sender, deadline)
+        threading.Thread(target=call.carry_out, name=name, daemon=True).start()
+        if not call.settled.wait(max(0.0, deadline - time.monotonic())):
+            call.abandon()
+            return _outcome((_TIMED_OUT, None), None, target, timeout, memory_limit)
+        if call.start_error is not None:
+            raise call.start_error
+        return _outcome(call.message, call.exitcode, target, timeout, memory_limit)
+
+
+class _Call:
+    """One isolated call's blocking steps, carried out on a helper thread the caller stops waiting for at the deadline.
+
+    The child is signalled only under the lock, and reaped only once no signal can follow, so a kill never reaches a
+    process id the system has already handed to another process.
+
+    Attributes:
+        settled: Set once the outcome is known: the child answered, ended without an answer, or could not start.
+        message: The child's message, or ``None`` when it ended without one.
+        exitcode: The child's exit code when it ended without a message, else ``None``.
+        start_error: What ``process.start()`` raised, such as the ``TypeError`` for an argument that cannot be pickled.
+    """
+
+    def __init__(self, process: BaseProcess, receiver: Connection, sender: Connection, deadline: float) -> None:
+        self._process = process
+        self._receiver = receiver
+        self._sender = sender
+        self._deadline = deadline
+        self._lock = threading.Lock()
+        self._started = False
+        self._abandoned = False
+        self._signals_done = False
+        self.settled = threading.Event()
+        self.message: tuple[str, Any] | None = None
+        self.exitcode: int | None = None
+        self.start_error: BaseException | None = None
+
+    def carry_out(self) -> None:
+        """Start the child, read its answer, settle the outcome and reap the child."""
         try:
-            # Pickles the target and its arguments before any child exists, so a refusal leaves no child behind.
-            process.start()
-        except BaseException:
-            receiver.close()
-            raise
-        finally:
-            sender.close()
+            try:
+                # Pickles the target and its arguments before any child exists, so a refusal leaves no child behind.
+                self._process.start()
+            finally:
+                self._sender.close()
+        except BaseException as error:  # handed to the caller, which raises it as run() would have
+            self._receiver.close()
+            self.start_error = error
+            self.settled.set()
+            return
+        with self._lock:
+            self._started = True
+            abandoned = self._abandoned
+        if abandoned:
+            self._kill_unless_exited()
         try:
-            message = _receive(receiver, process, deadline)
+            message = _receive(self._receiver, self._process)
         finally:
-            receiver.close()
-            _reap(process, deadline)
-        exitcode = process.exitcode
-        process.close()
-        return _outcome(message, exitcode, target, timeout, memory_limit)
+            self._receiver.close()
+        if message is not None:
+            self.message = message
+            self.settled.set()
+        wait([self._process.sentinel], timeout=max(0.0, self._deadline - time.monotonic()))
+        self._kill_unless_exited()
+        self._process.join()
+        if message is None:
+            self.exitcode = self._process.exitcode
+            self.settled.set()
+        self._process.close()
+
+    def abandon(self) -> None:
+        """Give up on the call at its deadline: kill the child, or have the helper kill it once it exists."""
+        with self._lock:
+            self._abandoned = True
+            started = self._started
+        if started:
+            self._kill_unless_exited()
+
+    def _kill_unless_exited(self) -> None:
+        """Kill the child unless it has exited or was killed already; no signal is sent after the first call."""
+        with self._lock:
+            if not self._signals_done and self._process.exitcode is None:
+                self._process.kill()
+            self._signals_done = True
 
 
 def _check_limits(timeout: float, memory_limit: int | None) -> None:
@@ -146,15 +220,14 @@ def _name_of(target: Callable[..., object]) -> str:
     return getattr(target, "__qualname__", type(target).__qualname__)
 
 
-def _receive(receiver: Connection, process: BaseProcess, deadline: float) -> tuple[str, Any] | None:
-    """Wait until the child answers, exits or runs out of time.
+def _receive(receiver: Connection, process: BaseProcess) -> tuple[str, Any] | None:
+    """Wait until the child answers or exits; killing the child at the deadline ends a wait or a read part-way.
 
     Returns:
-        The child's message; ``(_TIMED_OUT, None)`` when the deadline passed first; ``(_UNREADABLE, error)`` when
-        the message could not be unpickled; ``None`` when the child exited without one.
+        The child's message; ``(_UNREADABLE, error)`` when the message could not be read whole or unpickled;
+        ``None`` when the child exited without one.
     """
-    if not wait([receiver, process.sentinel], timeout=max(0.0, deadline - time.monotonic())):
-        return (_TIMED_OUT, None)
+    wait([receiver, process.sentinel])
     # Polled rather than read: when the child exits unanswered, a process it started may still hold the write end,
     # and a blocking read would wait on that process past the deadline.
     if not receiver.poll():
@@ -163,17 +236,9 @@ def _receive(receiver: Connection, process: BaseProcess, deadline: float) -> tup
         message: tuple[str, Any] = receiver.recv()
     except EOFError:
         return None
-    except Exception as error:  # the bytes arrived but do not unpickle here: an exception class that cannot be rebuilt
+    except Exception as error:  # a message cut short by the child's end, or one that does not unpickle here
         return (_UNREADABLE, error)
     return message
-
-
-def _reap(process: BaseProcess, deadline: float) -> None:
-    """Wait for the child to exit until the deadline, then kill it, and reap it either way."""
-    process.join(max(0.0, deadline - time.monotonic()))
-    if process.exitcode is None:
-        process.kill()
-        process.join()
 
 
 def _outcome(
@@ -183,10 +248,7 @@ def _outcome(
     timeout: float,
     memory_limit: int | None,
 ) -> Any:
-    """Return the child's result, or raise what its message or its exit means.
-
-    A child that answered is judged by its answer, even when it then had to be killed for not exiting in time.
-    """
+    """Return the child's result, or raise what its message or its exit means."""
     name = _name_of(target)
     if message is None:
         raise _crashed(f"Isolated call to {name} ended without a result", exitcode)

@@ -1042,7 +1042,7 @@ returned, re-raises what it raised, or raises one of these, all subclasses of
 
 | Error | When |
 |---|---|
-| `IsolationTimeoutError` | The call ran past `timeout`. Its process was killed and reaped. |
+| `IsolationTimeoutError` | The call ran past `timeout`. Its process was killed, and is reaped in the background. |
 | `IsolationMemoryError` | The call ran out of memory: it hit `memory_limit`, or the machine had none left. |
 | `IsolationCrashedError` | The call ended without delivering a result or an exception. The process exited (`exitcode`) or was killed by a signal (`signal`), or the result or exception could not be pickled. |
 
@@ -1056,7 +1056,8 @@ the backend does:
   message**, and the child's traceback as an exception note. It is pickled too:
   one that cannot be pickled or rebuilt is an `IsolationCrashedError`.
 - `timeout` is wall-clock seconds, the child's start included, and is required.
-  `memory_limit` is in bytes; `None` sets no limit.
+  `run` returns by the deadline whatever stalls. `memory_limit` is in bytes;
+  `None` sets no limit.
 - The call is **synchronous** and blocks the calling thread. There is no pool
   and no added concurrency, so the caller's own threads bound how many calls
   run at once.
@@ -1068,18 +1069,30 @@ the backend does:
 
 ### How `process://` runs a call
 
-- **One child per call**, started from the caller's thread and reaped before
-  `run` returns, so no zombie is left. It is a daemon, so the parent ends it
-  when the parent exits normally.
+- **One child per call.** A helper thread starts it, reads its answer and reaps
+  it, so no zombie is left; the caller waits for the answer only until the
+  deadline. The child is a daemon, so the parent ends it when the parent exits
+  normally.
+- **The deadline holds whatever stalls:** starting the child (pickling the
+  target and its arguments, or waiting for the fork server and its preload), the
+  child's run, or the transfer of its answer, a child that stops part-way through
+  included. At the deadline the caller kills the child, or the helper kills it
+  the moment it exists, and the helper reaps it in the background. If the target
+  forks a process that keeps the pipe's write end open, the helper waits for that
+  process; the caller does not.
 - **The threaded parent is never forked.** On POSIX the child comes from an
   explicit `forkserver` context: a fresh, single-threaded interpreter that forks
   each child. It is the default start method only from Python 3.14. Where there
   is no fork server (Windows), `spawn` starts each child from scratch.
-- **Waiting does not hold the GIL.** The caller blocks on the child's pipe and
-  its exit sentinel, so the parent's other threads keep running.
+- **Waiting does not hold the GIL.** The caller waits on an event and the helper
+  on the child's pipe and exit sentinel, so the parent's other threads keep
+  running.
 - **At the timeout only that child is killed**, with `SIGKILL`, and other calls
-  in flight are untouched. A child that has sent its result but has not exited
-  by the deadline is killed too, and the caller still gets the result.
+  in flight are untouched. The caller gets an answer as soon as it arrives; a
+  child that has not exited by the deadline is killed then.
+- **Not a sandbox.** The parent unpickles the child's answer. `process://`
+  contains work that runs away, exhausts memory or crashes, but a child taken
+  over through an exploit could send a pickle that runs code in the parent.
 - **Not killed:** processes the target starts itself. Daemon children cannot
   start `multiprocessing` children. A parent killed with `SIGKILL` cannot end its
   children, so a call in flight then runs until it finishes on its own.
@@ -1116,6 +1129,14 @@ the hook: no other call is needed. The fork server is **process-wide** and reads
 the preload only when it starts, so the first platform built in a process sets
 it. A preload set after the fork server is running, or under `spawn`, has no
 effect.
+
+The first isolated call in a process waits for the fork server to start and
+import the preload, within its own timeout: allow for that, or make a short
+warm-up call when each worker starts. The fork server is not started earlier.
+One started in a process that then forks its workers, as a pre-fork server such
+as gunicorn with `--preload` does, belongs to that parent, and every isolated
+call in the workers fails with `ChildProcessError`. For the same reason, make no
+isolated call in such a parent before it forks.
 
 Every child is forked from the fork server, so a module that **starts threads
 when imported** belongs in the preload only if it handles a fork. numpy does:
@@ -1168,15 +1189,18 @@ enforced, and `ProcessIsolation` logs a WARNING when it is built.
 
 The call runs in the caller's thread: no timeout, no memory limit, and a crash
 takes the caller's process with it. It still checks the rest of the contract.
-The target and its arguments are pickled before the call and the result after
-it, so a lambda or an unpicklable result fails in a test, not first in
-production. An exception that could not be pickled is an
-`IsolationCrashedError`. The pickling is only a check, so the target gets the
-caller's own objects: code that mutates an argument works here and not on
-`process://`. A `MemoryError` is the process's own and propagates as itself.
+The target and its arguments are pickled before the call, and the result is
+pickled and rebuilt after it, so a lambda or a result that could not be sent
+back fails in a test, not first in production. An exception that could not be
+pickled and rebuilt is an `IsolationCrashedError`. The pickling is only a
+check, so the target gets the caller's own objects: code that mutates an
+argument works here and not on `process://`. A `MemoryError` is the process's own and propagates as itself.
 
 `jasil.testing.install_test_platform` selects `inline://` when `isolation.uri`
-is unset, so a host's tests start no processes.
+is unset, so a host's tests start no processes. The exception is settings that
+describe a multi-process deployment and enforce consistency, where `inline://`
+would fail the build: the URI then resolves to `process://`, and isolated calls
+start processes.
 
 ## Writing your own backend
 

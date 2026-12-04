@@ -12,6 +12,7 @@ import math
 import multiprocessing
 import os
 import signal
+import struct
 import subprocess
 import sys
 import textwrap
@@ -87,6 +88,10 @@ def _raise_unrebuildable() -> None:
     raise _NeedsTwoArgumentsError("a", "b")
 
 
+def _return_unrebuildable() -> object:
+    return _NeedsTwoArgumentsError("a", "b")
+
+
 def _wait_for(event) -> str:
     event.wait()
     return "released"
@@ -112,6 +117,31 @@ def _thread_ident() -> int:
 
 def _busy() -> int:
     return sum(range(2_000_000))
+
+
+class _StallsWhilePickled:
+    """An argument whose pickling, done by ``process.start()`` in the parent, waits for ``release``."""
+
+    def __init__(self, release: threading.Event, value: str) -> None:
+        self.release = release
+        self.value = value
+
+    def __reduce__(self) -> tuple[type[str], tuple[str]]:
+        self.release.wait()
+        return (str, (self.value,))
+
+
+def _send_part_of_a_frame(sender, *_) -> None:
+    """Stands in for the child's entry point: announce a 1 KiB message, write one byte of it and hold still."""
+    os.write(sender.fileno(), struct.pack("!i", 1024) + b"x")
+    threading.Event().wait()
+
+
+def _wait_for_reaping() -> None:
+    """Wait for the threads that reap abandoned and lingering children in the background."""
+    for thread in threading.enumerate():
+        if thread.name.startswith("jasil-isolation-"):
+            thread.join(timeout=30)
 
 
 def _gone(pid: int) -> bool:
@@ -185,7 +215,31 @@ class TestProcessIsolation:
             isolation.run(_spin, str(pid_file), timeout=0.5)
 
         assert time.monotonic() - started < 0.5 + 5
+        _wait_for_reaping()
         assert _gone(int(pid_file.read_text()))
+        assert multiprocessing.active_children() == []
+
+    def test_a_start_that_stalls_is_bounded_by_the_timeout_and_its_late_child_killed(self, isolation, tmp_path):
+        release = threading.Event()
+        started = time.monotonic()
+
+        with pytest.raises(IsolationTimeoutError):
+            isolation.run(_spin, _StallsWhilePickled(release, str(tmp_path / "pid")), timeout=0.5)
+
+        assert time.monotonic() - started < 0.5 + 5
+        release.set()
+        _wait_for_reaping()
+        assert multiprocessing.active_children() == []
+
+    def test_a_child_that_stops_partway_through_its_answer_is_killed_at_the_timeout(self, isolation, monkeypatch):
+        monkeypatch.setattr(isolation_process, "_run_child", _send_part_of_a_frame)
+        started = time.monotonic()
+
+        with pytest.raises(IsolationTimeoutError):
+            isolation.run(_add, 1, 2, timeout=0.5)
+
+        assert time.monotonic() - started < 0.5 + 5
+        _wait_for_reaping()
         assert multiprocessing.active_children() == []
 
     def test_killing_one_call_leaves_another_running(self, isolation, tmp_path):
@@ -225,8 +279,12 @@ class TestProcessIsolation:
         # Half a second of a pure-Python loop counts into the millions; a waiter holding the GIL would starve it.
         assert progress > 10_000
 
-    def test_a_result_is_kept_when_the_child_does_not_exit_by_the_deadline(self, isolation):
-        assert isolation.run(_linger_after_returning, timeout=1) == 1
+    def test_a_result_is_returned_at_once_and_a_child_that_does_not_exit_is_killed_at_the_deadline(self, isolation):
+        started = time.monotonic()
+
+        assert isolation.run(_linger_after_returning, timeout=3) == 1
+        assert time.monotonic() - started < 3
+        _wait_for_reaping()
         assert multiprocessing.active_children() == []
 
     @linux_only
@@ -263,6 +321,10 @@ class TestProcessIsolation:
             isolation.run(_raise_unrebuildable, timeout=30)
 
         assert isinstance(caught.value.__cause__, TypeError)
+
+    def test_a_result_that_cannot_be_rebuilt_is_a_crash(self, isolation):
+        with pytest.raises(IsolationCrashedError, match="could not be read"):
+            isolation.run(_return_unrebuildable, timeout=30)
 
     def test_the_child_is_a_daemon(self, isolation):
         assert isolation.run(_is_daemon, timeout=30) is True
@@ -369,6 +431,7 @@ class TestTheChildEntryPoint:
         with receiver:
             assert receiver.recv() == (isolation_process._OUT_OF_MEMORY, None)
 
+    @posix_only
     def test_a_child_that_closed_its_pipe_unanswered_has_no_message(self):
         receiver, sender = multiprocessing.Pipe(duplex=False)
         sender.close()
@@ -378,10 +441,11 @@ class TestTheChildEntryPoint:
 
         try:
             with receiver:
-                assert isolation_process._receive(receiver, exited, time.monotonic() + 5) is None
+                assert isolation_process._receive(receiver, exited) is None
         finally:
             os.close(sentinel)
 
+    @posix_only
     def test_an_exit_with_the_pipe_still_open_elsewhere_has_no_message(self):
         """A process the target started may hold the write end: nothing to read, and no read that would block."""
         receiver, sender = multiprocessing.Pipe(duplex=False)
@@ -391,7 +455,7 @@ class TestTheChildEntryPoint:
 
         try:
             with receiver, sender:
-                assert isolation_process._receive(receiver, exited, time.monotonic() + 5) is None
+                assert isolation_process._receive(receiver, exited) is None
         finally:
             os.close(sentinel)
 
@@ -481,3 +545,13 @@ class TestInlineIsolation:
             InlineIsolation().run(_raise_carrying_a_lock, timeout=5)
 
         assert isinstance(caught.value.__cause__, ValueError)
+
+    def test_an_exception_that_cannot_be_rebuilt_is_a_crash_as_in_a_child(self):
+        with pytest.raises(IsolationCrashedError, match="exception of type '_NeedsTwoArgumentsError'") as caught:
+            InlineIsolation().run(_raise_unrebuildable, timeout=5)
+
+        assert isinstance(caught.value.__cause__, _NeedsTwoArgumentsError)
+
+    def test_a_result_that_cannot_be_rebuilt_is_a_crash_as_in_a_child(self):
+        with pytest.raises(IsolationCrashedError, match="result of type '_NeedsTwoArgumentsError'"):
+            InlineIsolation().run(_return_unrebuildable, timeout=5)
