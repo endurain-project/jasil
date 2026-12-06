@@ -109,7 +109,7 @@ def _prefer_memory(
     memory: jasil_settings.JasilSettings,
     refused: object,
 ) -> jasil_settings.JasilSettings:
-    """Pick the in-process variant (``memory://``, ``inline://``), unless the consistency check refuses it under enforcement."""
+    """Pick the in-process variant (``memory://``, ``inline://``) unless an enforced consistency check refuses it."""
     return memory if not refused or not memory.enforce_deployment_consistency else configured
 
 

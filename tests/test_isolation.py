@@ -21,6 +21,7 @@ import time
 import types
 from collections.abc import Callable
 from multiprocessing.process import BaseProcess
+from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 
 import pytest
@@ -103,6 +104,33 @@ class _RefusesToBeCopied:
 
 def _return_a_result_that_refuses_deepcopy() -> object:
     return _RefusesToBeCopied()
+
+
+class _PicklesOnlyThroughMultiprocessing:
+    """Refused by plain ``pickle``; the ``multiprocessing_reducer`` fixture registers a reducer on ``ForkingPickler``,
+    the pickler ``process://`` sends the call and its answer with."""
+
+    def __reduce__(self) -> tuple[object, ...]:
+        raise TypeError("plain pickle refuses this object")
+
+
+def _rebuild_through_multiprocessing() -> _PicklesOnlyThroughMultiprocessing:
+    return _PicklesOnlyThroughMultiprocessing()
+
+
+def _identity(value: object) -> object:
+    return value
+
+
+class _CannotTakeANoteError(Exception):
+    """Runs out of memory when the child adds the traceback note, as formatting it can near the limit."""
+
+    def add_note(self, note: str, /) -> None:
+        raise MemoryError
+
+
+def _raise_one_that_cannot_take_a_note() -> None:
+    raise _CannotTakeANoteError("bad input")
 
 
 def _wait_for(event) -> str:
@@ -479,6 +507,9 @@ class TestTheChildEntryPoint:
     def test_it_reports_running_out_of_memory(self):
         assert _child_outcome(_raise_memory_error, ()) == (isolation_process._OUT_OF_MEMORY, None)
 
+    def test_it_reports_running_out_of_memory_while_it_notes_the_traceback(self):
+        assert _child_outcome(_raise_one_that_cannot_take_a_note, ()) == (isolation_process._OUT_OF_MEMORY, None)
+
     def test_it_reports_a_result_it_cannot_send(self):
         kind, reason = _child_outcome(_return_a_lock, ())
 
@@ -525,6 +556,21 @@ class TestTheChildEntryPoint:
         error = isolation_process._crashed("ended", -200)
 
         assert (error.signal, error.exitcode, str(error)) == (200, None, "ended (killed by signal 200)")
+
+    @pytest.mark.parametrize(
+        ("message", "match"),
+        [
+            ((isolation_process._UNSENDABLE, "the result cannot be pickled"), "could not send its answer"),
+            ((isolation_process._UNREADABLE, EOFError("cut short")), "could not be read"),
+        ],
+    )
+    def test_an_answer_that_was_not_delivered_carries_no_exit_code(self, message, match):
+        """The child answered, and its exit is reaped on another thread: whatever code it has by then is not news."""
+        with pytest.raises(IsolationCrashedError, match=match) as caught:
+            isolation_process._outcome(message, 0, _add, 5, None)
+
+        assert (caught.value.exitcode, caught.value.signal) == (None, None)
+        assert "exit code" not in str(caught.value)
 
     @linux_only
     def test_it_caps_its_data_segment_before_the_target_runs(self, monkeypatch):
@@ -622,3 +668,14 @@ class TestInlineIsolation:
         result = InlineIsolation().run(_return_a_result_that_refuses_deepcopy, timeout=5)
 
         assert isinstance(result, _RefusesToBeCopied)
+
+    def test_pickles_with_the_reducers_process_pickles_with(self, monkeypatch):
+        monkeypatch.setitem(
+            ForkingPickler._extra_reducers,
+            _PicklesOnlyThroughMultiprocessing,
+            lambda _: (_rebuild_through_multiprocessing, ()),
+        )
+
+        result = InlineIsolation().run(_identity, _PicklesOnlyThroughMultiprocessing(), timeout=5)
+
+        assert isinstance(result, _PicklesOnlyThroughMultiprocessing)

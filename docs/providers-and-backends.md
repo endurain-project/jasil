@@ -1044,7 +1044,7 @@ returned, re-raises what it raised, or raises one of these, all subclasses of
 |---|---|
 | `IsolationTimeoutError` | The call ran past `timeout`. Its process was killed, and is reaped in the background. |
 | `IsolationMemoryError` | The call ran out of memory: it hit `memory_limit`, or the machine had none left. |
-| `IsolationCrashedError` | The call ended without delivering a result or an exception. The process exited (`exitcode`) or was killed by a signal (`signal`), or the result or exception could not be pickled. |
+| `IsolationCrashedError` | The call ended without delivering a result or an exception. The process exited (`exitcode`) or was killed by a signal (`signal`), or the result or exception could not be pickled or rebuilt (neither is set). |
 
 The contract is the same for every backend, so a caller does not change when
 the backend does:
@@ -1099,6 +1099,12 @@ the backend does:
 - **Not killed:** processes the target starts itself. Daemon children cannot
   start `multiprocessing` children. A parent killed with `SIGKILL` cannot end its
   children, so a call in flight then runs until it finishes on its own.
+- **A crash's exit status can read 255 under concurrent calls.** Starting a
+  child polls every other child of the process, and CPython's fork-server
+  `Popen.poll` takes no lock: when that poll and the reaping helper read one
+  child's status at once, the second reader stores 255. Rarely, an
+  `IsolationCrashedError` then carries `exitcode=255` and no `signal` instead of
+  the child's own code or signal. Which error is raised does not change.
 
 ### Preloading modules
 

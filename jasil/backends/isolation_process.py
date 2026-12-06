@@ -26,6 +26,12 @@ its figure. The limit covers the whole child, interpreter and preloaded modules 
 limit that holds for ``mmap``, so elsewhere ``memory_limit`` is not applied, which the backend logs when built.
 
 Every child is a daemon, so the parent ends any still running when it exits normally.
+
+**Exit status under concurrent calls.** ``Process.start()`` polls every other child of the process, and CPython's
+fork-server ``Popen.poll`` reads a child's status without a lock: when it and a helper's reap read one child at once,
+the second reader stores 255. A crash then rarely reports exit code 255 instead of the child's own code or signal.
+Holding one lock across every start and status read would prevent it, but a start that stalls would then stall
+every other call's start, so the race is left to CPython.
 """
 
 import logging
@@ -286,7 +292,11 @@ def _outcome(
     timeout: float,
     memory_limit: int | None,
 ) -> Any:
-    """Return the child's result, or raise what its message or its exit means."""
+    """Return the child's result, or raise what its message or its exit means.
+
+    ``exitcode`` is used only when the child sent no message. A child that answered is reaped on its own thread, so
+    its exit code may not be known yet, and an answer that was not delivered is reported without one.
+    """
     name = _name_of(target)
     if message is None:
         raise _crashed(f"Isolated call to {name} ended without a result", exitcode)
@@ -301,8 +311,8 @@ def _outcome(
         limit = f"its memory limit of {memory_limit} bytes" if memory_limit is not None else "memory"
         raise IsolationMemoryError(f"Isolated call to {name} ran out of {limit}")
     if kind == _UNSENDABLE:
-        raise _crashed(f"Isolated call to {name} could not send its answer: {value}", exitcode)
-    raise _crashed(f"Isolated call to {name} sent an answer that could not be read", exitcode) from value
+        raise IsolationCrashedError(f"Isolated call to {name} could not send its answer: {value}")
+    raise IsolationCrashedError(f"Isolated call to {name} sent an answer that could not be read") from value
 
 
 def _crashed(message: str, exitcode: int | None) -> IsolationCrashedError:
@@ -330,8 +340,7 @@ def _run_child(
         # Not sent as itself: it is the limit at work, and the frames it holds are released on leaving this block.
         message = (_OUT_OF_MEMORY, None)
     except Exception as error:  # everything the target raises goes back to the caller; SystemExit ends the child
-        error.add_note(f"Traceback in the isolated process:\n{''.join(traceback.format_exception(error))}")
-        message = (_RAISED, error)
+        message = _raised(error)
     # ``send`` pickles the whole message before it writes a byte, so a refusal leaves the pipe clean for another.
     with sender:
         try:
@@ -342,6 +351,19 @@ def _run_child(
             what = "result" if message[0] == _RESULT else "exception"
             reason = f"the {what} of type {type(message[1]).__qualname__!r} cannot be pickled ({error})"
             sender.send((_UNSENDABLE, reason))
+
+
+def _raised(error: Exception) -> tuple[str, object]:
+    """Note the child's traceback on ``error`` for the caller; out of memory if the note cannot be built.
+
+    Formatting the traceback allocates while the target's frames still hold what it allocated, so near the memory
+    limit it can run out: the call then ran out of memory, as when the target itself did.
+    """
+    try:
+        error.add_note(f"Traceback in the isolated process:\n{''.join(traceback.format_exception(error))}")
+    except MemoryError:
+        return (_OUT_OF_MEMORY, None)
+    return (_RAISED, error)
 
 
 def _limit_memory(limit: int) -> None:

@@ -1489,8 +1489,8 @@ class IsolationCrashedError(IsolationError):
     pickled across the boundary.
 
     Attributes:
-        exitcode: The exit status the process ended with, or ``None`` when a signal ended it or no process
-            exited (an unpicklable result on the ``inline://`` backend).
+        exitcode: The exit status the process ended with, or ``None`` when a signal ended it or when the call
+            answered and its result or exception could not be pickled or rebuilt (on every backend).
         signal: The number of the signal that killed the process, or ``None``.
     """
 

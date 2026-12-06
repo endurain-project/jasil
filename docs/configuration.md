@@ -161,7 +161,7 @@ that one case does need a working DNS resolver to boot.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `uri` | `None` | `process://` runs each call in a child process killed at its timeout; `inline://` runs it in the calling thread with no timeout or memory limit, for development and tests. Unset resolves to `process://` in every profile (`JasilSettings.resolved_isolation_uri`). The scheme alone: `process://host` is refused. `inline://` is refused in a multi-process deployment. |
+| `uri` | `None` | `process://` runs each call in a child process killed at its timeout; `inline://` runs it in the calling thread with no timeout or memory limit, for development and tests. Unset resolves to `process://` in every profile (`JasilSettings.resolved_isolation_uri`). The scheme alone: `process://host` is refused, and so is a value without `://`. `inline://` is refused in a multi-process deployment. |
 | `preload` | `()` | Modules the `process://` fork server imports once when it starts, so each child starts with them loaded. See [Preloading modules](providers-and-backends.md#preloading-modules). |
 
 ## Capability URIs

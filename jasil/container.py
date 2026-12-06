@@ -348,11 +348,13 @@ def _build_isolation(settings: JasilSettings) -> IsolationProvider:
     """Resolve the isolation backend; ``process://`` hands ``isolation.preload`` to the fork server.
 
     Raises:
-        ValueError: On an unsupported scheme, or a URI that carries more than its scheme.
+        ValueError: On a value that is not a ``scheme://`` URI, an unsupported scheme, or a URI that carries more
+            than its scheme.
     """
     uri = settings.resolved_isolation_uri
-    scheme, _, rest = uri.partition("://")
-    if scheme not in ("process", "inline"):
+    scheme, separator, rest = uri.partition("://")
+    # Without the separator the consistency check reads no scheme, so ``inline`` must not build inline either.
+    if not separator or scheme not in ("process", "inline"):
         raise _unsupported_scheme("isolation.uri", uri)
     if rest:
         raise ValueError(f"isolation.uri takes no host or path: use {scheme}://")

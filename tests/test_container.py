@@ -376,6 +376,12 @@ class TestIsolationResolution:
         with pytest.raises(ValueError, match=r"isolation\.uri takes no host or path"):
             container._build_isolation(_settings(isolation=settings.IsolationSettings(uri=uri)))
 
+    @pytest.mark.parametrize("uri", ["inline", "process"])
+    def test_a_uri_without_a_scheme_separator_is_refused(self, uri):
+        """The consistency check reads no scheme from such a value, so the build must not read one either."""
+        with pytest.raises(ValueError, match=r"isolation\.uri is not a scheme://\.\.\. URI"):
+            container._build_isolation(_settings(isolation=settings.IsolationSettings(uri=uri)))
+
     def test_a_local_platform_carries_a_child_process_backend(self, tmp_path):
         platform = container.build_platform(_settings(data_dir=str(tmp_path)))
 
