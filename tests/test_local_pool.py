@@ -343,18 +343,29 @@ class TestTheThreads:
         assert done == {cancelled} and not not_done
 
     def test_a_refused_job_is_failed_and_logged(self, pool, monkeypatch, caplog):
+        pool.submit(lambda: None).result(timeout=30)
+        _wait_until_idle(pool)
+        executor, real, handed = pool._executor, pool._executor.submit, []
+
+        def hand_over_once_then_refuse(*call):
+            if handed:
+                raise RuntimeError("refused")
+            handed.append(real(*call))
+            return handed[0]
+
+        monkeypatch.setattr(executor, "submit", hand_over_once_then_refuse)
         blocker = _Blocker()
         pool.submit(blocker)
         blocker.started.wait(timeout=30)
         queued = pool.submit(lambda: None)
-        monkeypatch.setattr(pool._executor, "submit", _refuse)
 
         with caplog.at_level(logging.ERROR, logger=local_pool.__name__):
             blocker.release.set()
-            with pytest.raises(RuntimeError, match="refused"):
-                queued.result(timeout=30)
-            _wait_until_idle(pool)
+            # The executor's future for the blocker's thread covers the refusal it settles and logs at its end.
+            assert handed[0].result(timeout=30) is None
 
+        with pytest.raises(RuntimeError, match="refused"):
+            queued.result(timeout=30)
         assert "refused by its threads" in caplog.text
 
     def test_submit_if_running_declines_a_stopped_pool_before_calling_the_hook(self):
@@ -441,17 +452,18 @@ class TestTheThreads:
 
     def test_a_done_callback_finds_the_slot_of_its_own_job_free(self):
         pool = BoundedPool("test", workers=1, max_pending=1)
-        outcome = []
+        outcome, called = [], threading.Event()
 
         def follow_up(_future) -> None:
             try:
                 outcome.append(pool.submit(lambda: "next"))
             except PoolFullError as error:
                 outcome.append(error)
+            called.set()
 
         try:
             pool.submit(lambda: "first").add_done_callback(follow_up)
-            _wait_until_idle(pool)
+            assert called.wait(timeout=30)
             assert isinstance(outcome[0], concurrent.futures.Future)
             assert outcome[0].result(timeout=30) == "next"
         finally:
