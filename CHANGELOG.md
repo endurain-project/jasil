@@ -8,7 +8,7 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
-## [0.26.0] - 2026-12-04
+## [0.26.0] - 2026-12-07
 
 This release adds isolated execution, a capability for running pure work on untrusted input away from the caller's process, and moves a bounded in-process thread pool into JASIL. Nothing existing changes: a platform built from the same settings gains `Platform.isolation` on `process://`, and no extra is needed.
 
@@ -20,16 +20,16 @@ This release adds isolated execution, a capability for running pure work on untr
 - **`process://`**, the default in every profile, runs each call in its own daemon child process, which it kills at the timeout.
   - The child comes from an explicit `forkserver` context on POSIX, or from `spawn` where there is no fork server. The threaded parent is never forked.
   - The call returns by its timeout whatever stalls: starting the child (pickling, or waiting for the fork server and its preload), its run, or the transfer of its answer. Only that child is killed, and a helper thread reaps it in the background. While the caller waits, the GIL is free for the parent's other threads.
-  - On Linux the child caps its memory with `RLIMIT_DATA` before the target runs. `RLIMIT_AS` was measured and rejected: it also charges reserved thread arenas and read-only file mappings. Outside Linux `memory_limit` is not applied, and the backend logs a WARNING when built.
-- **`inline://`** runs the call in the calling thread with no timeout, memory limit or isolation, for development and tests. It still refuses a call that could not be pickled, and a result or exception that could not be pickled and rebuilt, as `process://` would.
+  - On Linux the child caps its memory with `RLIMIT_DATA` before the target runs. Outside Linux `memory_limit` is not applied, and the backend logs a WARNING when built.
+- **`inline://`** runs the call in the calling thread with no timeout, memory limit or isolation, for development and tests. It still checks the contract: a call, result or exception that plain `pickle` cannot pickle and rebuild is refused.
 - **`IsolationSettings`** (`JasilSettings.isolation`):
   - `uri`: `process://` or `inline://`. Unset, it resolves to `process://` (`JasilSettings.resolved_isolation_uri`).
   - `preload`: modules the fork server imports once, so each child starts with them loaded. Measured on Python 3.15, a child that imports numpy, fitdecode and defusedxml starts in 7 ms with them preloaded, against 41 ms without and 80 ms under `spawn`. `build_platform` hands the preload to the fork server, which starts on the first isolated call. See [Preloading modules](docs/providers-and-backends.md#preloading-modules).
 - **A seventh deployment-consistency rule**, `jasil.capabilities.check_isolation_consistency`: `inline://` is refused in a multi-process deployment. The startup report has an `isolation` row.
 - **`jasil.local_pool.BoundedPool`** (with **`PoolFullError`**), a thread pool for background work without durable jobs. It holds at most `max_pending` jobs, running and queued together, and refuses one past that. See [Background work without durable jobs](docs/durable-jobs.md#background-work-without-durable-jobs).
-  - Its threads start lazily, and start again after `shutdown()`. `workers` holds across that restart, and `shutdown(wait=True)` also waits for jobs on threads an earlier shutdown released.
-  - The pool keeps its own queue and hands a job to a thread only when a worker is free, so `shutdown()` cancels every queued job at once, whatever generation of threads is running, and a continuation prepared before a shutdown, or from threads it released, is not taken. A job's slot is free before its done callbacks run.
-  - A job its submitter cancelled while queued keeps its slot until the pool skips it, so the queue never holds more than `max_pending` jobs.
+  - Its threads start on the first job and again after `shutdown()`, which cancels every queued job at once; `shutdown(wait=True)` also waits for jobs on threads an earlier shutdown released.
+  - `submit_if_running` takes a job only while the threads run, so a chain of jobs that each queue the next one ends at shutdown.
+  - A job's slot is free before its done callbacks run, so a callback can submit the next job.
   - Each job runs under a copy of the submitter's `contextvars` context, which an optional `prepare_context` hook adjusts first.
   - An exception that escapes a job is logged at ERROR with the pool's and the job's name.
   - Moved from Endurain. `PoolFullError` is a `RuntimeError` here; the host maps it to its own 503.
