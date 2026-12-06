@@ -461,8 +461,12 @@ class TestTheThreads:
                 outcome.append(error)
             called.set()
 
+        blocker = _Blocker()
         try:
-            pool.submit(lambda: "first").add_done_callback(follow_up)
+            # Held until the callback is registered, so the callback runs on the job's thread as the job ends.
+            pool.submit(blocker).add_done_callback(follow_up)
+            blocker.started.wait(timeout=30)
+            blocker.release.set()
             assert called.wait(timeout=30)
             assert isinstance(outcome[0], concurrent.futures.Future)
             assert outcome[0].result(timeout=30) == "next"

@@ -276,7 +276,7 @@ class TestProcessIsolation:
         _wait_for_reaping()
         assert multiprocessing.active_children() == []
 
-    def test_a_result_that_stalls_when_rebuilt_neither_holds_the_call_nor_the_child(self, isolation, monkeypatch):
+    def test_a_child_whose_result_stalls_when_rebuilt_is_released_before_the_result_is(self, isolation, monkeypatch):
         _REBUILD_STARTED.clear()
         _REBUILD_RELEASE.clear()
         closed = threading.Event()
@@ -287,18 +287,22 @@ class TestProcessIsolation:
             closed.set()
 
         monkeypatch.setattr(BaseProcess, "close", close_and_signal)
-        started = time.monotonic()
+        outcome: dict[str, object] = {}
+        # A deadline no startup reaches, so reconstruction starts on every runner and the call is still waiting.
+        caller = threading.Thread(
+            target=lambda: outcome.update(result=isolation.run(_return_a_result_that_stalls_when_rebuilt, timeout=60))
+        )
+        caller.start()
         try:
-            with pytest.raises(IsolationTimeoutError):
-                isolation.run(_return_a_result_that_stalls_when_rebuilt, timeout=0.5)
-
-            assert time.monotonic() - started < 0.5 + 5
-            # The child is released while the reconstruction is still stalled, not after it.
             assert _REBUILD_STARTED.wait(timeout=30)
             assert closed.wait(timeout=30)
+            assert caller.is_alive()  # the child was closed while its result was still being rebuilt
         finally:
             _REBUILD_RELEASE.set()
+            caller.join(timeout=30)
             _wait_for_reaping()
+
+        assert outcome == {"result": "rebuilt"}
 
     def test_killing_one_call_leaves_another_running(self, isolation, tmp_path):
         release = multiprocessing.get_context(isolation.start_method).Event()
