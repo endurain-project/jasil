@@ -124,6 +124,7 @@ class TestTheBound:
     def test_a_job_queued_by_a_submit_that_then_failed_never_runs(self, pool, monkeypatch):
         """The executor can queue the job and then fail to start a thread for it: the job is refused, not run."""
         pool.submit(lambda: None).result(timeout=30)
+        _wait_until_idle(pool)
         executor = pool._executor
         submit = executor.submit
 
@@ -169,7 +170,7 @@ def _refuse(*_args, **_kwargs):
 
 
 def _wait_until_idle(pool: BoundedPool) -> None:
-    """Wait until every job's slot is back: a future reports done before its callbacks have run."""
+    """Wait until every job's slot is back and its thread has settled the outcome."""
     with pool._changed:
         assert pool._changed.wait_for(lambda: pool._pending == 0, timeout=30)
 
@@ -316,20 +317,30 @@ class TestTheThreads:
         assert job.cancelled() and not ran.is_set()
         assert pool._pending == 0
 
-    def test_a_refused_job_whose_submitter_cancelled_it_is_closed_without_an_error(self, pool, monkeypatch):
+    def test_a_refused_job_whose_submitter_cancelled_it_is_closed_and_wakes_its_waiters(self, pool, monkeypatch):
+        pool.submit(lambda: None).result(timeout=30)
+        _wait_until_idle(pool)
+        executor, real, handed = pool._executor, pool._executor.submit, []
+
+        def hand_over_once_then_refuse(*call):
+            if handed:
+                raise RuntimeError("refused")
+            handed.append(real(*call))
+            return handed[0]
+
+        monkeypatch.setattr(executor, "submit", hand_over_once_then_refuse)
         blocker = _Blocker()
         pool.submit(blocker)
         blocker.started.wait(timeout=30)
         cancelled = pool.submit(lambda: None)
         assert cancelled.cancel()
-        monkeypatch.setattr(pool._executor, "submit", _refuse)
-        raised: list[object] = []
-        monkeypatch.setattr(threading, "excepthook", raised.append)
 
         blocker.release.set()
-        _wait_until_idle(pool)
+        # The executor's future for the blocker's thread covers the refusal it settles at its end.
+        assert handed[0].result(timeout=30) is None
+        done, not_done = concurrent.futures.wait([cancelled], timeout=30)
 
-        assert raised == [] and cancelled.cancelled()
+        assert done == {cancelled} and not not_done
 
     def test_a_refused_job_is_failed_and_logged(self, pool, monkeypatch, caplog):
         blocker = _Blocker()
@@ -342,8 +353,109 @@ class TestTheThreads:
             blocker.release.set()
             with pytest.raises(RuntimeError, match="refused"):
                 queued.result(timeout=30)
+            _wait_until_idle(pool)
 
         assert "refused by its threads" in caplog.text
+
+    def test_submit_if_running_declines_a_stopped_pool_before_calling_the_hook(self):
+        def broken() -> None:
+            raise LookupError("hook failed")
+
+        pool = BoundedPool("hook", workers=1, max_pending=1, prepare_context=broken)
+
+        assert pool.submit_if_running(lambda: None) is None
+
+    def test_a_job_on_released_threads_cannot_continue_on_the_restarted_pool(self, pool):
+        blocker, outcome = _Blocker(), []
+
+        def first() -> None:
+            blocker()
+            try:
+                outcome.append(pool.submit_if_running(lambda: None))
+            except PoolFullError as error:
+                outcome.append(error)
+
+        pool.submit(first)
+        blocker.started.wait(timeout=30)
+        pool.shutdown()
+        restarted = pool.submit(lambda: "b")
+        blocker.release.set()
+
+        assert restarted.result(timeout=30) == "b"
+        _wait_until_idle(pool)
+        assert outcome == [None]
+
+    def test_a_job_the_executor_refuses_keeps_no_payload_alive(self, pool, monkeypatch):
+        pool.submit(lambda: None).result(timeout=30)
+        _wait_until_idle(pool)
+        handed = []
+
+        def queue_then_fail(*call):
+            handed.append(call)
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(pool._executor, "submit", queue_then_fail)
+        payload = object()
+        with pytest.raises(RuntimeError):
+            pool.submit(lambda: payload)
+
+        (_, _, job) = handed[0]
+        assert job.call() is None
+
+    def test_an_interrupted_hand_over_is_rolled_back(self, pool, monkeypatch):
+        pool.submit(lambda: None).result(timeout=30)
+        _wait_until_idle(pool)
+        executor = pool._executor
+        submit = executor.submit
+
+        def interrupted(*_call):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(executor, "submit", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            pool.submit(lambda: None)
+        assert pool._pending == 0 and pool._active == 0
+
+        monkeypatch.setattr(executor, "submit", submit)
+        assert pool.submit(lambda: "again").result(timeout=30) == "again"
+
+    def test_a_failing_log_handler_cannot_leave_a_job_pending_or_hold_its_slot(self, pool):
+        class Raising(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                raise RuntimeError("handler failed")
+
+        def boom() -> None:
+            raise ValueError("job failed")
+
+        handler = Raising()
+        local_pool.logger.addHandler(handler)
+        try:
+            future = pool.submit(boom)
+            with pytest.raises(ValueError):
+                future.result(timeout=30)
+            _wait_until_idle(pool)
+        finally:
+            local_pool.logger.removeHandler(handler)
+
+        assert pool.has_capacity() and pool._active == 0
+
+    def test_a_done_callback_finds_the_slot_of_its_own_job_free(self):
+        pool = BoundedPool("test", workers=1, max_pending=1)
+        outcome = []
+
+        def follow_up(_future) -> None:
+            try:
+                outcome.append(pool.submit(lambda: "next"))
+            except PoolFullError as error:
+                outcome.append(error)
+
+        try:
+            pool.submit(lambda: "first").add_done_callback(follow_up)
+            _wait_until_idle(pool)
+            assert isinstance(outcome[0], concurrent.futures.Future)
+            assert outcome[0].result(timeout=30) == "next"
+        finally:
+            pool.shutdown(wait=True)
 
     def test_an_executor_whose_jobs_all_ended_is_not_kept(self, pool):
         pool.submit(lambda: None).result(timeout=30)

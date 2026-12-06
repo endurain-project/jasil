@@ -28,7 +28,7 @@ This release adds isolated execution, a capability for running pure work on untr
 - **A seventh deployment-consistency rule**, `jasil.capabilities.check_isolation_consistency`: `inline://` is refused in a multi-process deployment. The startup report has an `isolation` row.
 - **`jasil.local_pool.BoundedPool`** (with **`PoolFullError`**), a thread pool for background work without durable jobs. It holds at most `max_pending` jobs, running and queued together, and refuses one past that. See [Background work without durable jobs](docs/durable-jobs.md#background-work-without-durable-jobs).
   - Its threads start lazily, and start again after `shutdown()`. `workers` holds across that restart, and `shutdown(wait=True)` also waits for jobs on threads an earlier shutdown released.
-  - The pool keeps its own queue and hands a job to a thread only when a worker is free, so `shutdown()` cancels every queued job at once, whatever generation of threads is running, and a continuation prepared before a shutdown is not taken after it.
+  - The pool keeps its own queue and hands a job to a thread only when a worker is free, so `shutdown()` cancels every queued job at once, whatever generation of threads is running, and a continuation prepared before a shutdown, or from threads it released, is not taken. A job's slot is free before its done callbacks run.
   - A job its submitter cancelled while queued keeps its slot until the pool skips it, so the queue never holds more than `max_pending` jobs.
   - Each job runs under a copy of the submitter's `contextvars` context, which an optional `prepare_context` hook adjusts first.
   - An exception that escapes a job is logged at ERROR with the pool's and the job's name.

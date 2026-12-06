@@ -757,7 +757,8 @@ future = imports.submit(import_activity, upload_id)
   again. `submit_if_running` does not, so a chain ends at shutdown instead of
   starting threads the interpreter would wait for at exit; it also returns `None`
   when a shutdown lands while it prepares the job, even if new threads have
-  started since.
+  started since, and for a job running on threads a shutdown released, which
+  cannot continue on the new ones.
 - **`workers` holds across a restart.** A job still running on threads a
   shutdown released counts against it. The pool keeps its own queue and hands a
   job to a thread only when a worker is free, so a job that waits is on no
@@ -767,7 +768,7 @@ future = imports.submit(import_activity, upload_id)
   inside that copy, on the submitting thread, before the job is queued. Clear
   there what belongs to the request and not to the job, such as the request an
   audit trail reads its actor from. The submitter's own context is untouched.
-- **A slot is released when the job ends**, however it ended, or when it leaves
+- **A slot is released when the job ends**, however it ended, before its future is settled, so a done callback may submit the next job; or when it leaves
   the queue unrun. `shutdown()` frees the slots of the jobs it cancels at once.
   A job its submitter cancelled while queued keeps its slot until the pool
   reaches it and skips it, so the queue never holds more than `max_pending`
