@@ -748,7 +748,7 @@ future = imports.submit(import_activity, upload_id)
 | Method | Behaviour |
 |---|---|
 | `submit(run, *args, **kwargs)` | Queue the job, or raise `PoolFullError` at once when the pool is full. |
-| `submit_waiting(wait_seconds, run, ...)` | Wait up to `wait_seconds` for a slot, then raise `PoolFullError`. |
+| `submit_waiting(wait_seconds, run, ...)` | Wait up to `wait_seconds` (non-negative and finite) for a slot, then raise `PoolFullError`. |
 | `submit_if_running(run, ...)` | Queue the job only while the threads are running, and return `None` after `shutdown()`. For a job that queues its own continuation, so the chain ends at shutdown. |
 | `has_capacity()` / `require_capacity()` | Advisory checks. Another thread may take the slot before you submit. |
 | `shutdown(*, wait=False)` | Stop taking jobs on the current threads, cancel the queued ones, which free their slots at once, and release the threads. With `wait=True`, wait for the jobs still running, including those on threads an earlier shutdown released. |

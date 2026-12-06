@@ -153,7 +153,11 @@ class BoundedPool:
 
         Raises:
             PoolFullError: When the pool still holds ``max_pending`` jobs after the wait.
+            ValueError: When ``wait_seconds`` is not a non-negative, finite number.
         """
+        # Written so that NaN, for which every comparison is false, is refused too.
+        if not 0 <= wait_seconds < float("inf"):
+            raise ValueError(f"wait_seconds must be a non-negative, finite number of seconds, not {wait_seconds!r}")
         return self._hand_over(wait_seconds, True, run, *args, **kwargs)
 
     def submit_if_running[**P, R](self, run: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> Future[R] | None:
@@ -220,8 +224,9 @@ class BoundedPool:
         whole hand-over, never between the slot and the queue. A job the executor accepted and then failed on (it
         could not start a thread) is given up: it holds no slot and its body never runs.
 
-        The slot is given back when the job ends, before its future is settled, or when it leaves the queue unrun: cancelled by :meth:`shutdown`,
-        or by its submitter and then skipped, so what the queue holds stays within ``max_pending``.
+        The slot is given back when the job ends, before its future is settled, or when it leaves the queue unrun:
+        cancelled by :meth:`shutdown`, or by its submitter and then skipped, so what the queue holds stays within
+        ``max_pending``.
 
         Args:
             wait_seconds: How long to wait for a slot when the pool is full; ``0`` refuses at once.
@@ -252,11 +257,14 @@ class BoundedPool:
             context.run(self._prepare_context)
         job = _Job(label, lambda: context.run(run, *args, **kwargs))
         with self._changed:
-            # Before the capacity check: a stopped pool declines a continuation whether or not it is full. A job
-            # that does not start threads never waits, so the lock is not released before the hand-over.
+            # Before the capacity check: a stopped pool declines a continuation whether or not it is full.
             if not start and owner is not self._executor:
                 raise _NotRunningError
-            if not self._changed.wait_for(lambda: self._pending < self._max_pending, timeout=wait_seconds):
+            # Waited for only when asked to: ``wait_for`` releases the lock even with no time to wait, and a
+            # shutdown let in then could leave a continuation to start new threads.
+            if self._pending >= self._max_pending and not (
+                wait_seconds and self._changed.wait_for(lambda: self._pending < self._max_pending, wait_seconds)
+            ):
                 raise self._full()
             if self._executor is None:
                 self._executor = ThreadPoolExecutor(max_workers=self._workers, thread_name_prefix=self.name)

@@ -3,6 +3,7 @@
 import concurrent.futures
 import contextvars
 import logging
+import math
 import threading
 
 import pytest
@@ -549,6 +550,33 @@ class TestTheThreads:
         with pytest.raises(PoolFullError):
             pool.submit_if_running(lambda: None)
         blocker.release.set()
+
+    def test_submit_if_running_on_a_full_pool_never_lets_a_shutdown_in_before_the_hand_over(self, pool, monkeypatch):
+        """A shutdown let in while the continuation waits for a slot would free one, and the continuation would then
+        start new threads. Any wait on the pool's condition stands in for that shutdown here."""
+        blocker = _fill(pool)
+        shut_down = threading.Thread(target=pool.shutdown)
+        wait = pool._changed.wait
+
+        def shut_down_while_released(timeout: float | None = None) -> bool:
+            shut_down.start()  # takes the lock once ``wait`` releases it, and its notify ends the wait
+            return wait(timeout=30)
+
+        monkeypatch.setattr(pool._changed, "wait", shut_down_while_released)
+        try:
+            with pytest.raises(PoolFullError):
+                pool.submit_if_running(lambda: None)
+            assert not shut_down.is_alive() and shut_down.ident is None
+        finally:
+            blocker.release.set()
+            if shut_down.ident is not None:
+                shut_down.join(timeout=30)
+
+    @pytest.mark.parametrize("wait_seconds", [-1, -0.5, math.nan, math.inf])
+    def test_submit_waiting_refuses_a_wait_that_is_not_a_non_negative_finite_number(self, pool, wait_seconds):
+        """``-1`` would wait for a slot indefinitely, and the others fail inside ``threading``."""
+        with pytest.raises(ValueError, match="wait_seconds"):
+            pool.submit_waiting(wait_seconds, lambda: None)
 
 
 class TestTheSubmittersContext:
