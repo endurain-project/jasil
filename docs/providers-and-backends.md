@@ -1079,7 +1079,10 @@ the backend does:
   included. At the deadline the caller kills the child, or the helper kills it
   the moment it exists, and the helper reaps it in the background. If the target
   forks a process that keeps the pipe's write end open, the helper waits for that
-  process; the caller does not.
+  process; the caller does not. The helper unpickles the answer, which runs the
+  result's own code: a result whose reconstruction never returns holds the
+  helper thread, but not the caller, which times out, nor the child, which is
+  reaped on its own thread.
 - **The threaded parent is never forked.** On POSIX the child comes from an
   explicit `forkserver` context: a fresh, single-threaded interpreter that forks
   each child. It is the default start method only from Python 3.14. Where there
@@ -1126,8 +1129,8 @@ Linux machine):
 `build_platform` hands the preload to the fork server, and the fork server
 starts on the first isolated call. Building the platform at startup is therefore
 the hook: no other call is needed. The fork server is **process-wide** and reads
-the preload only when it starts, so the first platform built in a process sets
-it. A preload set after the fork server is running, or under `spawn`, has no
+the preload only when it starts, so the last non-empty preload set before the
+first isolated call wins. A preload set after the fork server is running, or under `spawn`, has no
 effect.
 
 The first isolated call in a process waits for the fork server to start and

@@ -5,15 +5,18 @@ step that can block (starting the child, which pickles the target and its argume
 and its preload; reading the answer; unpickling it) runs on a helper thread, and the caller only waits for that
 thread's outcome until the deadline, so the call returns by its deadline whatever stalls. At the deadline the caller
 kills the child, or has the helper kill it the moment it exists, and the helper reaps it in the background. A child
-that answered is not waited for: the helper reaps it, killing it at the deadline if it has not exited by then.
+that answered is not waited for: its own thread reaps it, killing it at the deadline if it has not exited by then,
+whether or not unpickling the answer ever returns. Unpickling runs the result's own code on the helper thread, which
+cannot be stopped: a result whose reconstruction never returns holds that thread, and nothing else.
 
 **Start method.** An explicit ``forkserver`` context on POSIX, ``spawn`` where there is no fork server (Windows).
 The threaded parent is never forked: the fork server is a fresh single-threaded interpreter, started on the first
 call, that forks each child. Modules named in the preload are imported once in the fork server, so a child starts
 with them already loaded; the first call in a process waits for that import, within its timeout. The preload has to
-be set before the fork server starts, and the fork server is process-wide, so the first platform built in a process
-sets it; ``spawn`` has no server and ignores it. The fork server is not started early: one started in a process that
-then forks its workers belongs to that parent, and every isolated call in the workers would fail.
+be set before the fork server starts, and the fork server is process-wide, so the last non-empty preload set
+before the first isolated call wins; ``spawn`` has no server and ignores it. The fork server is not started early:
+one started in a process that then forks its workers belongs to that parent, and every isolated call in the workers
+would fail.
 
 **Memory limit.** On Linux the child caps its data segment with ``RLIMIT_DATA`` before the target runs: since
 Linux 4.7 it counts every private writable mapping, so an allocation through ``malloc`` or ``mmap`` (numpy's
@@ -35,6 +38,7 @@ import traceback
 from collections.abc import Callable, Sequence
 from multiprocessing.connection import Connection, wait
 from multiprocessing.process import BaseProcess
+from multiprocessing.reduction import ForkingPickler
 from typing import TYPE_CHECKING, Any
 
 from jasil.providers import IsolationCrashedError, IsolationMemoryError, IsolationTimeoutError
@@ -141,7 +145,7 @@ class _Call:
     Attributes:
         settled: Set once the outcome is known: the child answered, ended without an answer, or could not start.
         message: The child's message, or ``None`` when it ended without one.
-        exitcode: The child's exit code when it ended without a message, else ``None``.
+        exitcode: The child's exit code once it is reaped; read by the caller only when there is no message.
         start_error: What ``process.start()`` raised, such as the ``TypeError`` for an argument that cannot be pickled.
     """
 
@@ -178,19 +182,36 @@ class _Call:
             abandoned = self._abandoned
         if abandoned:
             self._kill_unless_exited()
+        frame: bytes | None = None
         try:
-            message = _receive(self._receiver, self._process)
+            frame = _receive(self._receiver, self._process)
+            answered = frame is not None
+        except Exception as error:  # the pipe failed part-way through the message
+            self.message = (_UNREADABLE, error)
+            answered = True
         finally:
             self._receiver.close()
-        if message is not None:
-            self.message = message
+        if not answered:
+            self._reap()
             self.settled.set()
+            return
+        # Unpickling the answer runs the result's own code, which may never return, and must not keep the child's
+        # process and pipe from being released. A child that has already exited is reaped at once; one still
+        # running is reaped on its own thread.
+        if wait([self._process.sentinel], timeout=0):
+            self._reap()
+        else:
+            threading.Thread(target=self._reap, name=f"{self._process.name}-reap", daemon=True).start()
+        if frame is not None:
+            self.message = _rebuild(frame)
+        self.settled.set()
+
+    def _reap(self) -> None:
+        """Give a child that answered, or ended without answering, until the deadline to exit, then reap it."""
         wait([self._process.sentinel], timeout=max(0.0, self._deadline - time.monotonic()))
         self._kill_unless_exited()
         self._process.join()
-        if message is None:
-            self.exitcode = self._process.exitcode
-            self.settled.set()
+        self.exitcode = self._process.exitcode
         self._process.close()
 
     def abandon(self) -> None:
@@ -227,12 +248,16 @@ def _name_of(target: Callable[..., object]) -> str:
     return getattr(target, "__qualname__", type(target).__qualname__)
 
 
-def _receive(receiver: Connection, process: BaseProcess) -> tuple[str, Any] | None:
-    """Wait until the child answers or exits; killing the child at the deadline ends a wait or a read part-way.
+def _receive(receiver: Connection, process: BaseProcess) -> bytes | None:
+    """Wait until the child answers or exits and read its message whole, without unpickling it.
+
+    Killing the child at the deadline ends a wait or a read part-way.
 
     Returns:
-        The child's message; ``(_UNREADABLE, error)`` when the message could not be read whole or unpickled;
-        ``None`` when the child exited without one.
+        The child's message as bytes; ``None`` when the child exited without one.
+
+    Raises:
+        OSError: When the pipe failed while the message was read.
     """
     wait([receiver, process.sentinel])
     # Polled rather than read: when the child exits unanswered, a process it started may still hold the write end,
@@ -240,10 +265,16 @@ def _receive(receiver: Connection, process: BaseProcess) -> tuple[str, Any] | No
     if not receiver.poll():
         return None
     try:
-        message: tuple[str, Any] = receiver.recv()
+        return receiver.recv_bytes()
     except EOFError:
         return None
-    except Exception as error:  # a message cut short by the child's end, or one that does not unpickle here
+
+
+def _rebuild(frame: bytes) -> tuple[str, Any]:
+    """Unpickle the child's message, as ``Connection.recv`` does; ``(_UNREADABLE, error)`` when it does not unpickle."""
+    try:
+        message: tuple[str, Any] = ForkingPickler.loads(frame)
+    except Exception as error:  # a result class that does not rebuild in this process
         return (_UNREADABLE, error)
     return message
 

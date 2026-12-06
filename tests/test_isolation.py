@@ -19,6 +19,7 @@ import textwrap
 import threading
 import time
 import types
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -92,6 +93,17 @@ def _return_unrebuildable() -> object:
     return _NeedsTwoArgumentsError("a", "b")
 
 
+class _RefusesToBeCopied:
+    """Pickles and rebuilds, so ``process://`` returns it; only ``copy.deepcopy`` refuses it."""
+
+    def __deepcopy__(self, memo: dict) -> "_RefusesToBeCopied":
+        raise RuntimeError("no deep copies")
+
+
+def _return_a_result_that_refuses_deepcopy() -> object:
+    return _RefusesToBeCopied()
+
+
 def _wait_for(event) -> str:
     event.wait()
     return "released"
@@ -131,6 +143,25 @@ class _StallsWhilePickled:
         return (str, (self.value,))
 
 
+_REBUILD_RELEASE = threading.Event()
+
+
+def _rebuild_when_released() -> str:
+    _REBUILD_RELEASE.wait()
+    return "rebuilt"
+
+
+class _StallsWhenRebuilt:
+    """A result that pickles in the child and stalls while it is unpickled in the parent."""
+
+    def __reduce__(self) -> tuple[Callable[[], str], tuple[()]]:
+        return (_rebuild_when_released, ())
+
+
+def _return_a_result_that_stalls_when_rebuilt() -> object:
+    return _StallsWhenRebuilt()
+
+
 def _send_part_of_a_frame(sender, *_) -> None:
     """Stands in for the child's entry point: announce a 1 KiB message, write one byte of it and hold still."""
     os.write(sender.fileno(), struct.pack("!i", 1024) + b"x")
@@ -142,6 +173,16 @@ def _wait_for_reaping() -> None:
     for thread in threading.enumerate():
         if thread.name.startswith("jasil-isolation-"):
             thread.join(timeout=30)
+
+
+def _wait_until(condition: Callable[[], bool]) -> bool:
+    """Poll ``condition`` until it holds or 30 s pass."""
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        threading.Event().wait(0.01)
+    return condition()
 
 
 def _gone(pid: int) -> bool:
@@ -241,6 +282,19 @@ class TestProcessIsolation:
         assert time.monotonic() - started < 0.5 + 5
         _wait_for_reaping()
         assert multiprocessing.active_children() == []
+
+    def test_a_result_that_stalls_when_rebuilt_neither_holds_the_call_nor_the_child(self, isolation):
+        _REBUILD_RELEASE.clear()
+        started = time.monotonic()
+        try:
+            with pytest.raises(IsolationTimeoutError):
+                isolation.run(_return_a_result_that_stalls_when_rebuilt, timeout=0.5)
+
+            assert time.monotonic() - started < 0.5 + 5
+            assert _wait_until(lambda: multiprocessing.active_children() == [])
+        finally:
+            _REBUILD_RELEASE.set()
+            _wait_for_reaping()
 
     def test_killing_one_call_leaves_another_running(self, isolation, tmp_path):
         release = multiprocessing.get_context(isolation.start_method).Event()
@@ -555,3 +609,8 @@ class TestInlineIsolation:
     def test_a_result_that_cannot_be_rebuilt_is_a_crash_as_in_a_child(self):
         with pytest.raises(IsolationCrashedError, match="result of type '_NeedsTwoArgumentsError'"):
             InlineIsolation().run(_return_unrebuildable, timeout=5)
+
+    def test_a_result_that_only_refuses_deepcopy_is_returned_as_process_returns_it(self):
+        result = InlineIsolation().run(_return_a_result_that_refuses_deepcopy, timeout=5)
+
+        assert isinstance(result, _RefusesToBeCopied)

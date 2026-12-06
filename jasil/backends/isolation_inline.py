@@ -10,9 +10,9 @@ gets the caller's own objects and the caller the target's, so code that mutates 
 itself.
 """
 
-import copy
 import pickle
 from collections.abc import Callable
+from multiprocessing.reduction import ForkingPickler
 
 from jasil.providers import IsolationCrashedError
 
@@ -75,14 +75,13 @@ class InlineIsolation:
 def _check_sendable(value: object) -> None:
     """Pickle ``value`` and rebuild it, as a child's answer is pickled in the child and rebuilt in the caller.
 
-    ``copy.deepcopy`` rebuilds an object without its own ``__deepcopy__`` through the same ``__reduce_ex__`` that
-    unpickling uses, so an exception whose ``__init__`` does not accept its own ``args`` is refused here too.
+    Unpickling calls the same constructor the caller's side of ``process://`` does, so an exception whose
+    ``__init__`` does not accept its own ``args`` is refused here too.
 
     Raises:
         Exception: Whatever pickling or rebuilding raised.
     """
-    pickle.dumps(value)
-    copy.deepcopy(value)
+    ForkingPickler.loads(pickle.dumps(value))
 
 
 def _name_of(target: Callable[..., object]) -> str:
