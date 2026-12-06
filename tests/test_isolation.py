@@ -12,6 +12,7 @@ import math
 import multiprocessing
 import os
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -21,7 +22,6 @@ import time
 import types
 from collections.abc import Callable
 from multiprocessing.process import BaseProcess
-from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 
 import pytest
@@ -104,22 +104,6 @@ class _RefusesToBeCopied:
 
 def _return_a_result_that_refuses_deepcopy() -> object:
     return _RefusesToBeCopied()
-
-
-class _PicklesOnlyThroughMultiprocessing:
-    """Refused by plain ``pickle``; the ``multiprocessing_reducer`` fixture registers a reducer on ``ForkingPickler``,
-    the pickler ``process://`` sends the call and its answer with."""
-
-    def __reduce__(self) -> tuple[object, ...]:
-        raise TypeError("plain pickle refuses this object")
-
-
-def _rebuild_through_multiprocessing() -> _PicklesOnlyThroughMultiprocessing:
-    return _PicklesOnlyThroughMultiprocessing()
-
-
-def _identity(value: object) -> object:
-    return value
 
 
 class _CannotTakeANoteError(Exception):
@@ -669,13 +653,10 @@ class TestInlineIsolation:
 
         assert isinstance(result, _RefusesToBeCopied)
 
-    def test_pickles_with_the_reducers_process_pickles_with(self, monkeypatch):
-        monkeypatch.setitem(
-            ForkingPickler._extra_reducers,
-            _PicklesOnlyThroughMultiprocessing,
-            lambda _: (_rebuild_through_multiprocessing, ()),
-        )
-
-        result = InlineIsolation().run(_identity, _PicklesOnlyThroughMultiprocessing(), timeout=5)
-
-        assert isinstance(result, _PicklesOnlyThroughMultiprocessing)
+    def test_refuses_a_socket_argument_as_the_contract_requires(self):
+        """A socket is not picklable: only ``multiprocessing``'s descriptor passing moves one, which the contract does
+        not offer. Checked with that machinery, each call would leave a duplicate descriptor registered for a transfer
+        that never comes."""
+        left, right = socket.socketpair()
+        with left, right, pytest.raises(TypeError, match="pickle"):
+            InlineIsolation().run(repr, left, timeout=5)

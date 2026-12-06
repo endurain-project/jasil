@@ -1200,7 +1200,9 @@ The call runs in the caller's thread: no timeout, no memory limit, and a crash
 takes the caller's process with it. It still checks the rest of the contract.
 The target and its arguments are pickled before the call, and the result is
 pickled and rebuilt after it, so a lambda or a result that could not be sent
-back fails in a test, not first in production. An exception that could not be
+back fails in a test, not first in production. The check is plain `pickle`, so
+a socket or a pipe connection is refused: `process://` may pass one to the
+child by its descriptor, but the contract does not cover it. An exception that could not be
 pickled and rebuilt is an `IsolationCrashedError`. The pickling is only a
 check, so the target gets the caller's own objects: code that mutates an
 argument works here and not on `process://`. A `MemoryError` is the process's own and propagates as itself.
