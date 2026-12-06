@@ -20,6 +20,7 @@ import threading
 import time
 import types
 from collections.abc import Callable
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 
 import pytest
@@ -143,10 +144,12 @@ class _StallsWhilePickled:
         return (str, (self.value,))
 
 
+_REBUILD_STARTED = threading.Event()
 _REBUILD_RELEASE = threading.Event()
 
 
 def _rebuild_when_released() -> str:
+    _REBUILD_STARTED.set()
     _REBUILD_RELEASE.wait()
     return "rebuilt"
 
@@ -173,16 +176,6 @@ def _wait_for_reaping() -> None:
     for thread in threading.enumerate():
         if thread.name.startswith("jasil-isolation-"):
             thread.join(timeout=30)
-
-
-def _wait_until(condition: Callable[[], bool]) -> bool:
-    """Poll ``condition`` until it holds or 30 s pass."""
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if condition():
-            return True
-        threading.Event().wait(0.01)
-    return condition()
 
 
 def _gone(pid: int) -> bool:
@@ -283,15 +276,26 @@ class TestProcessIsolation:
         _wait_for_reaping()
         assert multiprocessing.active_children() == []
 
-    def test_a_result_that_stalls_when_rebuilt_neither_holds_the_call_nor_the_child(self, isolation):
+    def test_a_result_that_stalls_when_rebuilt_neither_holds_the_call_nor_the_child(self, isolation, monkeypatch):
+        _REBUILD_STARTED.clear()
         _REBUILD_RELEASE.clear()
+        closed = threading.Event()
+        close = BaseProcess.close
+
+        def close_and_signal(process) -> None:
+            close(process)
+            closed.set()
+
+        monkeypatch.setattr(BaseProcess, "close", close_and_signal)
         started = time.monotonic()
         try:
             with pytest.raises(IsolationTimeoutError):
                 isolation.run(_return_a_result_that_stalls_when_rebuilt, timeout=0.5)
 
             assert time.monotonic() - started < 0.5 + 5
-            assert _wait_until(lambda: multiprocessing.active_children() == [])
+            # The child is released while the reconstruction is still stalled, not after it.
+            assert _REBUILD_STARTED.wait(timeout=30)
+            assert closed.wait(timeout=30)
         finally:
             _REBUILD_RELEASE.set()
             _wait_for_reaping()
