@@ -141,10 +141,16 @@ def _thread_ident() -> int:
     return threading.get_ident()
 
 
-def _rlimits_in_force() -> tuple[tuple[int, int], tuple[int, int]]:
+def _rlimits_in_force() -> tuple[tuple[int, int], tuple[int, int], float]:
+    """The CPU-time and core-file limits, and the CPU time this child has used so far."""
     import resource
 
-    return resource.getrlimit(resource.RLIMIT_CPU), resource.getrlimit(resource.RLIMIT_CORE)
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    return (
+        resource.getrlimit(resource.RLIMIT_CPU),
+        resource.getrlimit(resource.RLIMIT_CORE),
+        usage.ru_utime + usage.ru_stime,
+    )
 
 
 def _entrypoint_imported_in() -> tuple[int, int]:
@@ -402,9 +408,62 @@ class TestProcessIsolation:
         assert multiprocessing.active_children() == []
 
     def test_the_target_runs_under_the_cpu_limit_with_core_files_disabled(self, isolation):
-        cpu, core = isolation.run(_rlimits_in_force, timeout=30, cpu_limit=7)
+        (soft, hard), core, used = isolation.run(_rlimits_in_force, timeout=30, cpu_limit=7)
 
-        assert (cpu, core) == ((7, 8), (0, 0))
+        # The soft limit is 7 s past the CPU time used before it was set, rounded up: the target has 7 s to 8 s left,
+        # less what it spent since then.
+        assert 6 < soft - used < 8
+        assert hard == soft + 1
+        assert core == (0, 0)
+
+    def test_cpu_time_the_child_spends_before_the_target_runs_does_not_count_against_the_limit(self, tmp_path):
+        """Run as a script in a fresh interpreter, so the fork server's path holds a module it does not preload."""
+        (tmp_path / "slow_to_import.py").write_text(
+            textwrap.dedent(
+                """
+                import sys
+                import time
+
+                # Only in the isolated child, which imports the entrypoint as __mp_main__ before it unpickles the
+                # target and so imports this module: there it spends more than cpu_limit + 1 seconds.
+                if sys.modules["__main__"].__name__ != "__main__":
+                    end = time.process_time() + 2.5
+                    while time.process_time() < end:
+                        pass
+
+
+                def spin():
+                    while True:
+                        pass
+                """
+            )
+        )
+        entrypoint = tmp_path / "entrypoint.py"
+        entrypoint.write_text(
+            textwrap.dedent(
+                f"""
+                import sys
+
+                # The repository root: CI runs the suite with jasil importable only through pytest's pythonpath.
+                sys.path.insert(1, {str(Path(__file__).parents[1])!r})
+
+                if __name__ == "__main__":
+                    from jasil.backends.isolation_process import ProcessIsolation
+                    import slow_to_import
+
+                    try:
+                        ProcessIsolation().run(slow_to_import.spin, timeout=30, cpu_limit=1)
+                    except Exception as error:
+                        print(type(error).__name__, error)
+                """
+            )
+        )
+
+        completed = subprocess.run(  # noqa: S603 - the interpreter running this suite, with a fixed script
+            [sys.executable, str(entrypoint)], capture_output=True, text=True, timeout=120, check=True
+        )
+
+        assert completed.stdout.startswith("IsolationCpuLimitError "), completed.stdout
 
     def test_a_stall_within_the_cpu_limit_is_a_timeout(self, isolation):
         never_set = multiprocessing.get_context(isolation.start_method).Event()
@@ -747,6 +806,14 @@ class TestTheMemoryLimit:
         assert set_to == [(32 * MiB, 32 * MiB)]
 
 
+def _cpu_used(user: float, system: float, who: int | None = None) -> types.SimpleNamespace:
+    """A ``getrusage`` result with these CPU times, refusing any process but this one when ``who`` is given."""
+    import resource
+
+    assert who in (None, resource.RUSAGE_SELF)
+    return types.SimpleNamespace(ru_utime=user, ru_stime=system)
+
+
 @posix_only
 class TestTheCpuLimit:
     def test_it_sets_the_soft_and_hard_cpu_limit_and_disables_core_files(self, monkeypatch):
@@ -755,15 +822,32 @@ class TestTheCpuLimit:
         monkeypatch.setattr(resource, "getrlimit", lambda _: (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
         monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: set_to.append((kind, limits)))
 
+        monkeypatch.setattr(resource, "getrusage", lambda _: _cpu_used(0.0, 0.0))
+
         isolation_process._limit_cpu(5)
 
         assert set_to == [(resource.RLIMIT_CPU, (5, 6)), (resource.RLIMIT_CORE, (0, 0))]
 
-    @pytest.mark.parametrize(("hard", "expected"), [(5, (5, 5)), (10, (10, 10)), (11, (10, 11))])
+    @pytest.mark.parametrize(
+        ("user", "system", "expected"), [(1.5, 0.8, (8, 9)), (2.0, 1.0, (8, 9)), (0.01, 0, (6, 7))]
+    )
+    def test_the_cpu_time_already_used_is_added_rounded_up(self, monkeypatch, user, system, expected):
+        set_to: list[tuple[int, tuple[int, int]]] = []
+        resource = pytest.importorskip("resource")
+        monkeypatch.setattr(resource, "getrlimit", lambda _: (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+        monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: set_to.append((kind, limits)))
+        monkeypatch.setattr(resource, "getrusage", lambda who: _cpu_used(user, system, who))
+
+        isolation_process._limit_cpu(5)
+
+        assert set_to[0] == (resource.RLIMIT_CPU, expected)
+
+    @pytest.mark.parametrize(("hard", "expected"), [(5, (5, 5)), (12, (12, 12)), (13, (12, 13))])
     def test_a_lower_hard_limit_stays_in_force(self, monkeypatch, hard, expected):
         set_to: list[tuple[int, int]] = []
         resource = pytest.importorskip("resource")
         monkeypatch.setattr(resource, "getrlimit", lambda _: (resource.RLIM_INFINITY, hard))
+        monkeypatch.setattr(resource, "getrusage", lambda _: _cpu_used(1.2, 0.3))
         monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: set_to.append(limits))
 
         isolation_process._limit_cpu(10)

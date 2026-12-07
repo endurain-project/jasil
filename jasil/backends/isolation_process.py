@@ -36,8 +36,10 @@ limit that holds for ``mmap``, so elsewhere ``memory_limit`` is not applied, whi
 soft limit, which ends a Python process, and ``SIGKILL`` at the hard limit a second later, for a target that handles
 ``SIGXCPU``. A child ended by ``SIGXCPU`` is an :class:`~jasil.providers.IsolationCpuLimitError`, not a crash. The
 child sets ``RLIMIT_CORE`` to 0 with it, so the signal's default core dump writes no core file. The limit counts the
-CPU time of every thread of the child since it was forked, its unpickling and imports included. Windows has no such
-limit, so there ``cpu_limit`` is not applied, which the backend logs when built.
+CPU time of every thread of the child since it was forked, so the child sets it past the CPU time it has already
+spent unpickling the target and importing its module, rounded up to a whole second. From there every thread counts,
+pickling the answer included, for at least ``cpu_limit`` seconds unless a lower hard limit is already in force, which
+caps both limits. Windows has no such limit, so there ``cpu_limit`` is not applied, which the backend logs when built.
 
 Every child is a daemon, so the parent ends any still running when it exits normally.
 
@@ -50,6 +52,7 @@ every other call's start, so the race is left to CPython.
 """
 
 import logging
+import math
 import multiprocessing
 import os
 import signal
@@ -140,7 +143,7 @@ class ProcessIsolation:
             timeout: Seconds the call may take, wall clock, the child's start included; the call returns by then
                 whatever stalls.
             memory_limit: Bytes the child may hold in private writable memory (Linux), or ``None``.
-            cpu_limit: Seconds of CPU time the child may spend (POSIX), or ``None``.
+            cpu_limit: Seconds of CPU time the target may spend (POSIX), or ``None``.
 
         Returns:
             What ``target`` returned.
@@ -456,15 +459,20 @@ def _limit_memory(limit: int) -> None:
 
 
 def _limit_cpu(limit: int) -> None:
-    """End this process after ``limit`` seconds of CPU time (``RLIMIT_CPU``), writing no core file (``RLIMIT_CORE``).
+    """End this process once it spends ``limit`` more seconds of CPU time (``RLIMIT_CPU``), writing no core file.
 
-    The soft limit sends ``SIGXCPU``; the hard limit, a second later, sends ``SIGKILL`` to a target that handles it. A
-    lower hard limit in force stays, and the target cannot raise either limit back.
+    ``RLIMIT_CPU`` counts all the CPU time the process has used since it was forked, so the soft limit is ``limit``
+    past the time used already (unpickling the target and importing its module), rounded up to a whole second. The
+    soft limit sends ``SIGXCPU``; the hard limit, a second later, sends ``SIGKILL`` to a target that handles it. A
+    lower hard limit in force caps both, so the process may then get less than ``limit`` seconds and no second's
+    grace, and the target cannot raise either limit back. ``RLIMIT_CORE`` is set to 0.
     """
     import resource  # Unix-only; this runs on POSIX alone
 
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    soft = math.ceil(usage.ru_utime + usage.ru_stime) + limit
+    ceiling = soft + 1
     _, hard = resource.getrlimit(resource.RLIMIT_CPU)
-    soft, ceiling = limit, limit + 1
     if hard != resource.RLIM_INFINITY:
         soft, ceiling = min(soft, hard), min(ceiling, hard)
     resource.setrlimit(resource.RLIMIT_CPU, (soft, ceiling))
