@@ -484,7 +484,8 @@ class TestProcessIsolation:
                 import sys
 
                 IMPORTED_IN = os.getpid()
-                sys.path.insert(0, {str(Path(__file__).parent)!r})
+                # The repository root too: CI runs the suite with jasil importable only through pytest's pythonpath.
+                sys.path[:0] = [{str(Path(__file__).parents[1])!r}, {str(Path(__file__).parent)!r}]
 
                 if __name__ == "__main__":
                     from jasil.backends.isolation_process import ProcessIsolation
