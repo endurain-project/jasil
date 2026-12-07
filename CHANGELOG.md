@@ -12,7 +12,7 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ### Fixed
 
-- **`process://` counts only the target's CPU time against `cpu_limit`.** `RLIMIT_CPU` counts the child's CPU time since it was forked, so the time it spent unpickling the target and importing a module that was not preloaded counted against the target's budget. When that came to more than `cpu_limit + 1` seconds, on a slow import or a loaded host, the kernel killed the child with `SIGKILL` at once and `run` raised `IsolationCrashedError` instead of `IsolationCpuLimitError`. The child now sets the soft limit to `cpu_limit` past the CPU time it has already used, rounded up to a whole second, and the hard limit a second later. See [CPU-time limits](docs/providers-and-backends.md#cpu-time-limits).
+- **`process://` no longer counts the child's startup CPU time against `cpu_limit`.** `RLIMIT_CPU` counts the child's CPU time since it was forked, so the time it spent unpickling the target and importing a module that was not preloaded counted against the target's budget. When that came to more than `cpu_limit + 1` seconds, on a slow import or a loaded host, the kernel killed the child with `SIGKILL` at once and `run` raised `IsolationCrashedError` instead of `IsolationCpuLimitError`. The child now sets the soft limit to `cpu_limit` past the CPU time it has already used, rounded up to a whole second, and the hard limit a second later; a lower hard limit already in force still caps both. See [CPU-time limits](docs/providers-and-backends.md#cpu-time-limits).
 
 ## [0.27.0] - 2026-12-07
 

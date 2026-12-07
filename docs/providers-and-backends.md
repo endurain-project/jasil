@@ -1256,11 +1256,15 @@ to keep.
 
 Keep two things in mind when sizing the limit:
 
-- **It counts the target alone.** The kernel counts the child's CPU time since
-  it was forked, so the soft limit is `cpu_limit` past the CPU time the child
-  spent before the target runs (unpickling the arguments, importing modules
-  that were not preloaded), rounded up to a whole second. The target gets at
-  least `cpu_limit` seconds and less than `cpu_limit + 1`.
+- **It starts when the target does.** The kernel counts the child's CPU time
+  since it was forked, so the soft limit is `cpu_limit` past the CPU time the
+  child spent before the target runs (unpickling the arguments, importing
+  modules that were not preloaded), rounded up to a whole second: at least
+  `cpu_limit` seconds and less than `cpu_limit + 1` from there. Everything the
+  child does from then on counts: every thread, a thread started by an imported
+  module included, and pickling the result or the exception to send it back.
+  A lower hard limit already in force caps both limits, so the child can then
+  get less than `cpu_limit` and no second between `SIGXCPU` and `SIGKILL`.
 - **It is whole seconds**, as the kernel counts it, so `cpu_limit` is an `int`.
 
 Windows has no CPU-time limit a process can set on itself, so there `cpu_limit`

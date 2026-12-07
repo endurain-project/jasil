@@ -37,9 +37,9 @@ soft limit, which ends a Python process, and ``SIGKILL`` at the hard limit a sec
 ``SIGXCPU``. A child ended by ``SIGXCPU`` is an :class:`~jasil.providers.IsolationCpuLimitError`, not a crash. The
 child sets ``RLIMIT_CORE`` to 0 with it, so the signal's default core dump writes no core file. The limit counts the
 CPU time of every thread of the child since it was forked, so the child sets it past the CPU time it has already
-spent unpickling the target and importing its module, rounded up to a whole second: the target gets at least
-``cpu_limit`` seconds. Windows has no such limit, so there ``cpu_limit`` is not applied, which the backend logs when
-built.
+spent unpickling the target and importing its module, rounded up to a whole second. From there every thread counts,
+pickling the answer included, for at least ``cpu_limit`` seconds unless a lower hard limit is already in force, which
+caps both limits. Windows has no such limit, so there ``cpu_limit`` is not applied, which the backend logs when built.
 
 Every child is a daemon, so the parent ends any still running when it exits normally.
 
@@ -459,13 +459,13 @@ def _limit_memory(limit: int) -> None:
 
 
 def _limit_cpu(limit: int) -> None:
-    """End this process once the target spends ``limit`` seconds of CPU time (``RLIMIT_CPU``), writing no core file.
+    """End this process once it spends ``limit`` more seconds of CPU time (``RLIMIT_CPU``), writing no core file.
 
     ``RLIMIT_CPU`` counts all the CPU time the process has used since it was forked, so the soft limit is ``limit``
-    past the time used already (unpickling the target and importing its module), rounded up to a whole second: the
-    target gets at least ``limit`` seconds. The soft limit sends ``SIGXCPU``; the hard limit, a second later, sends
-    ``SIGKILL`` to a target that handles it. A lower hard limit in force stays, and the target cannot raise either
-    limit back. ``RLIMIT_CORE`` is set to 0.
+    past the time used already (unpickling the target and importing its module), rounded up to a whole second. The
+    soft limit sends ``SIGXCPU``; the hard limit, a second later, sends ``SIGKILL`` to a target that handles it. A
+    lower hard limit in force caps both, so the process may then get less than ``limit`` seconds and no second's
+    grace, and the target cannot raise either limit back. ``RLIMIT_CORE`` is set to 0.
     """
     import resource  # Unix-only; this runs on POSIX alone
 
