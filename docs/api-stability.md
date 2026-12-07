@@ -65,11 +65,11 @@ but will not shrink within a minor series.
 
 `IsolationProvider.run` and its contract are covered: a module-level target and
 picklable arguments and result, passed by value by a backend that isolates; the target's own exception
-re-raised with its type and message; `IsolationTimeoutError`,
+re-raised with its type and message; `IsolationTimeoutError`, `IsolationCpuLimitError`,
 `IsolationMemoryError` and `IsolationCrashedError` (with `exitcode` and `signal`)
 as the backend's own failures, all subclasses of `IsolationError`; a
-synchronous call with no added concurrency. Which limit enforces `memory_limit`
-on `process://`, and on which platforms, is documented, not frozen.
+synchronous call with no added concurrency. Which limits enforce `memory_limit`
+and `cpu_limit` on `process://`, and on which platforms, is documented, not frozen.
 
 Adding a method to a protocol is **breaking** — every host-supplied backend would
 have to implement it. Adding an optional keyword argument with a default is not.
@@ -113,7 +113,7 @@ Removing a column is a major change. Adding a nullable one is not.
 
 `StateBackendUnavailableError`, `StorageBackendUnavailableError`,
 `StorageKeyConflictError`, `StorageSizeLimitError`, `StorageUploadSessionError`,
-`UnsupportedEventVersionError`, `UnknownAuditActionError`, `AuditDetailsError`, `AuditSinkConflictError`, `CapabilityDisabledError`, `IsolationError`, `IsolationTimeoutError`, `IsolationMemoryError`, `IsolationCrashedError` and `PoolFullError` — what raises them and what they inherit from — the `transient` keyword and attribute of `StorageBackendUnavailableError`, and the `exitcode` and `signal` attributes of `IsolationCrashedError`.
+`UnsupportedEventVersionError`, `UnknownAuditActionError`, `AuditDetailsError`, `AuditSinkConflictError`, `CapabilityDisabledError`, `IsolationError`, `IsolationTimeoutError`, `IsolationCpuLimitError`, `IsolationMemoryError`, `IsolationCrashedError` and `PoolFullError` — what raises them and what they inherit from — the `transient` keyword and attribute of `StorageBackendUnavailableError`, and the `exitcode` and `signal` attributes of `IsolationCrashedError`.
 
 ## Not covered
 

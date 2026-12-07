@@ -11,7 +11,8 @@ Public (pure) surface — safe to import anywhere; pulls in no backends:
         - ``CapabilityDisabledError`` - using a capability disabled with ``none://``.
         - ``RealtimeProvider`` - cross-process, best-effort keyed hints.
         - ``IsolationProvider`` and its ``IsolationError`` family - a call run
-            away from the caller's process, with a timeout and a memory limit.
+            away from the caller's process, with a timeout, a memory limit and
+            a CPU-time limit.
 
 The composition root (``Platform`` / ``build_platform``) lives in
 ``jasil.container`` and is imported explicitly where the platform is
@@ -28,6 +29,7 @@ from jasil.providers import (
     CapabilityDisabledError,
     ClockProvider,
     EventBusProvider,
+    IsolationCpuLimitError,
     IsolationCrashedError,
     IsolationError,
     IsolationMemoryError,
@@ -76,6 +78,7 @@ __all__ = [
     "DeploymentProfile",
     "Event",
     "EventBusProvider",
+    "IsolationCpuLimitError",
     "IsolationCrashedError",
     "IsolationError",
     "IsolationMemoryError",

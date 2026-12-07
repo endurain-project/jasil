@@ -1025,24 +1025,25 @@ otherwise.
 
 ## IsolationProvider
 
-Runs one call away from the caller's process, with a hard timeout and a memory
-limit. It is for pure work on untrusted input, such as parsing an uploaded file,
+Runs one call away from the caller's process, with a hard timeout, a memory
+limit and a CPU-time limit. It is for pure work on untrusted input, such as parsing an uploaded file,
 that may loop forever, exhaust memory, hold the GIL or crash. Python cannot kill
 a thread, but it can kill a process.
 
 ```python
 from myapp.parsing import parse_activity  # a module-level function
 
-summary = platform.isolation.run(parse_activity, path, sport, timeout=120.0, memory_limit=2 * 1024**3)
+summary = platform.isolation.run(parse_activity, path, sport, timeout=120.0, memory_limit=2 * 1024**3, cpu_limit=60)
 ```
 
-`run(target, /, *args, timeout, memory_limit=None)` returns what `target`
-returned, re-raises what it raised, or raises one of these, all subclasses of
-`IsolationError` (a `RuntimeError`):
+`run(target, /, *args, timeout, memory_limit=None, cpu_limit=None)` returns
+what `target` returned, re-raises what it raised, or raises one of these, all
+subclasses of `IsolationError` (a `RuntimeError`):
 
 | Error | When |
 |---|---|
-| `IsolationTimeoutError` | The call ran past `timeout`. Its process was killed, and is reaped in the background. |
+| `IsolationTimeoutError` | The call ran past `timeout`, wall clock. Its process was killed, and is reaped in the background. |
+| `IsolationCpuLimitError` | The call spent more than `cpu_limit` seconds of CPU time and was ended. It is not an `IsolationCrashedError`. |
 | `IsolationMemoryError` | The call ran out of memory: it hit `memory_limit`, or the machine had none left. |
 | `IsolationCrashedError` | The call ended without delivering a result or an exception. The process exited (`exitcode`) or was killed by a signal (`signal`), or the result or exception could not be pickled or rebuilt (neither is set). |
 
@@ -1056,8 +1057,8 @@ the backend does:
   message**, and the child's traceback as an exception note. It is pickled too:
   one that cannot be pickled or rebuilt is an `IsolationCrashedError`.
 - `timeout` is wall-clock seconds, the child's start included, and is required.
-  `run` returns by the deadline whatever stalls. `memory_limit` is in bytes;
-  `None` sets no limit.
+  `run` returns by the deadline whatever stalls. `memory_limit` is in bytes and
+  `cpu_limit` in whole seconds of CPU time; `None` sets no limit.
 - The call is **synchronous** and blocks the calling thread. There is no pool
   and no added concurrency, so the caller's own threads bound how many calls
   run at once.
@@ -1065,7 +1066,7 @@ the backend does:
 | Backend | URI | Notes |
 |---|---|---|
 | `ProcessIsolation` | `process://` | One child process per call, killed at the timeout. The default in every profile. |
-| `InlineIsolation` | `inline://` | Runs the call in the calling thread with no timeout, no memory limit and no isolation. For development and tests; refused in a multi-process deployment. |
+| `InlineIsolation` | `inline://` | Runs the call in the calling thread with no timeout, no memory or CPU-time limit and no isolation. For development and tests; refused in a multi-process deployment. |
 
 ### How `process://` runs a call
 
@@ -1104,13 +1105,14 @@ the backend does:
   `Popen.poll` takes no lock: when that poll and the reaping helper read one
   child's status at once, the second reader stores 255. Rarely, an
   `IsolationCrashedError` then carries `exitcode=255` and no `signal` instead of
-  the child's own code or signal. Which error is raised does not change.
+  the child's own code or signal. A child ended for running past its CPU-time
+  limit is then reported as that crash, not as an `IsolationCpuLimitError`.
 
 ### Preloading modules
 
 Each child imports what its target needs. A child forked from a fork server
 that has already imported those modules skips that cost. List them in
-`isolation.preload`:
+`isolation.preload`; the entrypoint is preloaded before them (see below):
 
 ```python
 import jasil.settings as jasil_settings
@@ -1146,6 +1148,31 @@ One started in a process that then forks its workers, as a pre-fork server such
 as gunicorn with `--preload` does, belongs to that parent, and every isolated
 call in the workers fails with `ChildProcessError`. For the same reason, make no
 isolated call in such a parent before it forks.
+
+**The entrypoint stays preloaded.** CPython's fork server preloads `__main__`,
+the script the process was started from, by default. A child forked from a fork
+server without it imports the entrypoint again, as `__mp_main__`, before its
+target runs, and an entrypoint such as a worker script imports the whole
+application. Setting a preload replaces CPython's default, so `process://` hands
+the fork server `["__main__", *preload]`. This puts one requirement on the
+entrypoint: it must start its process only under
+`if __name__ == "__main__":`. One that does not runs a second copy of itself
+inside the fork server, which then never starts a child. The fork server finds
+the entrypoint by its file, so this covers a script or a console script; one run
+with `python -m package.module` is imported again by every child.
+Python 3.12, and 3.13 before the fix for CPython issue gh-126631, never preload
+`__main__` in the fork server, CPython's own default included, so there every
+child imports the entrypoint again whatever the preload.
+
+**A module the fork server could not import is logged.** CPython skips a
+preloaded module that fails to import there without reporting it, and each child
+then imports it itself, slower but not wrong. Each child checks, before its
+target runs, which preloaded modules it started without, and `ProcessIsolation`
+logs a WARNING naming each one, once. The same WARNING appears when the fork
+server was already started with another preload. The import error itself is
+raised in the fork server: import the module in a fresh interpreter to see it.
+On Python 3.12 to 3.14, an error other than `ImportError` there stops the fork
+server, and every isolated call then fails to start.
 
 Every child is forked from the fork server, so a module that **starts threads
 when imported** belongs in the preload only if it handles a fork. numpy does:
@@ -1191,13 +1218,57 @@ Keep three things in mind when sizing the limit:
   limit, ends the child with `SIGKILL`, which is a crash too.
 
 No other platform has a process limit that holds for `mmap`, so outside Linux
-`memory_limit` is checked and then **not applied**. Only the timeout is
-enforced, and `ProcessIsolation` logs a WARNING when it is built.
+`memory_limit` is checked and then **not applied**, and `ProcessIsolation` logs
+a WARNING when it is built.
+
+### CPU-time limits
+
+A wall-clock timeout cannot tell two failures apart. The CPU time a pure call
+spends depends on its input alone, so work that runs past a CPU budget is the
+input's doing: refuse the input and do not retry. A loaded host, a slow fork
+server start or a stalled transfer also reaches the wall-clock deadline, which
+says nothing about the input: retry later. `cpu_limit` separates them:
+
+| Error | Means | Typical response |
+|---|---|---|
+| `IsolationCpuLimitError` | The work spent more than `cpu_limit` of CPU time. | Refuse the input. |
+| `IsolationTimeoutError` | The call did not finish within `timeout`, wall clock. | Retry later. |
+
+Set `timeout` above `cpu_limit`, so work that keeps the CPU busy reaches the
+CPU-time limit first and only a stall reaches the deadline. `run` does not
+refuse a `cpu_limit` at or above `timeout`: the limit counts the CPU time of
+every thread in the child, so work that runs on several cores can spend more
+CPU time than wall-clock time, and a larger `cpu_limit` can be what it needs.
+
+On POSIX, `process://` sets `RLIMIT_CPU` in the child before the target runs.
+The kernel sends `SIGXCPU` at the soft limit, `cpu_limit`, which ends a Python
+process, and `SIGKILL` at the hard limit a second later, for a target that
+handles `SIGXCPU`. A child ended by `SIGXCPU` raises `IsolationCpuLimitError`,
+also when the limit was one the host set on its own process and `cpu_limit` was
+`None`. A child ended by `SIGKILL` is an `IsolationCrashedError`, as an
+out-of-memory kill is. A lower hard limit already in force stays, and the target
+cannot raise either limit back.
+
+The child also sets `RLIMIT_CORE` to 0, so the core dump that `SIGXCPU` asks for
+by default writes no core file. When `core_pattern` pipes core dumps to a
+handler, the kernel hands it the dump regardless, and the handler decides what
+to keep.
+
+Keep two things in mind when sizing the limit:
+
+- **It counts the whole child** since it was forked: unpickling the arguments
+  and importing modules that were not preloaded count, as the target does.
+- **It is whole seconds**, as the kernel counts it, so `cpu_limit` is an `int`.
+
+Windows has no CPU-time limit a process can set on itself, so there `cpu_limit`
+is checked and then **not applied**, and `ProcessIsolation` logs a WARNING when
+it is built.
 
 ### `inline://`
 
-The call runs in the caller's thread: no timeout, no memory limit, and a crash
-takes the caller's process with it. It still checks the rest of the contract.
+The call runs in the caller's thread: no timeout, no memory or CPU-time limit,
+and a crash takes the caller's process with it. `timeout`, `memory_limit` and
+`cpu_limit` are checked as `process://` checks them, then ignored. It still checks the rest of the contract.
 The target and its arguments are pickled before the call, and the result is
 pickled and rebuilt after it, so a lambda or a result that could not be sent
 back fails in a test, not first in production. The check is plain `pickle`, so

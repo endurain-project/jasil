@@ -437,10 +437,11 @@ class IsolationSettings:
             multi-process deployment (see ``enforce_deployment_consistency``). Unset resolves to ``process://`` in
             every profile.
         preload: Modules the ``process://`` fork server imports once when it starts, so each child starts with
-            them loaded instead of importing them per call. The fork server is process-wide and starts on the
-            first isolated call, so the first platform built in a process sets it. The fork server forks every
-            child, so a module that starts threads when imported belongs here only if it handles a fork (numpy
-            does).
+            them loaded instead of importing them per call. The entrypoint (``__main__``) is preloaded before them,
+            so it must start its process only under ``if __name__ == "__main__":``. The fork server is
+            process-wide and starts on the first isolated call, so the first platform built in a process sets it.
+            The fork server forks every child, so a module that starts threads when imported belongs here only if
+            it handles a fork (numpy does).
     """
 
     uri: str | None = None

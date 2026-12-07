@@ -8,6 +8,27 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-07
+
+This release adds a CPU-time limit to isolated calls and keeps the entrypoint in the fork server's preload, the two things a host needed to run its own isolated work on `IsolationProvider`. A host that sets `isolation.preload` should check its entrypoint; see **Upgrading**.
+
+### Added
+
+- **`IsolationProvider.run` takes `cpu_limit`**, whole seconds of CPU time the call may spend; `None`, the default, sets no limit, as before. It is validated like `memory_limit`. See [CPU-time limits](docs/providers-and-backends.md#cpu-time-limits).
+  - A call that runs past it raises **`IsolationCpuLimitError`**, a new subclass of `IsolationError` exported from `jasil`. It is not an `IsolationCrashedError`, so a host can refuse the input, which made the work spin, and retry an `IsolationTimeoutError`, which a busy host also reaches.
+  - `run` does not refuse a `cpu_limit` at or above `timeout`: the limit counts every thread, so parallel work can spend more CPU time than wall-clock time. Set `timeout` above `cpu_limit` for single-threaded work.
+- **`process://` applies it on POSIX** with `RLIMIT_CPU` in the child before the target runs: `SIGXCPU` at `cpu_limit` ends the child, and `SIGKILL` a second later ends one that handles the signal. The child sets `RLIMIT_CORE` to 0 with it, so it writes no core file. On Windows `cpu_limit` is not applied, and the backend logs a WARNING when built. `inline://` checks it and ignores it, as it does the other limits.
+
+### Changed
+
+- **`process://` keeps the entrypoint in the fork server's preload.** Setting `isolation.preload` replaced CPython's default preload of `["__main__"]`, so every child imported the entrypoint again, as `__mp_main__`, before its target ran. The fork server now gets `["__main__", *preload]`. Python 3.12, and 3.13 before the fix for CPython issue gh-126631, never preload `__main__`, so there each child still imports the entrypoint. See [Preloading modules](docs/providers-and-backends.md#preloading-modules).
+- **A preloaded module the fork server did not import is logged.** CPython skips one that fails to import there without a word. Each child now names, before its target runs, the preloaded modules it started without, and `ProcessIsolation` logs a WARNING for each, once.
+- The WARNING `ProcessIsolation` logs outside Linux no longer says that only the timeout is enforced.
+
+### Upgrading
+
+- **A host that sets `isolation.preload` must start its process only under `if __name__ == "__main__":`** in its entrypoint, as CPython already requires when no preload is set. An entrypoint without that guard now runs a second copy of itself inside the fork server, which then never starts a child.
+
 ## [0.26.0] - 2026-12-07
 
 This release adds isolated execution, a capability for running pure work on untrusted input away from the caller's process, and moves a bounded in-process thread pool into JASIL. Nothing existing changes: a platform built from the same settings gains `Platform.isolation` on `process://`, and no extra is needed.

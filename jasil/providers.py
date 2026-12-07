@@ -1475,7 +1475,15 @@ class IsolationError(RuntimeError):
 
 
 class IsolationTimeoutError(IsolationError):
-    """The isolated call ran past its timeout and was stopped."""
+    """The isolated call ran past its wall-clock timeout and was stopped."""
+
+
+class IsolationCpuLimitError(IsolationError):
+    """The isolated call spent more CPU time than its limit and was stopped.
+
+    The CPU time pure work spends depends on its input alone, so this says the input made the work run too long; a
+    wall-clock :class:`IsolationTimeoutError`, which a busy host also reaches, does not.
+    """
 
 
 class IsolationMemoryError(IsolationError):
@@ -1518,7 +1526,8 @@ class IsolationProvider(Protocol):
     - The call is synchronous and blocks the calling thread. A backend adds no concurrency and no pool; the
       caller's own threads bound how many calls run at once.
 
-    The backend decides what isolation the limits buy: ``process://`` enforces both, ``inline://`` neither.
+    The backend decides what isolation the limits buy: ``process://`` enforces the timeout, the memory limit and the
+    CPU-time limit, ``inline://`` none of them.
     """
 
     def run[R, *Ts](
@@ -1528,6 +1537,7 @@ class IsolationProvider(Protocol):
         *args: *Ts,
         timeout: float,
         memory_limit: int | None = None,
+        cpu_limit: int | None = None,
     ) -> R:
         """Call ``target(*args)`` in isolation and return its result.
 
@@ -1536,15 +1546,19 @@ class IsolationProvider(Protocol):
             *args: Its positional arguments.
             timeout: Seconds the call may take, wall clock, start included; a positive, finite number.
             memory_limit: Bytes of memory the call may use, or ``None`` for no limit; a positive integer.
+            cpu_limit: Seconds of CPU time the call may spend, or ``None`` for no limit; a positive integer. Set
+                ``timeout`` above it, so work that keeps the CPU busy reaches this limit first and only a stall
+                reaches the wall-clock deadline.
 
         Returns:
             What ``target`` returned.
 
         Raises:
             IsolationTimeoutError: When the call ran past ``timeout``.
+            IsolationCpuLimitError: When the call spent more than ``cpu_limit`` of CPU time.
             IsolationMemoryError: When the call ran out of memory.
             IsolationCrashedError: When the call ended without a result or an exception it could deliver.
-            ValueError: When ``timeout`` or ``memory_limit`` is out of range.
+            ValueError: When ``timeout``, ``memory_limit`` or ``cpu_limit`` is out of range.
             TypeError: When an argument cannot be pickled. A ``target`` that cannot be pickled by name raises what
                 ``pickle`` raises for it: ``pickle.PicklingError`` for a lambda, and for a nested function too
                 from Python 3.14 (``AttributeError`` before).
