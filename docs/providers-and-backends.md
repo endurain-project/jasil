@@ -1241,9 +1241,9 @@ every thread in the child, so work that runs on several cores can spend more
 CPU time than wall-clock time, and a larger `cpu_limit` can be what it needs.
 
 On POSIX, `process://` sets `RLIMIT_CPU` in the child before the target runs.
-The kernel sends `SIGXCPU` at the soft limit, `cpu_limit`, which ends a Python
-process, and `SIGKILL` at the hard limit a second later, for a target that
-handles `SIGXCPU`. A child ended by `SIGXCPU` raises `IsolationCpuLimitError`,
+The kernel sends `SIGXCPU` at the soft limit, which ends a Python process, and
+`SIGKILL` at the hard limit a second later, for a target that handles
+`SIGXCPU`. A child ended by `SIGXCPU` raises `IsolationCpuLimitError`,
 also when the limit was one the host set on its own process and `cpu_limit` was
 `None`. A child ended by `SIGKILL` is an `IsolationCrashedError`, as an
 out-of-memory kill is. A lower hard limit already in force stays, and the target
@@ -1256,8 +1256,11 @@ to keep.
 
 Keep two things in mind when sizing the limit:
 
-- **It counts the whole child** since it was forked: unpickling the arguments
-  and importing modules that were not preloaded count, as the target does.
+- **It counts the target alone.** The kernel counts the child's CPU time since
+  it was forked, so the soft limit is `cpu_limit` past the CPU time the child
+  spent before the target runs (unpickling the arguments, importing modules
+  that were not preloaded), rounded up to a whole second. The target gets at
+  least `cpu_limit` seconds and less than `cpu_limit + 1`.
 - **It is whole seconds**, as the kernel counts it, so `cpu_limit` is an `int`.
 
 Windows has no CPU-time limit a process can set on itself, so there `cpu_limit`
