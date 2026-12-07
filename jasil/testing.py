@@ -109,7 +109,7 @@ def _prefer_memory(
     memory: jasil_settings.JasilSettings,
     refused: object,
 ) -> jasil_settings.JasilSettings:
-    """Pick the ``memory://`` variant, unless the consistency check refuses it under enforcement."""
+    """Pick the in-process variant (``memory://``, ``inline://``) unless an enforced consistency check refuses it."""
     return memory if not refused or not memory.enforce_deployment_consistency else configured
 
 
@@ -144,7 +144,10 @@ def install_test_platform(
             consistency, where ``memory://`` would fail the build; mail then
             stays unset and sending raises. An unset ``realtime_uri`` becomes
             ``memory://`` under the same rule, so hints are delivered inline
-            and can be captured with :func:`capture_hints`.
+            and can be captured with :func:`capture_hints`. An unset ``isolation.uri``
+            becomes ``inline://`` under the same rule, so isolated calls run in the
+            test's thread without starting a process, and still refuse what could
+            not be pickled.
         sources: Runtime sources to build the platform with, so a host can test
             against a source. Mail with a source skips the ``memory://``
             substitution above: the source decides what mail does.
@@ -178,6 +181,15 @@ def install_test_platform(
                 topology=capabilities.topology_of(recording),
                 mail_uri=recording.mail.uri,
                 mail_label="mail.uri",
+            ),
+        )
+    if not configured.isolation.uri:
+        inline = replace(configured, isolation=replace(configured.isolation, uri="inline://"))
+        configured = _prefer_memory(
+            configured,
+            inline,
+            capabilities.check_isolation_consistency(
+                topology=capabilities.topology_of(inline), isolation_uri="inline://", isolation_label="isolation.uri"
             ),
         )
     jasil_settings.configure(configured)

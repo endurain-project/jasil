@@ -8,6 +8,38 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-07
+
+This release adds isolated execution, a capability for running pure work on untrusted input away from the caller's process, and moves a bounded in-process thread pool into JASIL. Nothing existing changes: a platform built from the same settings gains `Platform.isolation` on `process://`, and no extra is needed.
+
+### Added
+
+- **`IsolationProvider`, a new capability on `Platform.isolation`.** `run(target, /, *args, timeout, memory_limit=None)` calls a module-level `target` with picklable arguments away from the caller's process and returns its picklable result. See [IsolationProvider](docs/providers-and-backends.md#isolationprovider).
+  - An exception the target raises reaches the caller with its type and message, and the child's traceback as an exception note.
+  - The backend's own failures are `IsolationTimeoutError`, `IsolationMemoryError` and `IsolationCrashedError` (with `exitcode` and `signal`), all subclasses of `IsolationError` (a `RuntimeError`). They are exported from `jasil`.
+- **`process://`**, the default in every profile, runs each call in its own daemon child process, which it kills at the timeout.
+  - The child comes from an explicit `forkserver` context on POSIX, or from `spawn` where there is no fork server. The threaded parent is never forked.
+  - The call returns by its timeout whatever stalls: starting the child (pickling, or waiting for the fork server and its preload), its run, or the transfer of its answer. Only that child is killed, and a helper thread reaps it in the background. While the caller waits, the GIL is free for the parent's other threads.
+  - On Linux the child caps its memory with `RLIMIT_DATA` before the target runs. Outside Linux `memory_limit` is not applied, and the backend logs a WARNING when built.
+- **`inline://`** runs the call in the calling thread with no timeout, memory limit or isolation, for development and tests. It still checks the contract: a call, result or exception that plain `pickle` cannot pickle and rebuild is refused.
+- **`IsolationSettings`** (`JasilSettings.isolation`):
+  - `uri`: `process://` or `inline://`. Unset, it resolves to `process://` (`JasilSettings.resolved_isolation_uri`).
+  - `preload`: modules the fork server imports once, so each child starts with them loaded. Measured on Python 3.15, a child that imports numpy, fitdecode and defusedxml starts in 7 ms with them preloaded, against 41 ms without and 80 ms under `spawn`. `build_platform` hands the preload to the fork server, which starts on the first isolated call. See [Preloading modules](docs/providers-and-backends.md#preloading-modules).
+- **A seventh deployment-consistency rule**, `jasil.capabilities.check_isolation_consistency`: `inline://` is refused in a multi-process deployment. The startup report has an `isolation` row.
+- **`jasil.local_pool.BoundedPool`** (with **`PoolFullError`**), a thread pool for background work without durable jobs. It holds at most `max_pending` jobs, running and queued together, and refuses one past that. See [Background work without durable jobs](docs/durable-jobs.md#background-work-without-durable-jobs).
+  - Its threads start on the first job and again after `shutdown()`, which cancels every queued job at once; `shutdown(wait=True)` also waits for jobs on threads an earlier shutdown released.
+  - `submit_if_running` takes a job only while the threads run, so a chain of jobs that each queue the next one ends at shutdown.
+  - A job's slot is free before its done callbacks run, so a callback can submit the next job.
+  - Each job runs under a copy of the submitter's `contextvars` context, which an optional `prepare_context` hook adjusts first.
+  - An exception that escapes a job is logged at ERROR with the pool's and the job's name.
+  - Moved from Endurain. `PoolFullError` is a `RuntimeError` here; the host maps it to its own 503.
+
+### Changed
+
+- `jasil.testing.install_test_platform` selects `inline://` when `isolation.uri` is unset, unless the settings describe a multi-process deployment that enforces consistency. A host's tests then start no processes.
+- Refreshed the locked dependency graph, in all extras and groups, to the newest releases allowed by the supply-chain cooldown, uv included (0.13.10 in the lock; `required-version` already admits the newest 0.13 release). Raised every minimum to its locked version: `sqlalchemy` 2.1.9, `pydantic` 2.14.4, `redis` 8.2.0, `boto3` 1.44.12 and `fastapi` 0.165.0 among the runtime extras.
+- Updated the pinned GitHub Actions to their newest releases outside the cooldown: `astral-sh/setup-uv` 10.4.0, `github/codeql-action` 4.39.5 and `ossf/scorecard-action` 2.6.0. Every other action was already on its newest release.
+
 ## [0.25.0] - 2026-11-24
 
 **Breaking for a host that implements `ClockProvider` itself**: the protocol has a new method, `sleep`. Under `jasil.testing.install_test_platform`, `memory://` state now stands still until the test advances the clock; see **Upgrading**.

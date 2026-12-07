@@ -722,3 +722,63 @@ Queue rotation is intentionally in-memory and resets when a worker process
 restarts. It prevents starvation across batches in a healthy process; it is not
 a global scheduling guarantee across repeated crashes or deployments. Use
 queue-specific process groups when queues require independent capacity.
+
+## Background work without durable jobs
+
+With durable jobs off, background work runs on threads of the host's process,
+and nothing retries it. `jasil.local_pool.BoundedPool` keeps that work bounded.
+It counts the jobs it holds, running and queued together, and refuses one past
+`max_pending` with `PoolFullError`, so the caller can answer with a 503 or drop
+the job instead of queueing it without limit.
+
+```python
+import jasil.local_pool
+
+imports = jasil.local_pool.BoundedPool(
+    "activity-import",
+    workers=2,
+    max_pending=8,
+    prepare_context=forget_current_request,  # the host's own: clears what must not follow the job
+)
+
+imports.require_capacity()  # refuse before accepting an upload
+future = imports.submit(import_activity, upload_id)
+```
+
+| Method | Behaviour |
+|---|---|
+| `submit(run, *args, **kwargs)` | Queue the job, or raise `PoolFullError` at once when the pool is full. |
+| `submit_waiting(wait_seconds, run, ...)` | Wait up to `wait_seconds` (non-negative and finite) for a slot, then raise `PoolFullError`. |
+| `submit_if_running(run, ...)` | Queue the job only while the threads are running, and return `None` after `shutdown()`. For a job that queues its own continuation, so the chain ends at shutdown. |
+| `has_capacity()` / `require_capacity()` | Advisory checks. Another thread may take the slot before you submit. |
+| `shutdown(*, wait=False)` | Stop taking jobs on the current threads, cancel the queued ones, which free their slots at once, and release the threads. With `wait=True`, wait for the jobs still running, including those on threads an earlier shutdown released. |
+
+- **Threads start on the first job**, and a submit after `shutdown()` starts them
+  again. `submit_if_running` does not, so a chain ends at shutdown instead of
+  starting threads the interpreter would wait for at exit; it also returns `None`
+  when a shutdown lands while it prepares the job, even if new threads have
+  started since, and for a job running on threads a shutdown released, which
+  cannot continue on the new ones.
+- **`workers` holds across a restart.** A job still running on threads a
+  shutdown released counts against it. The pool keeps its own queue and hands a
+  job to a thread only when a worker is free, so a job that waits is on no
+  thread, and a later `shutdown()` cancels it.
+- **Each job runs under a copy of the submitter's `contextvars` context**, so a
+  correlation id or request id still reaches its logs. `prepare_context` runs
+  inside that copy, on the submitting thread, before the job is queued. Clear
+  there what belongs to the request and not to the job, such as the request an
+  audit trail reads its actor from. The submitter's own context is untouched.
+- **A slot is released when the job ends**, however it ended, before its future is settled, so a done callback may submit the next job; or when it leaves
+  the queue unrun. `shutdown()` frees the slots of the jobs it cancels at once.
+  A job its submitter cancelled while queued keeps its slot until the pool
+  reaches it and skips it, so the queue never holds more than `max_pending`
+  jobs. A cancelled job's callbacks run outside the pool's locks, so one may
+  call back into the pool. An exception that escapes a job is logged at ERROR
+  with the pool's and the job's name, so nobody has to read the future.
+- `PoolFullError` is a `RuntimeError`. Map it to your own "service unavailable"
+  answer.
+- `workers` must be at least 1 and `max_pending` at least `workers`; anything
+  else raises `ValueError`.
+
+The pool is in-process and does not survive a restart: a queued job is lost
+with the process. Work that must not be lost belongs in a durable job.

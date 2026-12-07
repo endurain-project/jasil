@@ -1,7 +1,7 @@
 """Startup capability report and deployment-consistency checks.
 
 Renders how each infrastructure capability (state, storage, events, realtime, lock,
-mail, geocoding, clock)
+mail, geocoding, isolation, clock)
 is wired for a human-readable startup log, and detects fatal inconsistencies — a
 deployment that *requires* a shared backend but resolves one to a process- or
 node-local implementation.
@@ -14,7 +14,7 @@ profile, more than one web worker, or standalone job workers — is decided in o
 place, :func:`~jasil.profile.resolve_topology`, so a new kind of process needs no
 change here.
 
-Six consistency rules are enforced (a capability the host disabled with ``none://`` has nothing to diverge and is
+Seven consistency rules are enforced (a capability the host disabled with ``none://`` has nothing to diverge and is
 exempt):
 
 - **Cross-process backends** — ephemeral *state* (rate limiting, escalating gates,
@@ -39,6 +39,10 @@ exempt):
 - **Mail** must not resolve to the recording ``memory://`` backend when the
   topology is multi-process: every process would keep its own outbox and no
   message would ever be delivered. Validated by :func:`check_mail_consistency`.
+- **Isolation** must not resolve to ``inline://`` when the topology is
+  multi-process: a deployment of several processes is not a developer's single
+  process, and inline runs untrusted work in the caller's process with no timeout
+  or memory limit. Validated by :func:`check_isolation_consistency`.
 - **Job workers** may not be declared standalone while durable jobs are
   disabled: the declaration would make every process stricter for consumers that
   cannot exist. Validated by :func:`check_job_worker_consistency`.
@@ -46,7 +50,7 @@ exempt):
 The *clock* is always the system clock, so its default is never a fatal choice
 here.
 
-:func:`check_deployment_consistency` applies all six to a
+:func:`check_deployment_consistency` applies all seven to a
 :class:`~jasil.settings.JasilSettings`, and ``jasil.container.build_platform``
 calls it at startup: an inconsistency raises unless the host sets
 ``enforce_deployment_consistency=False``, which downgrades it to a warning.
@@ -100,7 +104,7 @@ class CapabilityRow:
     """One line of the capability report.
 
     Attributes:
-        name: Capability name (state / storage / events / realtime / lock / mail / clock).
+        name: Capability name (state / storage / events / realtime / lock / mail / geocoding / isolation / clock).
         backend: The resolved backend (e.g. ``memory``, ``local``, ``system``).
         source: Where the value came from (setting name or ``profile default``).
     """
@@ -233,6 +237,11 @@ def build_capability_report(settings: JasilSettings, sources: RuntimeSources | N
         CapabilityRow("lock", _scheme_of(settings.resolved_lock_uri), _source_of(settings.lock_uri, "lock_uri")),
         mail_row,
         geocoding_row,
+        CapabilityRow(
+            "isolation",
+            _scheme_of(settings.resolved_isolation_uri),
+            _source_of(settings.isolation.uri, "isolation.uri"),
+        ),
         CapabilityRow("clock", "system", "always the system clock"),
     )
     return CapabilityReport(topology=topology_of(settings), rows=rows)
@@ -261,7 +270,7 @@ def check_deployment_consistency(settings: JasilSettings) -> list[str]:
     """Return every fatal wiring inconsistency in ``settings`` (empty when sound).
 
     The entry point ``build_platform`` uses: it resolves the capability URIs the
-    profile would actually build from, then applies all six rules to them.
+    profile would actually build from, then applies all seven rules to them.
 
     Args:
         settings: The configuration the platform is being built from.
@@ -318,6 +327,11 @@ def check_deployment_consistency(settings: JasilSettings) -> list[str]:
         *check_job_worker_consistency(
             topology=topology,
             jobs_enabled=settings.jobs.enabled,
+        ),
+        *check_isolation_consistency(
+            topology=topology,
+            isolation_uri=settings.resolved_isolation_uri,
+            isolation_label="isolation.uri",
         ),
     ]
 
@@ -496,6 +510,37 @@ def check_mail_consistency(
         f"{mail_label} resolves to the in-memory mail recorder, but this deployment runs multiple "
         f"processes ({topology.multi_process_reason}), and no message would ever be delivered. Point it "
         f"at a relay (smtp:// or smtps://), or leave it unset."
+    ]
+
+
+def check_isolation_consistency(
+    *,
+    topology: DeploymentTopology,
+    isolation_uri: str,
+    isolation_label: str,
+) -> list[str]:
+    """Return a fatal issue when a multi-process deployment runs isolated work inline.
+
+    ``inline://`` calls the target in the caller's thread with no timeout and no memory limit, so a hostile input
+    can hold or crash the very process that serves requests. In a single process that is a developer's machine or a
+    test; a deployment of several processes is not, and must use ``process://``.
+
+    Args:
+        topology: The deployment topology.
+        isolation_uri: The resolved isolation URI.
+        isolation_label: The setting backing isolation (for the message).
+
+    Returns:
+        A single-item issue list when misconfigured; empty otherwise.
+    """
+    if not topology.multi_process:
+        return []
+    if _scheme_of(isolation_uri.strip().lower()) != "inline":
+        return []
+    return [
+        f"{isolation_label} resolves to inline://, which runs isolated work in the calling process with no timeout "
+        f"or memory limit, but this deployment runs multiple processes ({topology.multi_process_reason}). Point it "
+        f"at process://, or leave it unset."
     ]
 
 

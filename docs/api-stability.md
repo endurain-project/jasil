@@ -37,6 +37,7 @@ modules:
 | `jasil.deps` | `get_platform`, `get_state`, `get_storage`, `get_events`, `get_lock`, `get_clock`, `get_mail`, `get_realtime`, `get_geocoding`, and the order they resolve a platform in. |
 | `jasil.jobs.service` | `start_job_worker`, `run_job_worker`, `stop_job_worker`, `schedule_job_maintenance`, `build_runner`. |
 | `jasil.retention` | `prune_expired_records`, `schedule_retention_maintenance`. |
+| `jasil.local_pool` | `BoundedPool` (its constructor, `name`, `has_capacity`, `require_capacity`, `submit`, `submit_waiting`, `submit_if_running`, `shutdown`, the bound counting running and queued jobs together, the submitter's context with `prepare_context` applied, and an escaped exception logged rather than raised) and `PoolFullError`. |
 | `jasil.audit` | Every name in its `__all__` except `reset`: the catalog (`AuditAction`, `AuditCatalog`, `Category`, `Severity`, `Outcome`, `get_catalog`, the built-in actions and their details models), the context (`AuditContext`, `ActorType`, `Source`, `set_context`, `get_context`, `audit_context`, `configure_provider`, `reset_context`), the write paths (`stage`, `stage_many`, `record_detached`, `AuditRecord`, `get_audit_health`, `ensure_instance_id`), the query surface (`list_entries`, `get_entry`, `summary`, `list_catalog`, `verify_checkpoints` and the schemas they return), maintenance (`run_audit_maintenance`, `schedule_audit_maintenance`, `sync_catalog`, `configure_retention_source`, `AuditRetention`) and the SQL helpers (`grants_sql`, `retention_floor_sql`). The underscore modules (`jasil.audit._postgres`) are private. A host's architecture test should treat `jasil.audit` as public surface. |
 | `jasil.jobs` | `lease_lost`, `DeferJob`, `ContinueJob`. |
 | `jasil.jobs.registry` | `JobHandlerRegistry` (including its queue registration contract and the `on_dead_letter` callback contract: at-least-once within 10 deliveries and a 7-day window, delivered by the scheduled sweep, idempotent), `DeadLetterCallback`, `DEFAULT_QUEUE`, `MAX_QUEUE_NAME_LENGTH`, `MAX_SUBSCRIBER_ID_LENGTH`, `validate_queue_name`, and the process-wide `registry`. |
@@ -61,6 +62,14 @@ place of, the one a running replica reads. 0.8 writes version 2 and still reads
 version 1 (`{"v": 1, "user_id", "hint"}`, its `user_id` delivered as the key
 `str(user_id)`). The default 4096-byte cap may grow
 but will not shrink within a minor series.
+
+`IsolationProvider.run` and its contract are covered: a module-level target and
+picklable arguments and result, passed by value by a backend that isolates; the target's own exception
+re-raised with its type and message; `IsolationTimeoutError`,
+`IsolationMemoryError` and `IsolationCrashedError` (with `exitcode` and `signal`)
+as the backend's own failures, all subclasses of `IsolationError`; a
+synchronous call with no added concurrency. Which limit enforces `memory_limit`
+on `process://`, and on which platforms, is documented, not frozen.
 
 Adding a method to a protocol is **breaking** — every host-supplied backend would
 have to implement it. Adding an optional keyword argument with a default is not.
@@ -104,7 +113,7 @@ Removing a column is a major change. Adding a nullable one is not.
 
 `StateBackendUnavailableError`, `StorageBackendUnavailableError`,
 `StorageKeyConflictError`, `StorageSizeLimitError`, `StorageUploadSessionError`,
-`UnsupportedEventVersionError`, `UnknownAuditActionError`, `AuditDetailsError`, `AuditSinkConflictError`, and `CapabilityDisabledError` — what raises them and what they inherit from — and the `transient` keyword and attribute of `StorageBackendUnavailableError`.
+`UnsupportedEventVersionError`, `UnknownAuditActionError`, `AuditDetailsError`, `AuditSinkConflictError`, `CapabilityDisabledError`, `IsolationError`, `IsolationTimeoutError`, `IsolationMemoryError`, `IsolationCrashedError` and `PoolFullError` — what raises them and what they inherit from — the `transient` keyword and attribute of `StorageBackendUnavailableError`, and the `exitcode` and `signal` attributes of `IsolationCrashedError`.
 
 ## Not covered
 
@@ -158,7 +167,7 @@ wiring and tests:
 ### Backend classes
 
 The classes in the `jasil.backends` modules (`MemoryState`, `RedisState`,
-`LocalStorage`, `S3Storage`, `SmtpMail` and the rest; none is exported from the
+`LocalStorage`, `S3Storage`, `SmtpMail`, `ProcessIsolation`, `InlineIsolation` and the rest; none is exported from the
 package itself), with their constructors and any method
 beyond the protocol they implement. A backend is chosen by its URI scheme, which
 is covered, and used through its provider protocol, which is covered too. The two

@@ -16,6 +16,7 @@ import jasil.jobs.registry as jobs_registry
 import jasil.runtime as platform_runtime
 import jasil.settings as jasil_settings
 import jasil.testing as jasil_testing
+from jasil.backends.isolation_inline import InlineIsolation
 from jasil.backends.state_memory import MemoryState
 from jasil.backends.storage_local import LocalStorage
 from jasil.profile import DeploymentProfile, JobWorkerMode
@@ -237,6 +238,33 @@ class TestInstallTestPlatform:
         jasil_testing.install_test_platform(tmp_path)
 
         assert jasil_settings.get_settings().data_dir == str(tmp_path)
+
+
+class TestTestIsolation:
+    def test_an_unset_uri_runs_inline(self, tmp_path):
+        platform = jasil_testing.install_test_platform(tmp_path)
+
+        assert isinstance(platform.isolation, InlineIsolation)
+
+    @pytest.mark.parametrize(("enforce", "expected"), [(True, None), (False, "inline://")])
+    def test_a_multi_process_deployment_runs_inline_only_without_enforcement(
+        self, tmp_path, monkeypatch, enforce, expected
+    ):
+        built = []
+        monkeypatch.setattr(jasil_testing, "build_platform", lambda configured, **_: built.append(configured))
+        monkeypatch.setattr(platform_runtime, "set_active_platform", lambda _platform: None)
+        configured = jasil_settings.JasilSettings(web_workers=4, enforce_deployment_consistency=enforce)
+
+        jasil_testing.install_test_platform(tmp_path, settings=configured)
+
+        assert built[0].isolation.uri == expected
+
+    def test_an_explicit_uri_is_respected(self, tmp_path):
+        configured = jasil_settings.JasilSettings(isolation=jasil_settings.IsolationSettings(uri="process://"))
+
+        platform = jasil_testing.install_test_platform(tmp_path, settings=configured)
+
+        assert not isinstance(platform.isolation, InlineIsolation)
 
 
 class TestTestRealtime:

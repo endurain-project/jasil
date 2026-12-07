@@ -9,7 +9,8 @@ code resolve the same instance.
 Every capability resolves its backend by URI scheme, independently of the
 profile: ``memory``/``redis`` for the state URI; ``local``/``s3``/``none`` for the storage
 URI; ``memory``/``redis``/``none`` for the events and realtime URIs;
-``noop``/``postgres-advisory`` for the lock URI. ``none`` disables the capability.
+``noop``/``postgres-advisory`` for the lock URI; ``process``/``inline`` for the isolation URI. ``none``
+disables the capability.
 The deployment profile only shapes the *defaults* those URIs resolve to (see the ``resolved_*`` properties on
 :class:`~jasil.settings.JasilSettings`), so ``local``, ``distributed``, and
 ``custom`` all build the same way — the profile just picks memory-vs-Redis and
@@ -37,6 +38,8 @@ from jasil.backends.events_inprocess import InProcessEventBus
 from jasil.backends.events_none import NullEventBus
 from jasil.backends.events_redis import RedisStreamEventBus
 from jasil.backends.geocoding_http import HttpGeocoding, NullGeocoding, resolve_reverse_endpoint
+from jasil.backends.isolation_inline import InlineIsolation
+from jasil.backends.isolation_process import ProcessIsolation
 from jasil.backends.lock_noop import NoopLock
 from jasil.backends.lock_pg import PgAdvisoryLock
 from jasil.backends.mail_memory import MemoryMail, NullMail
@@ -55,6 +58,7 @@ from jasil.providers import (
     EventBusProvider,
     EventRecorder,
     GeocodingProvider,
+    IsolationProvider,
     LockProvider,
     MailProvider,
     RealtimeProvider,
@@ -107,6 +111,9 @@ class Platform:
             processes holding client connections need to); :meth:`close` stops it.
             A :class:`~jasil.backends.realtime_none.NullRealtime` that drops hints when
             ``realtime_uri`` (or ``events_uri``, when it is unset) is ``none://``.
+        isolation: Runs a call away from the caller's process, with a timeout and a memory limit. Defaults
+            to an :class:`~jasil.backends.isolation_inline.InlineIsolation`, so a hand-built ``Platform`` need
+            not supply it; ``build_platform`` selects ``process://`` unless ``isolation.uri`` says otherwise.
     """
 
     profile: DeploymentProfile
@@ -120,6 +127,7 @@ class Platform:
     mail: MailProvider = field(default_factory=NullMail)
     realtime: RealtimeProvider = field(default_factory=InProcessRealtime)
     audit_sink: AuditSink | None = None
+    isolation: IsolationProvider = field(default_factory=InlineIsolation)
     # The shared Redis clients this platform's backends took, which :meth:`close` gives back. Set by
     # ``build_platform``; a platform assembled by hand took none through it and releases none.
     _shared_redis: list[redis_clients.ClientKey] = field(default_factory=list, repr=False, compare=False)
@@ -201,6 +209,8 @@ def build_platform(
     # Built first: it does no I/O beyond a DNS lookup (``secure=False`` only), so a
     # mistyped mail setting fails before any Redis client is connected and left open.
     mail = _build_runtime_mail(settings, clock, sources.mail) if sources.mail else _build_mail(settings, clock)
+    # No I/O either: the fork server starts on the first isolated call.
+    isolation = _build_isolation(settings)
     with redis_clients.track_acquisitions() as shared_redis:
         try:
             state = _build_state(settings, clock)
@@ -232,6 +242,7 @@ def build_platform(
         recorder=recorder,
         realtime=realtime,
         audit_sink=audit_sink,
+        isolation=isolation,
         _shared_redis=shared_redis,
     )
 
@@ -331,6 +342,26 @@ def _build_realtime(settings: JasilSettings) -> RealtimeProvider:
 
         return RedisRealtime.from_uri(realtime_uri, channel=settings.realtime_channel)
     raise _unsupported_scheme("realtime_uri", realtime_uri)
+
+
+def _build_isolation(settings: JasilSettings) -> IsolationProvider:
+    """Resolve the isolation backend; ``process://`` hands ``isolation.preload`` to the fork server.
+
+    Raises:
+        ValueError: On a value that is not a ``scheme://`` URI, an unsupported scheme, or a URI that carries more
+            than its scheme.
+    """
+    uri = settings.resolved_isolation_uri
+    scheme, separator, rest = uri.partition("://")
+    # Without the separator the consistency check reads no scheme, so ``inline`` must not build inline either.
+    if not separator or scheme not in ("process", "inline"):
+        raise _unsupported_scheme("isolation.uri", uri)
+    if rest:
+        raise ValueError(f"isolation.uri takes no host or path: use {scheme}://")
+    if scheme == "inline":
+        logger.warning("Isolation is inline:// (calls run in the calling thread with no timeout or memory limit)")
+        return InlineIsolation()
+    return ProcessIsolation(preload=settings.isolation.preload)
 
 
 def _build_audit_sink(settings: JasilSettings) -> AuditSink | None:
