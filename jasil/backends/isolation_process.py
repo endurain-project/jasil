@@ -18,6 +18,13 @@ before the first isolated call wins; ``spawn`` has no server and ignores it. The
 one started in a process that then forks its workers belongs to that parent, and every isolated call in the workers
 would fail.
 
+**The entrypoint is preloaded too.** CPython's own preload is ``["__main__"]``: the fork server imports the script the
+process was started from, as ``__mp_main__``, so a child does not run it again before its target. Setting a preload
+replaces that list, so the backend sets ``["__main__", *preload]``. Python 3.12, and 3.13 before the fix for
+gh-126631, never preload ``__main__``, so there every child runs the entrypoint again. CPython skips a preloaded
+module that fails to import without a word, so each child, before its target runs, names the preloaded modules it
+started without, and the parent logs each one once.
+
 **Memory limit.** On Linux the child caps its data segment with ``RLIMIT_DATA`` before the target runs: since
 Linux 4.7 it counts every private writable mapping, so an allocation through ``malloc`` or ``mmap`` (numpy's
 included) past the limit fails with ``MemoryError``. ``RLIMIT_AS`` is not used: it also counts address space that
@@ -25,17 +32,26 @@ is reserved but unused (64 MiB malloc arenas per thread) and read-only file mapp
 its figure. The limit covers the whole child, interpreter and preloaded modules included. No other platform has a
 limit that holds for ``mmap``, so elsewhere ``memory_limit`` is not applied, which the backend logs when built.
 
+**CPU-time limit.** On POSIX the child sets ``RLIMIT_CPU`` before the target runs: the kernel sends ``SIGXCPU`` at the
+soft limit, which ends a Python process, and ``SIGKILL`` at the hard limit a second later, for a target that handles
+``SIGXCPU``. A child ended by ``SIGXCPU`` is an :class:`~jasil.providers.IsolationCpuLimitError`, not a crash. The
+child sets ``RLIMIT_CORE`` to 0 with it, so the signal's default core dump writes no core file. The limit counts the
+CPU time of every thread of the child since it was forked, its unpickling and imports included. Windows has no such
+limit, so there ``cpu_limit`` is not applied, which the backend logs when built.
+
 Every child is a daemon, so the parent ends any still running when it exits normally.
 
 **Exit status under concurrent calls.** ``Process.start()`` polls every other child of the process, and CPython's
 fork-server ``Popen.poll`` reads a child's status without a lock: when it and a helper's reap read one child at once,
-the second reader stores 255. A crash then rarely reports exit code 255 instead of the child's own code or signal.
+the second reader stores 255. A crash then rarely reports exit code 255 instead of the child's own code or signal, and
+a child ended by ``SIGXCPU`` is then reported as that crash rather than as running past its CPU-time limit.
 Holding one lock across every start and status read would prevent it, but a start that stalls would then stall
 every other call's start, so the race is left to CPython.
 """
 
 import logging
 import multiprocessing
+import os
 import signal
 import sys
 import threading
@@ -47,7 +63,7 @@ from multiprocessing.process import BaseProcess
 from multiprocessing.reduction import ForkingPickler
 from typing import TYPE_CHECKING, Any
 
-from jasil.providers import IsolationCrashedError, IsolationMemoryError, IsolationTimeoutError
+from jasil.providers import IsolationCpuLimitError, IsolationCrashedError, IsolationMemoryError, IsolationTimeoutError
 
 if TYPE_CHECKING:
     # For the annotation only: ``ForkServerContext`` exists only on POSIX.
@@ -57,8 +73,11 @@ logger = logging.getLogger(__name__)
 
 # Only Linux has a memory limit that holds for ``mmap`` too (``RLIMIT_DATA``, see the module docstring).
 _APPLIES_MEMORY_LIMIT = sys.platform == "linux"
+# ``RLIMIT_CPU`` is POSIX; elsewhere there is no ``resource`` module.
+_APPLIES_CPU_LIMIT = os.name == "posix"
 
-# What the child sends back: a tag, then the result, the exception or a description of what could not be sent.
+# What the child sends back: a tag, then the result, the exception or a description of what could not be sent, then
+# the preloaded modules it started without.
 _RESULT = "result"
 _RAISED = "raised"
 _OUT_OF_MEMORY = "out_of_memory"
@@ -76,11 +95,12 @@ class ProcessIsolation:
     """
 
     def __init__(self, *, preload: Sequence[str] = ()) -> None:
-        """Choose the start method and hand ``preload`` to the fork server.
+        """Choose the start method and hand ``preload``, after the entrypoint, to the fork server.
 
         Args:
             preload: Modules the fork server imports once when it starts, so each child starts with them loaded.
-                Ignored under ``spawn``, and when this process's fork server is already running.
+                The entrypoint (``__main__``) is preloaded before them. Ignored under ``spawn``, and when this
+                process's fork server is already running.
         """
         self._context: ForkServerContext | SpawnContext = (
             multiprocessing.get_context("forkserver")
@@ -88,13 +108,19 @@ class ProcessIsolation:
             else multiprocessing.get_context("spawn")
         )
         self.start_method = self._context.get_start_method()
+        self._preload: tuple[str, ...] = ()
         if preload and self.start_method == "forkserver":
-            self._context.set_forkserver_preload(list(preload))
+            self._preload = tuple(preload)
+            self._context.set_forkserver_preload(["__main__", *preload])
+        self._reported_unloaded: set[str] = set()
+        self._report_lock = threading.Lock()
         if not _APPLIES_MEMORY_LIMIT:
             logger.warning(
-                "Isolated calls run in a child process, but memory limits are not applied on %s; "
-                "only the timeout is enforced",
-                sys.platform,
+                "Isolated calls run in a child process, but memory limits are not applied on %s", sys.platform
+            )
+        if not _APPLIES_CPU_LIMIT:
+            logger.warning(
+                "Isolated calls run in a child process, but CPU-time limits are not applied on %s", sys.platform
             )
 
     def run[R, *Ts](
@@ -104,6 +130,7 @@ class ProcessIsolation:
         *args: *Ts,
         timeout: float,
         memory_limit: int | None = None,
+        cpu_limit: int | None = None,
     ) -> R:
         """Call ``target(*args)`` in a child process and return its result.
 
@@ -113,6 +140,7 @@ class ProcessIsolation:
             timeout: Seconds the call may take, wall clock, the child's start included; the call returns by then
                 whatever stalls.
             memory_limit: Bytes the child may hold in private writable memory (Linux), or ``None``.
+            cpu_limit: Seconds of CPU time the child may spend (POSIX), or ``None``.
 
         Returns:
             What ``target`` returned.
@@ -120,26 +148,43 @@ class ProcessIsolation:
         Raises:
             IsolationTimeoutError: When the call ran past ``timeout``; the child was killed, and is reaped in the
                 background.
+            IsolationCpuLimitError: When the child was ended for spending more than ``cpu_limit`` of CPU time.
             IsolationMemoryError: When the child ran out of memory.
             IsolationCrashedError: When the child ended without a result or an exception it could deliver.
-            ValueError: When ``timeout`` or ``memory_limit`` is out of range.
+            ValueError: When ``timeout``, ``memory_limit`` or ``cpu_limit`` is out of range.
             TypeError: When an argument cannot be pickled.
         """
-        _check_limits(timeout, memory_limit)
+        _check_limits(timeout, memory_limit, cpu_limit)
         deadline = time.monotonic() + timeout
         name = f"jasil-isolation-{_name_of(target)}"
         receiver, sender = self._context.Pipe(duplex=False)
         process = self._context.Process(
-            target=_run_child, args=(sender, target, args, memory_limit), name=name, daemon=True
+            target=_run_child,
+            args=(sender, target, args, memory_limit, cpu_limit, self._preload),
+            name=name,
+            daemon=True,
         )
         call = _Call(process, receiver, sender, deadline)
         threading.Thread(target=call.carry_out, name=name, daemon=True).start()
         if not call.settled.wait(max(0.0, deadline - time.monotonic())):
             call.abandon()
-            return _outcome((_TIMED_OUT, None), None, target, timeout, memory_limit)
+            return _outcome((_TIMED_OUT, None), None, target, timeout, memory_limit, cpu_limit)
         if call.start_error is not None:
             raise call.start_error
-        return _outcome(call.message, call.exitcode, target, timeout, memory_limit)
+        self._report_unloaded(call.unloaded)
+        return _outcome(call.message, call.exitcode, target, timeout, memory_limit, cpu_limit)
+
+    def _report_unloaded(self, names: tuple[str, ...]) -> None:
+        """Log each preloaded module a child started without, once: the fork server did not import it."""
+        with self._report_lock:
+            new = [name for name in names if name not in self._reported_unloaded]
+            self._reported_unloaded.update(new)
+        for name in new:
+            logger.warning(
+                "Preloaded module %s was not imported by the fork server, so each isolated call imports it itself; "
+                "it failed to import there, or the fork server was started with another preload",
+                name,
+            )
 
 
 class _Call:
@@ -151,6 +196,7 @@ class _Call:
     Attributes:
         settled: Set once the outcome is known: the child answered, ended without an answer, or could not start.
         message: The child's message, or ``None`` when it ended without one.
+        unloaded: The preloaded modules the child said it started without.
         exitcode: The child's exit code once it is reaped; read by the caller only when there is no message.
         start_error: What ``process.start()`` raised, such as the ``TypeError`` for an argument that cannot be pickled.
     """
@@ -166,6 +212,7 @@ class _Call:
         self._signals_done = False
         self.settled = threading.Event()
         self.message: tuple[str, Any] | None = None
+        self.unloaded: tuple[str, ...] = ()
         self.exitcode: int | None = None
         self.start_error: BaseException | None = None
 
@@ -209,7 +256,7 @@ class _Call:
         else:
             threading.Thread(target=self._reap, name=f"{self._process.name}-reap", daemon=True).start()
         if frame is not None:
-            self.message = _rebuild(frame)
+            self.message, self.unloaded = _rebuild(frame)
         self.settled.set()
 
     def _reap(self) -> None:
@@ -236,17 +283,21 @@ class _Call:
             self._signals_done = True
 
 
-def _check_limits(timeout: float, memory_limit: int | None) -> None:
-    """Refuse a ``timeout`` or ``memory_limit`` the backend cannot honour.
+def _check_limits(timeout: float, memory_limit: int | None, cpu_limit: int | None) -> None:
+    """Refuse a ``timeout``, ``memory_limit`` or ``cpu_limit`` the backend cannot honour.
 
     Raises:
-        ValueError: When ``timeout`` is not a positive, finite number, or ``memory_limit`` is not a positive int.
+        ValueError: When ``timeout`` is not a positive, finite number, or ``memory_limit`` or ``cpu_limit`` is not a
+            positive int.
     """
     # Written so that NaN, for which every comparison is false, is refused too.
     if not 0 < timeout < float("inf"):
         raise ValueError(f"timeout must be a positive, finite number of seconds, not {timeout!r}")
     if memory_limit is not None and (type(memory_limit) is not int or memory_limit <= 0):
         raise ValueError(f"memory_limit must be a positive number of bytes or None, not {memory_limit!r}")
+    # Whole seconds: the kernel's CPU-time limit counts no finer.
+    if cpu_limit is not None and (type(cpu_limit) is not int or cpu_limit <= 0):
+        raise ValueError(f"cpu_limit must be a positive whole number of seconds or None, not {cpu_limit!r}")
 
 
 def _name_of(target: Callable[..., object]) -> str:
@@ -276,13 +327,18 @@ def _receive(receiver: Connection, process: BaseProcess) -> bytes | None:
         return None
 
 
-def _rebuild(frame: bytes) -> tuple[str, Any]:
-    """Unpickle the child's message, as ``Connection.recv`` does; ``(_UNREADABLE, error)`` when it does not unpickle."""
+def _rebuild(frame: bytes) -> tuple[tuple[str, Any], tuple[str, ...]]:
+    """Unpickle the child's message, as ``Connection.recv`` does.
+
+    Returns:
+        The tag and its value, and the preloaded modules the child started without; ``(_UNREADABLE, error)`` and no
+        modules when the message does not unpickle.
+    """
     try:
-        message: tuple[str, Any] = ForkingPickler.loads(frame)
+        kind, value, unloaded = ForkingPickler.loads(frame)
     except Exception as error:  # a result class that does not rebuild in this process
-        return (_UNREADABLE, error)
-    return message
+        return (_UNREADABLE, error), ()
+    return (kind, value), unloaded
 
 
 def _outcome(
@@ -291,14 +347,19 @@ def _outcome(
     target: Callable[..., object],
     timeout: float,
     memory_limit: int | None,
+    cpu_limit: int | None,
 ) -> Any:
     """Return the child's result, or raise what its message or its exit means.
 
     ``exitcode`` is used only when the child sent no message. A child that answered is reaped on its own thread, so
-    its exit code may not be known yet, and an answer that was not delivered is reported without one.
+    its exit code may not be known yet, and an answer that was not delivered is reported without one. A child ended
+    by ``SIGXCPU`` ran past a CPU-time limit: its own, or one the host set on the process without ``cpu_limit``.
     """
     name = _name_of(target)
     if message is None:
+        if exitcode is not None and exitcode < 0 and _signal_name(-exitcode) == "SIGXCPU":
+            limit = f"its CPU-time limit of {cpu_limit} s" if cpu_limit is not None else "a CPU-time limit"
+            raise IsolationCpuLimitError(f"Isolated call to {name} ran past {limit}")
         raise _crashed(f"Isolated call to {name} ended without a result", exitcode)
     kind, value = message
     if kind == _RESULT:
@@ -319,22 +380,38 @@ def _crashed(message: str, exitcode: int | None) -> IsolationCrashedError:
     """Build the crash error for a child that ended with ``exitcode`` (negative: the signal that killed it)."""
     if exitcode is not None and exitcode < 0:
         number = -exitcode
-        try:
-            label = signal.Signals(number).name
-        except ValueError:
-            label = f"signal {number}"
-        return IsolationCrashedError(f"{message} (killed by {label})", signal=number)
+        return IsolationCrashedError(f"{message} (killed by {_signal_name(number)})", signal=number)
     return IsolationCrashedError(f"{message} (exit code {exitcode})", exitcode=exitcode)
 
 
+def _signal_name(number: int) -> str:
+    """Name signal ``number``, such as ``SIGKILL``, or ``signal <number>`` when it has no name here."""
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return f"signal {number}"
+
+
 def _run_child(
-    sender: Connection, target: Callable[..., object], args: tuple[object, ...], memory_limit: int | None
+    sender: Connection,
+    target: Callable[..., object],
+    args: tuple[object, ...],
+    memory_limit: int | None,
+    cpu_limit: int | None,
+    preload: tuple[str, ...],
 ) -> None:
-    """The child's entry point: apply the memory limit, call the target and send back what happened."""
+    """The child's entry point: apply the limits, call the target and send back what happened.
+
+    The message also names the modules in ``preload`` the child started without, checked before the target can
+    import them.
+    """
+    unloaded = tuple(name for name in preload if name not in sys.modules)
     message: tuple[str, object]
     try:
         if memory_limit is not None and _APPLIES_MEMORY_LIMIT:
             _limit_memory(memory_limit)
+        if cpu_limit is not None and _APPLIES_CPU_LIMIT:
+            _limit_cpu(cpu_limit)
         message = (_RESULT, target(*args))
     except MemoryError:
         # Not sent as itself: it is the limit at work, and the frames it holds are released on leaving this block.
@@ -344,13 +421,13 @@ def _run_child(
     # ``send`` pickles the whole message before it writes a byte, so a refusal leaves the pipe clean for another.
     with sender:
         try:
-            sender.send(message)
+            sender.send((*message, unloaded))
         except MemoryError:
-            sender.send((_OUT_OF_MEMORY, None))
+            sender.send((_OUT_OF_MEMORY, None, unloaded))
         except Exception as error:  # pickling refused the result or the exception
             what = "result" if message[0] == _RESULT else "exception"
             reason = f"the {what} of type {type(message[1]).__qualname__!r} cannot be pickled ({error})"
-            sender.send((_UNSENDABLE, reason))
+            sender.send((_UNSENDABLE, reason, unloaded))
 
 
 def _raised(error: Exception) -> tuple[str, object]:
@@ -376,3 +453,19 @@ def _limit_memory(limit: int) -> None:
     _, hard = resource.getrlimit(resource.RLIMIT_DATA)
     capped = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
     resource.setrlimit(resource.RLIMIT_DATA, (capped, capped))
+
+
+def _limit_cpu(limit: int) -> None:
+    """End this process after ``limit`` seconds of CPU time (``RLIMIT_CPU``), writing no core file (``RLIMIT_CORE``).
+
+    The soft limit sends ``SIGXCPU``; the hard limit, a second later, sends ``SIGKILL`` to a target that handles it. A
+    lower hard limit in force stays, and the target cannot raise either limit back.
+    """
+    import resource  # Unix-only; this runs on POSIX alone
+
+    _, hard = resource.getrlimit(resource.RLIMIT_CPU)
+    soft, ceiling = limit, limit + 1
+    if hard != resource.RLIM_INFINITY:
+        soft, ceiling = min(soft, hard), min(ceiling, hard)
+    resource.setrlimit(resource.RLIMIT_CPU, (soft, ceiling))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))

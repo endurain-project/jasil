@@ -30,6 +30,7 @@ import jasil.backends.isolation_process as isolation_process
 from jasil.backends.isolation_inline import InlineIsolation
 from jasil.backends.isolation_process import ProcessIsolation
 from jasil.providers import (
+    IsolationCpuLimitError,
     IsolationCrashedError,
     IsolationError,
     IsolationMemoryError,
@@ -140,6 +141,17 @@ def _thread_ident() -> int:
     return threading.get_ident()
 
 
+def _rlimits_in_force() -> tuple[tuple[int, int], tuple[int, int]]:
+    import resource
+
+    return resource.getrlimit(resource.RLIMIT_CPU), resource.getrlimit(resource.RLIMIT_CORE)
+
+
+def _entrypoint_imported_in() -> tuple[int, int]:
+    """Where the entrypoint script of the interpreter that made the call was imported, and this child's pid."""
+    return sys.modules["__main__"].IMPORTED_IN, os.getpid()
+
+
 def _busy() -> int:
     return sum(range(2_000_000))
 
@@ -209,10 +221,15 @@ class TestTheContract:
     def test_both_backends_are_isolation_providers(self, backend):
         assert isinstance(backend(), IsolationProvider)
 
-    @pytest.mark.parametrize("error", [IsolationTimeoutError, IsolationMemoryError, IsolationCrashedError])
+    @pytest.mark.parametrize(
+        "error", [IsolationTimeoutError, IsolationCpuLimitError, IsolationMemoryError, IsolationCrashedError]
+    )
     def test_every_failure_is_an_isolation_error(self, error):
         assert issubclass(error, IsolationError)
         assert issubclass(IsolationError, RuntimeError)
+
+    def test_running_past_the_cpu_limit_is_not_a_crash(self):
+        assert not issubclass(IsolationCpuLimitError, IsolationCrashedError)
 
     @pytest.mark.parametrize("backend", [ProcessIsolation, InlineIsolation])
     @pytest.mark.parametrize("timeout", [0, -1, math.nan, math.inf])
@@ -225,6 +242,12 @@ class TestTheContract:
     def test_a_memory_limit_that_is_not_a_positive_integer_is_refused(self, backend, memory_limit):
         with pytest.raises(ValueError, match="memory_limit"):
             backend().run(_add, 1, 2, timeout=5, memory_limit=memory_limit)
+
+    @pytest.mark.parametrize("backend", [ProcessIsolation, InlineIsolation])
+    @pytest.mark.parametrize("cpu_limit", [0, -1, True, 1.5, math.nan])
+    def test_a_cpu_limit_that_is_not_a_positive_integer_is_refused(self, backend, cpu_limit):
+        with pytest.raises(ValueError, match="cpu_limit"):
+            backend().run(_add, 1, 2, timeout=5, cpu_limit=cpu_limit)
 
     @pytest.mark.parametrize("backend", [ProcessIsolation, InlineIsolation])
     def test_an_argument_that_cannot_be_pickled_is_refused_before_the_call(self, backend):
@@ -370,6 +393,28 @@ class TestProcessIsolation:
     def test_an_allocation_within_the_limit_succeeds(self, isolation):
         assert isolation.run(_allocate, 16 * MiB, timeout=30, memory_limit=512 * MiB) == 16 * MiB
 
+    def test_a_target_past_its_cpu_limit_is_a_cpu_limit_error_not_a_crash(self, isolation, tmp_path):
+        with pytest.raises(IsolationCpuLimitError, match="CPU-time limit of 1 s") as caught:
+            isolation.run(_spin, str(tmp_path / "pid"), timeout=30, cpu_limit=1)
+
+        assert type(caught.value) is IsolationCpuLimitError
+        _wait_for_reaping()
+        assert multiprocessing.active_children() == []
+
+    def test_the_target_runs_under_the_cpu_limit_with_core_files_disabled(self, isolation):
+        cpu, core = isolation.run(_rlimits_in_force, timeout=30, cpu_limit=7)
+
+        assert (cpu, core) == ((7, 8), (0, 0))
+
+    def test_a_stall_within_the_cpu_limit_is_a_timeout(self, isolation):
+        never_set = multiprocessing.get_context(isolation.start_method).Event()
+
+        with pytest.raises(IsolationTimeoutError, match=r"within 0\.5 s"):
+            isolation.run(_wait_for, never_set, timeout=0.5, cpu_limit=30)
+
+        _wait_for_reaping()
+        assert multiprocessing.active_children() == []
+
     def test_an_exit_is_a_crash_with_its_exit_code(self, isolation):
         with pytest.raises(IsolationCrashedError, match="exit code 3") as caught:
             isolation.run(_exit_with, 3, timeout=30)
@@ -423,7 +468,54 @@ class TestProcessIsolation:
         ProcessIsolation(preload=("json", "decimal"))
         ProcessIsolation()
 
-        assert handed == [["json", "decimal"]]
+        assert handed == [["__main__", "json", "decimal"]]
+
+    @pytest.mark.skipif(
+        sys.version_info < (3, 14),
+        reason="CPython's fork server never preloads __main__ before 3.14 (gh-126631; fixed late in 3.13)",
+    )
+    def test_the_entrypoint_is_imported_once_in_the_fork_server_alongside_the_preload(self, tmp_path):
+        """Run as a script in a fresh interpreter: the fork server preloads ``__main__`` from its file."""
+        entrypoint = tmp_path / "entrypoint.py"
+        entrypoint.write_text(
+            textwrap.dedent(
+                f"""
+                import os
+                import sys
+
+                IMPORTED_IN = os.getpid()
+                # The repository root too: CI runs the suite with jasil importable only through pytest's pythonpath.
+                sys.path[:0] = [{str(Path(__file__).parents[1])!r}, {str(Path(__file__).parent)!r}]
+
+                if __name__ == "__main__":
+                    from jasil.backends.isolation_process import ProcessIsolation
+                    import test_isolation
+
+                    isolation = ProcessIsolation(preload=("json",))
+                    first = isolation.run(test_isolation._entrypoint_imported_in, timeout=60)
+                    second = isolation.run(test_isolation._entrypoint_imported_in, timeout=60)
+                    print(first[0] == second[0] and first[0] not in (os.getpid(), first[1], second[1]))
+                """
+            )
+        )
+
+        completed = subprocess.run(  # noqa: S603 - the interpreter running this suite, with a fixed script
+            [sys.executable, str(entrypoint)], capture_output=True, text=True, timeout=120, check=True
+        )
+
+        assert completed.stdout.strip() == "True"
+
+    def test_a_preloaded_module_the_fork_server_lacks_is_logged_once(self, monkeypatch, caplog):
+        # This suite's fork server is shared: name the modules without handing them to it.
+        monkeypatch.setattr(multiprocessing.context.ForkServerContext, "set_forkserver_preload", lambda *_: None)
+        backend = ProcessIsolation(preload=("os", "jasil_not_preloaded"))
+
+        with caplog.at_level(logging.WARNING, logger=isolation_process.__name__):
+            assert backend.run(_add, 1, 1, timeout=30) == 2
+            assert backend.run(_add, 1, 2, timeout=30) == 3
+
+        unloaded = [record for record in caplog.records if "not imported by the fork server" in record.getMessage()]
+        assert [record.args for record in unloaded] == [("jasil_not_preloaded",)]
 
     def test_preloaded_modules_are_imported_once_in_the_fork_server(self):
         """Run in a fresh interpreter: the fork server is process-wide and this suite's has long started."""
@@ -463,16 +555,38 @@ class TestProcessIsolationOutsideLinux:
         assert _child_outcome(_add, (1, 2), 64 * MiB) == (isolation_process._RESULT, 3)
 
 
+class TestProcessIsolationOutsidePosix:
+    def test_a_warning_says_cpu_time_limits_are_not_applied(self, monkeypatch, caplog):
+        monkeypatch.setattr(isolation_process, "_APPLIES_CPU_LIMIT", False)
+
+        with caplog.at_level(logging.WARNING, logger=isolation_process.__name__):
+            ProcessIsolation()
+
+        assert "CPU-time limits are not applied" in caplog.text
+
+    def test_the_child_applies_no_cpu_limit(self, monkeypatch):
+        monkeypatch.setattr(isolation_process, "_APPLIES_CPU_LIMIT", False)
+        monkeypatch.setattr(isolation_process, "_limit_cpu", _must_not_be_called)
+
+        assert _child_outcome(_add, (1, 2), cpu_limit=5) == (isolation_process._RESULT, 3)
+
+
 def _must_not_be_called(_: int) -> None:
-    raise AssertionError("no memory limit is applied outside Linux")
+    raise AssertionError("no limit is applied on this platform")
 
 
-def _child_outcome(target, args, memory_limit=None):
-    """Run the child's entry point in this process and return what it sends."""
+def _child_message(target, args, memory_limit=None, cpu_limit=None, preload=()):
+    """Run the child's entry point in this process and return the whole message it sends."""
     receiver, sender = multiprocessing.Pipe(duplex=False)
-    isolation_process._run_child(sender, target, args, memory_limit)
+    isolation_process._run_child(sender, target, args, memory_limit, cpu_limit, preload)
     with receiver:
         return receiver.recv()
+
+
+def _child_outcome(target, args, memory_limit=None, cpu_limit=None):
+    """Run the child's entry point in this process and return what it sends: its kind and value."""
+    kind, value, _ = _child_message(target, args, memory_limit, cpu_limit)
+    return kind, value
 
 
 class TestTheChildEntryPoint:
@@ -503,10 +617,15 @@ class TestTheChildEntryPoint:
     def test_it_reports_running_out_of_memory_while_sending(self):
         receiver, sender = multiprocessing.Pipe(duplex=False)
 
-        isolation_process._run_child(_OutOfMemoryOnce(sender), _add, (1, 1), None)
+        isolation_process._run_child(_OutOfMemoryOnce(sender), _add, (1, 1), None, None, ("jasil_not_preloaded",))
 
         with receiver:
-            assert receiver.recv() == (isolation_process._OUT_OF_MEMORY, None)
+            assert receiver.recv() == (isolation_process._OUT_OF_MEMORY, None, ("jasil_not_preloaded",))
+
+    def test_it_names_the_preloaded_modules_it_started_without(self):
+        message = _child_message(_add, (1, 1), preload=("__main__", "os", "jasil_not_preloaded"))
+
+        assert message == (isolation_process._RESULT, 2, ("jasil_not_preloaded",))
 
     @posix_only
     def test_a_child_that_closed_its_pipe_unanswered_has_no_message(self):
@@ -551,10 +670,25 @@ class TestTheChildEntryPoint:
     def test_an_answer_that_was_not_delivered_carries_no_exit_code(self, message, match):
         """The child answered, and its exit is reaped on another thread: whatever code it has by then is not news."""
         with pytest.raises(IsolationCrashedError, match=match) as caught:
-            isolation_process._outcome(message, 0, _add, 5, None)
+            isolation_process._outcome(message, 0, _add, 5, None, None)
 
         assert (caught.value.exitcode, caught.value.signal) == (None, None)
         assert "exit code" not in str(caught.value)
+
+    @posix_only
+    @pytest.mark.parametrize(("cpu_limit", "match"), [(2, "its CPU-time limit of 2 s"), (None, "a CPU-time limit")])
+    def test_an_end_by_sigxcpu_is_a_cpu_limit_error(self, cpu_limit, match):
+        with pytest.raises(IsolationCpuLimitError, match=match):
+            isolation_process._outcome(None, -signal.SIGXCPU, _add, 5, None, cpu_limit)
+
+    @posix_only
+    def test_it_limits_its_cpu_time_before_the_target_runs(self, monkeypatch):
+        applied: list[int] = []
+        monkeypatch.setattr(isolation_process, "_limit_cpu", lambda limit: applied.append(limit))
+
+        _child_outcome(_add, (1, 1), cpu_limit=3)
+
+        assert applied == [3]
 
     @linux_only
     def test_it_caps_its_data_segment_before_the_target_runs(self, monkeypatch):
@@ -613,12 +747,36 @@ class TestTheMemoryLimit:
         assert set_to == [(32 * MiB, 32 * MiB)]
 
 
+@posix_only
+class TestTheCpuLimit:
+    def test_it_sets_the_soft_and_hard_cpu_limit_and_disables_core_files(self, monkeypatch):
+        set_to: list[tuple[int, tuple[int, int]]] = []
+        resource = pytest.importorskip("resource")
+        monkeypatch.setattr(resource, "getrlimit", lambda _: (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+        monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: set_to.append((kind, limits)))
+
+        isolation_process._limit_cpu(5)
+
+        assert set_to == [(resource.RLIMIT_CPU, (5, 6)), (resource.RLIMIT_CORE, (0, 0))]
+
+    @pytest.mark.parametrize(("hard", "expected"), [(5, (5, 5)), (10, (10, 10)), (11, (10, 11))])
+    def test_a_lower_hard_limit_stays_in_force(self, monkeypatch, hard, expected):
+        set_to: list[tuple[int, int]] = []
+        resource = pytest.importorskip("resource")
+        monkeypatch.setattr(resource, "getrlimit", lambda _: (resource.RLIM_INFINITY, hard))
+        monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: set_to.append(limits))
+
+        isolation_process._limit_cpu(10)
+
+        assert set_to[0] == expected
+
+
 class TestInlineIsolation:
     def test_runs_in_the_calling_thread(self):
         assert InlineIsolation().run(_thread_ident, timeout=5) == threading.get_ident()
 
-    def test_ignores_the_timeout_and_the_memory_limit(self):
-        assert InlineIsolation().run(_busy, timeout=1e-9, memory_limit=1) == sum(range(2_000_000))
+    def test_ignores_the_timeout_and_the_limits(self):
+        assert InlineIsolation().run(_busy, timeout=1e-9, memory_limit=1, cpu_limit=1) == sum(range(2_000_000))
 
     def test_reraises_the_targets_exception(self):
         with pytest.raises(ValueError) as caught:

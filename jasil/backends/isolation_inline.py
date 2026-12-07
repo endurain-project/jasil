@@ -1,6 +1,6 @@
 """``inline://`` isolation backend: the call runs in the caller's thread, for development and tests.
 
-It isolates nothing: no timeout, no memory limit, and a crash takes the caller's process with it. What it checks is
+It isolates nothing: no timeout, no memory or CPU-time limit, and a crash takes the caller's process with it. What it checks is
 the rest of the contract, so code tested on it fails here where it would fail on ``process://``: the target and its
 arguments are pickled before the call, and the result after it is pickled and rebuilt, so a lambda or a result that
 could not be sent back is refused, and an exception that could not cross a process boundary is an
@@ -30,6 +30,7 @@ class InlineIsolation:
         *args: *Ts,
         timeout: float,
         memory_limit: int | None = None,
+        cpu_limit: int | None = None,
     ) -> R:
         """Call ``target(*args)`` in this thread, once the call is known to pickle, and return its result.
 
@@ -38,6 +39,7 @@ class InlineIsolation:
             *args: Its positional arguments.
             timeout: Checked like ``process://`` checks it, then ignored.
             memory_limit: Checked like ``process://`` checks it, then ignored.
+            cpu_limit: Checked like ``process://`` checks it, then ignored.
 
         Returns:
             What ``target`` returned.
@@ -45,7 +47,7 @@ class InlineIsolation:
         Raises:
             IsolationCrashedError: When the result, or the exception the target raised, cannot be pickled and
                 rebuilt.
-            ValueError: When ``timeout`` or ``memory_limit`` is out of range.
+            ValueError: When ``timeout``, ``memory_limit`` or ``cpu_limit`` is out of range.
             TypeError: When an argument cannot be pickled.
         """
         # Written so that NaN, for which every comparison is false, is refused too.
@@ -53,6 +55,8 @@ class InlineIsolation:
             raise ValueError(f"timeout must be a positive, finite number of seconds, not {timeout!r}")
         if memory_limit is not None and (type(memory_limit) is not int or memory_limit <= 0):
             raise ValueError(f"memory_limit must be a positive number of bytes or None, not {memory_limit!r}")
+        if cpu_limit is not None and (type(cpu_limit) is not int or cpu_limit <= 0):
+            raise ValueError(f"cpu_limit must be a positive whole number of seconds or None, not {cpu_limit!r}")
         pickle.dumps((target, args))
         try:
             result = target(*args)

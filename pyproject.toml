@@ -1,6 +1,6 @@
 [project]
 name = "jasil"
-version = "0.26.0"
+version = "0.27.0"
 description = "Just Another Substrate & Infrastructure Library"
 authors = [{name = "João Vitória Silva", email = "joao@endurain.com"}]
 license = {text = "MIT"}
@@ -45,7 +45,7 @@ redis = [
 ]
 # S3-compatible object storage backend.
 s3 = [
-    "boto3>=1.44.12",
+    "boto3>=1.44.14",
 ]
 # PostgreSQL advisory locks. JASIL never creates the engine (the host owns it);
 # this extra exists so a host can pull a driver from the same declaration.
@@ -81,7 +81,7 @@ audit = [
 # Convenience: every optional backend at once.
 all = [
     "redis>=8.2.0",
-    "boto3>=1.44.12",
+    "boto3>=1.44.14",
     "psycopg[binary]>=3.3.9",
     "apscheduler>=3.11.3",
     "fastapi>=0.165.0",
@@ -94,9 +94,9 @@ all = [
 [dependency-groups]
 typecheck = [
     "mypy>=2.4.1",
-    "ty>=0.0.112",
+    "ty>=0.0.113",
     "types-requests>=2.33.0.20261030",
-    "boto3-stubs[s3]>=1.44.12",
+    "boto3-stubs[s3]>=1.44.13",
 ]
 lint = [
     "ruff>=0.17.6",
@@ -104,7 +104,7 @@ lint = [
 ]
 test = [
     "faker>=40.63.0",
-    "hypothesis>=6.170.21",
+    "hypothesis>=6.170.24",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
@@ -115,7 +115,7 @@ test = [
     "redis>=8.2.0",
     "fakeredis[lua]>=2.41.0",
     # The remaining backends and integrations are all exercised by the suite.
-    "boto3>=1.44.12",
+    "boto3>=1.44.14",
     "apscheduler>=3.11.3",
     "fastapi>=0.165.0",
     "requests>=2.34.2",
