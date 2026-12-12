@@ -20,6 +20,10 @@ This release adds a startup call that creates the audit log's partitions, so a h
   - It does nothing when `audit.enabled` is false, on SQLite and on a plain table.
   - It needs the maintenance grants, because it records the furthest partition on `jasil_instance`.
 
+### Changed
+
+- Refreshed the locked dependency graph, in all extras and groups, to the newest releases allowed by the supply-chain cooldown, and raised the changed direct minimums to their locked versions: `sqlalchemy` 2.1.10, `boto3` 1.44.19, `fastapi` 0.165.1 and `cryptography` 51.0.1 among the runtime dependencies and extras.
+
 ### Upgrading
 
 - Call `ensure_partitions()` at startup, after JASIL's migrations and before anything that writes an audit row: your own data migrations and `sync_catalog()` included. `schedule_audit_maintenance(run_at_startup=True)` does not cover those rows, because its first pass waits for the scheduler.

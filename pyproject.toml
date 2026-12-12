@@ -22,7 +22,7 @@ classifiers = [
 # Deliberately minimal: the ports are pure, and every backend that needs a
 # client (redis / boto3 / requests) lives behind an extra below.
 dependencies = [
-    "sqlalchemy>=2.1.9",
+    "sqlalchemy>=2.1.10",
     "pydantic>=2.14.4",
 ]
 
@@ -45,7 +45,7 @@ redis = [
 ]
 # S3-compatible object storage backend.
 s3 = [
-    "boto3>=1.44.14",
+    "boto3>=1.44.19",
 ]
 # PostgreSQL advisory locks. JASIL never creates the engine (the host owns it);
 # this extra exists so a host can pull a driver from the same declaration.
@@ -60,7 +60,7 @@ jobs = [
 ]
 # FastAPI `Depends` helpers exposing the platform providers to routes.
 fastapi = [
-    "fastapi>=0.165.0",
+    "fastapi>=0.165.1",
 ]
 # HTTP reverse-geocoding backend (nominatim / photon / geocode.maps.co).
 # urllib3 >= 2.6.0 decompresses a streamed body chunk by chunk (CVE-2025-66471), which the 1 MiB
@@ -76,35 +76,35 @@ migrations = [
 # Ed25519 signing of audit checkpoints (jasil.audit); unsigned, hash-chained
 # checkpoints need nothing.
 audit = [
-    "cryptography>=50.0.2",
+    "cryptography>=51.0.1",
 ]
 # Convenience: every optional backend at once.
 all = [
     "redis>=8.2.0",
-    "boto3>=1.44.14",
+    "boto3>=1.44.19",
     "psycopg[binary]>=3.3.9",
     "apscheduler>=3.11.3",
-    "fastapi>=0.165.0",
+    "fastapi>=0.165.1",
     "requests>=2.34.2",
     "urllib3>=2.8.0",
     "alembic>=1.20.1",
-    "cryptography>=50.0.2",
+    "cryptography>=51.0.1",
 ]
 
 [dependency-groups]
 typecheck = [
     "mypy>=2.4.1",
-    "ty>=0.0.113",
+    "ty>=1.2.0",
     "types-requests>=2.33.0.20261030",
-    "boto3-stubs[s3]>=1.44.13",
+    "boto3-stubs[s3]>=1.44.19",
 ]
 lint = [
     "ruff>=0.17.6",
     "import-linter>=2.17",
 ]
 test = [
-    "faker>=40.63.0",
-    "hypothesis>=6.170.24",
+    "faker>=40.69.0",
+    "hypothesis>=6.170.28",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
@@ -115,9 +115,9 @@ test = [
     "redis>=8.2.0",
     "fakeredis[lua]>=2.41.0",
     # The remaining backends and integrations are all exercised by the suite.
-    "boto3>=1.44.14",
+    "boto3>=1.44.19",
     "apscheduler>=3.11.3",
-    "fastapi>=0.165.0",
+    "fastapi>=0.165.1",
     "requests>=2.34.2",
     "responses>=0.26.3",
     # The database-outage tests wrap real psycopg errors, and refuse connections through its dialect.
@@ -125,7 +125,7 @@ test = [
     # The migrations suite drives the packaged Alembic revisions.
     "alembic>=1.20.1",
     # The audit checkpoint tests sign and verify with Ed25519.
-    "cryptography>=50.0.2",
+    "cryptography>=51.0.1",
 ]
 # Real database drivers for the CI database matrix. The default test run uses
 # in-memory SQLite (built into Python) and needs neither; set
