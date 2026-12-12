@@ -64,8 +64,41 @@ def failed_login(user_id):
     jasil_audit.record_detached(LOGIN, outcome=jasil_audit.Outcome.FAILURE, target_type="user", target_id=user_id)
 ```
 
-Then run [maintenance](#maintenance) on a schedule and publish the catalog with `jasil_audit.sync_catalog()` at
-startup.
+Then wire [the startup calls](#startup-order) and run [maintenance](#maintenance) on a schedule.
+
+## Startup order
+
+On PostgreSQL, MySQL and MariaDB a row whose day has no partition is rejected, and a host that was stopped for longer
+than `audit.partition_days_ahead` (7 by default) starts with none for today. Create them before anything writes an
+audit row:
+
+```python
+import jasil.audit as jasil_audit
+from jasil import migrations
+
+migrations.upgrade(engine)  # 1. JASIL's migrations, here or in the deploy pipeline
+jasil_audit.ensure_partitions()  # 2. today's partition, and the next days'
+run_host_data_migrations()  # 3. anything that writes audit rows: your own data migrations,
+jasil_audit.sync_catalog()  #    and the catalog, which audits its own changes
+jasil_audit.schedule_audit_maintenance(scheduler)  # 4. keeps the partitions ahead from here on
+```
+
+`ensure_partitions()` creates the missing partitions from yesterday to `partition_days_ahead` days ahead, and nothing
+else: it seals no checkpoint and applies no retention.
+
+- **It raises on failure**, where maintenance logs and carries on. Let it stop the startup: without today's partition
+  the next audit row fails anyway.
+- **It takes no maintenance lock**, so it is never skipped because another process holds it. It is idempotent, and
+  several replicas may call it at once, also while maintenance runs. On PostgreSQL that holds at `READ COMMITTED`, the
+  default isolation level; under a stricter one, calls that create the same partitions at the same time can fail, and
+  succeed when repeated.
+- **It needs the [maintenance grants](#roles-and-grants)**, because it records the furthest partition on
+  `jasil_instance`. A host that starts as the runtime role calls it from the process that runs the migrations or the
+  maintenance.
+- It does nothing when `audit.enabled` is false, on SQLite, and on a plain table.
+
+The first pass of `schedule_audit_maintenance(run_at_startup=True)` does not replace it: that pass runs only once the
+scheduler does, after the rows above are written.
 
 ## The two write paths
 
@@ -162,7 +195,8 @@ JASIL registers the actions it emits itself: `audit.retention.prune`, `audit.ret
 changed ones updated, and actions that are no longer registered are marked `deprecated`. Rows are never deleted.
 This is how the observability product describes rows without importing your code (`jasil_audit.list_catalog()`).
 
-Call it at startup, after registering every action, and **only from the application that owns the catalog**: a
+Call it at startup, after registering every action and after `ensure_partitions()`
+(see [Startup order](#startup-order)), and **only from the application that owns the catalog**: a
 process with an empty catalog would mark everything deprecated. A change is itself audited as
 `audit.catalog.sync`. [Maintenance](#maintenance) never syncs the catalog, so it can run in a process that
 registers only JASIL's own actions.
@@ -259,7 +293,8 @@ The migration (`rev0006`, PostgreSQL 13 or newer) builds the log differently fro
 
 **A row whose day has no partition is rejected**, and `stage` fails closed, so the request fails. Keep
 [maintenance](#maintenance) running; `audit.partition_days_ahead` (7 by default) is the margin by which it may
-stop, and `get_audit_health()["furthest_partition_date"]` is what to alert on.
+stop, and `get_audit_health()["furthest_partition_date"]` is what to alert on. A host stopped for longer than that
+margin calls `ensure_partitions()` when it starts; see [Startup order](#startup-order).
 
 ### On MySQL and MariaDB
 
@@ -387,7 +422,8 @@ jasil_audit.schedule_audit_maintenance(scheduler)  # on every replica; runs once
 
 `schedule_audit_maintenance(scheduler, run_at_startup=True)` registers it on an APScheduler instance, mirroring
 `schedule_retention_maintenance`. Checkpoints are sealed once a window and its grace period have passed, so the
-interval bounds how far behind they run.
+interval bounds how far behind they run. The startup pass does not cover audit rows written before the scheduler
+runs; [`ensure_partitions()`](#startup-order) does.
 
 ### Retention
 

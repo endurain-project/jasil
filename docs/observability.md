@@ -225,6 +225,9 @@ A revision this release does not ship was recorded by a newer JASIL, so during a
 rolling deploy a restarting replica of the previous release logs a warning and
 starts instead of refusing.
 
+A host that uses the audit trail calls `jasil.audit.ensure_partitions()` next, before its own data migrations or
+anything else that writes an audit row; see [Startup order](audit.md#startup-order).
+
 !!! note "Revision `rev0006` (0.14): the audit trail, and two changes to jobs"
     - Adds `jasil_audit_log`, `jasil_audit_actions`, `jasil_audit_checkpoints` and `jasil_instance`. On
       PostgreSQL (13 or newer) it also partitions the log by day, installs the append-only triggers and creates

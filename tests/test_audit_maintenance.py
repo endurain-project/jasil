@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 import jasil.audit as jasil_audit
 import jasil.audit.maintenance as maintenance
@@ -405,7 +405,7 @@ class TestRetentionSource:
         self, retention_days, audit_env, session_factory, monkeypatch, caplog
     ):
         partitions = []
-        monkeypatch.setattr(maintenance, "_ensure_partitions", lambda: partitions.append(1))
+        monkeypatch.setattr(maintenance, "ensure_partitions", lambda: partitions.append(1))
         jasil_audit.configure_retention_source(lambda: jasil_audit.AuditRetention(retention_days=retention_days))
 
         with caplog.at_level(logging.ERROR):
@@ -419,7 +419,7 @@ class TestRetentionSource:
 
     def test_a_raising_source_skips_the_retention_steps(self, session_factory, monkeypatch, caplog):
         partitions = []
-        monkeypatch.setattr(maintenance, "_ensure_partitions", lambda: partitions.append(1))
+        monkeypatch.setattr(maintenance, "ensure_partitions", lambda: partitions.append(1))
 
         def source():
             raise RuntimeError("settings table unreachable")
@@ -517,7 +517,7 @@ class TestRun:
             len(_rows(session_factory, AuditLog)),
         )
 
-    @pytest.mark.parametrize("failing", ["_record_retention_change", "_ensure_partitions"])
+    @pytest.mark.parametrize("failing", ["_record_retention_change", "ensure_partitions"])
     def test_a_failing_step_does_not_skip_the_others(
         self, failing, actions, audit_env, session_factory, monkeypatch, caplog
     ):
@@ -567,6 +567,38 @@ class TestRun:
         jasil_audit.run_audit_maintenance()
 
         assert jasil_audit.get_audit_health()["furthest_partition_date"] is None
+
+
+class TestEnsurePartitions:
+    """What does not need partitions; ``test_audit_partitions.py`` covers the servers that have them."""
+
+    def test_it_does_nothing_on_a_plain_table(self, audit_env, session_factory):
+        jasil_audit.ensure_partitions()
+
+        assert jasil_audit.get_audit_health()["furthest_partition_date"] is None
+        assert _rows(session_factory, AuditCheckpoint) == []
+
+    def test_it_never_asks_for_the_maintenance_lock(self, audit_env):
+        lock = RecordingLock()
+        runtime.set_active_platform(replace(audit_env.platform, lock=lock))
+
+        jasil_audit.ensure_partitions()
+
+        assert lock.names == []
+
+    def test_an_unreachable_database_reaches_the_caller(self, unreachable_session_factory, monkeypatch):
+        monkeypatch.setattr(maintenance.jasil_orm, "get_sessionmaker", lambda: unreachable_session_factory)
+
+        with pytest.raises(OperationalError):
+            jasil_audit.ensure_partitions()
+
+    def test_it_does_not_touch_the_database_when_auditing_is_off(
+        self, audit_env, unreachable_session_factory, monkeypatch
+    ):
+        audit_env.configure(enabled=False)
+        monkeypatch.setattr(maintenance.jasil_orm, "get_sessionmaker", lambda: unreachable_session_factory)
+
+        jasil_audit.ensure_partitions()
 
 
 class TestScheduling:
