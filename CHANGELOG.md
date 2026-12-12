@@ -8,6 +8,27 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-12
+
+This release adds a startup call that creates the audit log's partitions, so a host that was stopped for longer than `audit.partition_days_ahead` can start again. Nothing existing changes, and there is no migration.
+
+### Added
+
+- **`jasil.audit.ensure_partitions()`** creates the missing daily partitions of `jasil_audit_log`, from yesterday to `audit.partition_days_ahead` days ahead. A host stopped for longer than that has none for today, so its first audit row is rejected; when the catalog changed, that is the one `sync_catalog()` writes. See [Startup order](docs/audit.md#startup-order).
+  - It raises on failure, takes no maintenance lock and seals no checkpoint. `run_audit_maintenance()` does its partitions step with it, and behaves as before.
+  - It is idempotent and safe to call from several replicas at once. On PostgreSQL that holds at `READ COMMITTED`, the default.
+  - It does nothing when `audit.enabled` is false, on SQLite and on a plain table.
+  - It needs the maintenance grants, because it records the furthest partition on `jasil_instance`.
+
+### Changed
+
+- Refreshed the locked dependency graph, in all extras and groups, to the newest releases allowed by the supply-chain cooldown, and raised the changed direct minimums to their locked versions: `sqlalchemy` 2.1.10, `boto3` 1.44.19, `fastapi` 0.165.1 and `cryptography` 51.0.1 among the runtime dependencies and extras.
+- Updated the pinned GitHub Actions to their newest releases: `github/codeql-action` 4.39.6 and `astral-sh/attest-action` 0.0.8. Every other action was already on its newest release.
+
+### Upgrading
+
+- Call `ensure_partitions()` at startup, after JASIL's migrations and before anything that writes an audit row: your own data migrations and `sync_catalog()` included. `schedule_audit_maintenance(run_at_startup=True)` does not cover those rows, because its first pass waits for the scheduler.
+
 ## [0.27.1] - 2026-12-07
 
 ### Fixed

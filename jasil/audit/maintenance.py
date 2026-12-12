@@ -1,7 +1,8 @@
 """Audit maintenance: catalog sync, partitions, checkpoints and retention.
 
 Owned by JASIL, scheduled by the host: JASIL never starts a scheduler. Call :func:`run_audit_maintenance`
-yourself, or register it with :func:`schedule_audit_maintenance`. It is separate from
+yourself, or register it with :func:`schedule_audit_maintenance`, and call :func:`ensure_partitions` at startup,
+before the first audit row. Maintenance is separate from
 :func:`jasil.retention.prune_expired_records` and takes its own lock, so neither can block the other.
 
 Retention here is not a ``DELETE``. On PostgreSQL, MySQL and MariaDB the log is range-partitioned by day and
@@ -52,7 +53,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["CatalogSyncResult", "run_audit_maintenance", "schedule_audit_maintenance", "sync_catalog"]
+__all__ = [
+    "CatalogSyncResult",
+    "ensure_partitions",
+    "run_audit_maintenance",
+    "schedule_audit_maintenance",
+    "sync_catalog",
+]
 
 _LOCK_NAME = "jasil_audit_maintenance"
 _JOB_ID = "jasil_audit_maintenance"
@@ -92,7 +99,7 @@ def sync_catalog() -> CatalogSyncResult:
     without importing the host's code, so call it at startup, after registering every action, and **only
     from the application that owns the catalog**: a process with an empty catalog would deprecate
     everything. Safe to call from several replicas at once. A change is recorded as
-    ``audit.catalog.sync``.
+    ``audit.catalog.sync``, which needs a partition for today: call :func:`ensure_partitions` first.
 
     Returns:
         The counts of what changed.
@@ -207,11 +214,11 @@ def run_audit_maintenance() -> None:
         except Exception:
             # Sealing records the retention and pruning applies it, so neither may run on a value never accepted.
             logger.exception("Audit maintenance: the retention source failed; only the partitions step runs")
-            steps = (("partitions", _ensure_partitions),)
+            steps = (("partitions", ensure_partitions),)
         else:
             steps = (
                 ("retention settings", lambda: _record_retention_change(settings)),
-                ("partitions", _ensure_partitions),
+                ("partitions", ensure_partitions),
                 ("checkpoints", lambda: checkpoints.seal_pending_windows(now, settings)),
                 ("retention", lambda: _apply_retention(now, settings)),
             )
@@ -284,11 +291,39 @@ def _partition_routines(db: Session) -> ModuleType | None:
     return None
 
 
-def _ensure_partitions() -> None:
+def ensure_partitions() -> None:
+    """
+    Create the missing daily partitions of ``jasil_audit_log``, from yesterday to ``partition_days_ahead`` days ahead.
+
+    A row whose day has no partition is rejected, and a host that was stopped for longer than
+    ``audit.partition_days_ahead`` starts with none for today. Call this at startup, after JASIL's migrations
+    and before anything that writes an audit row: the host's own data migrations and :func:`sync_catalog`
+    included. :func:`run_audit_maintenance` keeps the partitions ahead from then on.
+
+    It takes no maintenance lock, so it is never skipped because another process holds it, and it seals no
+    checkpoint. It is idempotent, and safe to call from several replicas at once and alongside
+    :func:`run_audit_maintenance`; on PostgreSQL that holds at ``READ COMMITTED``, the default isolation level.
+    A no-op when ``audit.enabled`` is false, on SQLite and on a plain table. It needs the maintenance grants
+    (see :func:`jasil.audit.grants_sql`), because it records the furthest partition on ``jasil_instance``.
+
+    Returns:
+        None.
+
+    Raises:
+        sqlalchemy.exc.SQLAlchemyError: On a database error, a lock not granted within 10 seconds included. It
+            is neither logged nor swallowed: without today's partition the next audit row would fail.
+        RuntimeError: When ``jasil.orm.configure_sessionmaker`` has not run.
+    """
+    if not get_settings().audit.enabled:
+        return
     with jasil_orm.get_sessionmaker()() as db:
         routines = _partition_routines(db)
         if routines is None:
             return
+        # Ends the transaction the lookup opened. MySQL's procedure waits for its lock and then reads which
+        # partitions exist, and under REPEATABLE READ an older snapshot would hide the ones another caller
+        # created meanwhile, so it would add them again and fail.
+        db.commit()
         service.ensure_instance_id(service.engine_of(db))
         furthest: date = db.execute(
             text(routines.ENSURE_CALL),
@@ -364,7 +399,8 @@ def schedule_audit_maintenance(scheduler: "AsyncIOScheduler", *, run_at_startup:
     Args:
         scheduler: The application scheduler to register the job on.
         run_at_startup: Run one pass as soon as the scheduler starts, so a process redeployed more often
-            than the interval still seals checkpoints and creates partitions.
+            than the interval still seals checkpoints and creates partitions. It does not cover audit rows
+            written before the scheduler runs: call :func:`ensure_partitions` before those.
 
     Returns:
         None.

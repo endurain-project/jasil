@@ -161,6 +161,8 @@ through.
       [grant](../audit.md#roles-and-grants) the application `INSERT` on `jasil_audit_log` and nothing else on it.
 - [ ] Give the observability product a separate, `SELECT`-only role, and run `run_audit_maintenance` as a role
       that can read the log, ideally not the application's.
+- [ ] Call `ensure_partitions()` at startup, after the JASIL migrations and before anything that writes an audit row,
+      and let its failure stop the startup; see [Startup order](../audit.md#startup-order).
 - [ ] Set the context (`set_context`/`audit_context`) in every entry point: with none, rows say `anonymous`/`api`.
 - [ ] Keep `details` to ids and changed field names. Never a secret, a token or a password.
 - [ ] Schedule `schedule_audit_maintenance` on every replica, each using a role with the

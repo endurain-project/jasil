@@ -338,8 +338,9 @@ the observability product's reader role included. Holding the key of JASIL's mai
 replica skip audit maintenance; holding the partition functions' lock makes them fail after their 10-second
 `lock_timeout`. On PostgreSQL 13 and 14, where `PUBLIC` may still create tables in the `public` schema,
 anyone can also create a table under a future partition's name, which `jasil_audit_ensure_partitions` then
-refuses. MySQL and MariaDB named locks (`GET_LOCK`) are open to every account in the same way. Either way no new
-partitions are made, and once `partition_days_ahead` days pass, audited writes
+refuses. MySQL and MariaDB named locks (`GET_LOCK`) are open to every account in the same way. Either way maintenance
+makes no new partitions (`ensure_partitions()` does not take the maintenance lock, but it does take the functions'
+lock, and raises), and once `partition_days_ahead` days pass, audited writes
 fail. Revoke `CREATE` on the audit schema from `PUBLIC` (the default from PostgreSQL 15), keep database
 logins to the roles that need them, and alert on `get_audit_health()`: a `furthest_partition_date` closer
 than `partition_days_ahead`, or a `last_checkpoint_at` falling behind, is the symptom.
