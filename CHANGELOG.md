@@ -23,6 +23,7 @@ This release adds a startup call that creates the audit log's partitions, so a h
 ### Changed
 
 - Refreshed the locked dependency graph, in all extras and groups, to the newest releases allowed by the supply-chain cooldown, and raised the changed direct minimums to their locked versions: `sqlalchemy` 2.1.10, `boto3` 1.44.19, `fastapi` 0.165.1 and `cryptography` 51.0.1 among the runtime dependencies and extras.
+- Updated the pinned GitHub Actions to their newest releases: `github/codeql-action` 4.39.6 and `astral-sh/attest-action` 0.0.8. Every other action was already on its newest release.
 
 ### Upgrading
 
