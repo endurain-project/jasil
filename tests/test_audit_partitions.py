@@ -3,12 +3,15 @@
 A host stopped for longer than ``partition_days_ahead`` starts with no partition for today, so every audit row
 it writes is refused. Skipped on the SQLite developer default, whose log is a plain table. Nothing is mocked:
 the migration builds the partitioned table and the routines.
+
+The routines take today from the server's clock, which a test cannot inject. Each test reads the date before the
+call it checks, so midnight UTC passing in between does not change the outcome.
 """
 
 import contextlib
 import threading
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine, func, select, text
@@ -61,23 +64,40 @@ def _partitions(engine) -> list[str]:
         return list(connection.execute(text(_LIST[_dialect(engine)])).scalars())
 
 
+def _today() -> date:
+    return datetime.now(UTC).date()
+
+
 def _drop_from_today(engine) -> None:
     """Leave the log as a host finds it after being stopped for longer than ``partition_days_ahead``."""
-    today = f"{datetime.now(UTC):%Y%m%d}"
+    today = f"{_today():%Y%m%d}"
     for name in _partitions(engine):
         if name[-8:] >= today:
             with engine.begin() as connection:
                 connection.exec_driver_sql(_DROP[_dialect(engine)].format(name))
 
 
-def _days_ahead(count: int) -> set[str]:
-    """The eight digits each partition from today to ``count`` days ahead ends with."""
-    today = datetime.now(UTC).date()
+def _days_ahead(today: date, count: int) -> set[str]:
+    """The eight digits each partition from ``today`` to ``count`` days ahead ends with."""
     return {f"{today + timedelta(days=offset):%Y%m%d}" for offset in range(count + 1)}
 
 
 def _days(engine) -> set[str]:
     return {name[-8:] for name in _partitions(engine)}
+
+
+def _assert_reports(today: date, count: int) -> None:
+    """Assert the furthest partition reported is ``count`` days ahead of ``today``, or of a day begun since."""
+    furthest = jasil_audit.get_audit_health()["furthest_partition_date"]
+    assert today + timedelta(days=count) <= furthest <= _today() + timedelta(days=count)
+
+
+def _configure_days_ahead(count: int) -> None:
+    jasil_testing.install_test_platform(
+        ".",
+        clock=SystemClock(),
+        settings=jasil_settings.JasilSettings(audit=jasil_settings.AuditSettings(partition_days_ahead=count)),
+    )
 
 
 def _stage(engine, action) -> None:
@@ -149,20 +169,19 @@ class TestAfterALongStop:
         assert jasil_audit.sync_catalog().added > 0
 
     def test_it_creates_the_configured_days_and_reports_the_furthest(self, engine):
-        jasil_testing.install_test_platform(
-            ".",
-            clock=SystemClock(),
-            settings=jasil_settings.JasilSettings(audit=jasil_settings.AuditSettings(partition_days_ahead=3)),
-        )
+        _configure_days_ahead(3)
+        today = _today()
 
         jasil_audit.ensure_partitions()
 
-        assert _days_ahead(3) <= _days(engine)
-        assert jasil_audit.get_audit_health()["furthest_partition_date"] == datetime.now(UTC).date() + timedelta(days=3)
+        assert _days_ahead(today, 3) <= _days(engine)
+        _assert_reports(today, 3)
 
     def test_a_second_call_changes_nothing(self, engine):
+        _configure_days_ahead(4)
         jasil_audit.ensure_partitions()
         before = (_partitions(engine), jasil_audit.get_audit_health())
+        _configure_days_ahead(3)  # a day less, so a day begun since the first call needs no new partition
 
         jasil_audit.ensure_partitions()
 
@@ -200,6 +219,7 @@ class TestConcurrency:
         lock = PgAdvisoryLock(engine) if postgres else HeldLock()
         runtime.set_active_platform(replace(runtime.get_active_platform(), lock=lock))
         before = _partitions(engine)
+        today = _today()
 
         with lock.try_acquire("jasil_audit_maintenance") as acquired:
             assert acquired is postgres
@@ -208,7 +228,7 @@ class TestConcurrency:
 
             jasil_audit.ensure_partitions()
 
-        assert _days_ahead(7) <= _days(engine)
+        assert _days_ahead(today, 7) <= _days(engine)
 
     def test_a_replica_that_creates_them_first_does_not_make_it_fail(self, engine, monkeypatch):
         """MySQL reads the partitions from the caller's snapshot, which must not predate the other's commit."""
@@ -221,10 +241,11 @@ class TestConcurrency:
             return routines
 
         monkeypatch.setattr(maintenance, "_partition_routines", another_replica_wins)
+        today = _today()
 
         jasil_audit.ensure_partitions()
 
-        assert _days_ahead(7) <= _days(engine)
+        assert _days_ahead(today, 7) <= _days(engine)
 
     def test_simultaneous_calls_all_succeed_alongside_maintenance(self, engine, caplog):
         calls = [jasil_audit.ensure_partitions] * 5 + [jasil_audit.run_audit_maintenance]
@@ -239,6 +260,7 @@ class TestConcurrency:
                 errors.append(error)
 
         threads = [threading.Thread(target=run, args=(call,)) for call in calls]
+        today = _today()
         with caplog.at_level("ERROR"):
             for thread in threads:
                 thread.start()
@@ -247,8 +269,8 @@ class TestConcurrency:
 
         assert errors == []
         assert caplog.text == ""  # maintenance logs a failing step instead of raising
-        assert _days_ahead(7) <= _days(engine)
-        assert jasil_audit.get_audit_health()["furthest_partition_date"] == datetime.now(UTC).date() + timedelta(days=7)
+        assert _days_ahead(today, 7) <= _days(engine)
+        _assert_reports(today, 7)
 
 
 @pytest.mark.usefixtures("refused_by_the_server")
