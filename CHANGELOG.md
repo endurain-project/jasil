@@ -8,7 +8,7 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
-## [0.28.0] - 2026-12-12
+## [0.28.0] - 2026-12-13
 
 This release adds a startup call that creates the audit log's partitions, so a host that was stopped for longer than `audit.partition_days_ahead` can start again. Nothing existing changes, and there is no migration.
 
