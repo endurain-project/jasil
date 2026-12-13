@@ -302,6 +302,9 @@ jasil_settings.configure(jasil_settings.JasilSettings(...))
 correlation.configure_provider(my_middleware.get_request_id)
 ```
 
+A host that uses the audit trail then runs the JASIL migrations, calls `jasil.audit.ensure_partitions()`, and only after
+that writes audit rows; see [Startup order](audit.md#startup-order).
+
 `map_models` must run **before any JASIL model module is imported** — importing
 one beforehand raises a `RuntimeError` telling you so.
 

@@ -8,6 +8,7 @@ workers. No bus, outbox or Redis is involved.
 * Declare actions in the catalog (:func:`get_catalog`, :class:`AuditAction`).
 * Set who is acting with :func:`set_context` (or :func:`audit_context` in a worker or CLI command).
 * Write with :func:`stage` inside a transaction, or :func:`record_detached` where there is none.
+* Call :func:`ensure_partitions` at startup, before anything writes an audit row.
 * Run :func:`run_audit_maintenance` on a schedule (:func:`configure_retention_source` for a retention the host
   edits at run time); read with :func:`list_entries` and friends.
 
@@ -50,6 +51,7 @@ from jasil.audit.context import (
 from jasil.audit.ddl import grants_sql, retention_floor_sql
 from jasil.audit.maintenance import (
     CatalogSyncResult,
+    ensure_partitions,
     run_audit_maintenance,
     schedule_audit_maintenance,
     sync_catalog,
@@ -115,6 +117,7 @@ __all__ = [
     "configure_provider",
     "configure_retention_source",
     "ensure_instance_id",
+    "ensure_partitions",
     "get_audit_health",
     "get_catalog",
     "get_context",

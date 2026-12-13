@@ -42,6 +42,7 @@ class TestPublicSurface:
             "schedule_audit_maintenance",
             "sync_catalog",
             "ensure_instance_id",
+            "ensure_partitions",
             "grants_sql",
             "retention_floor_sql",
             "AuditAction",
