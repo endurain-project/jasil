@@ -722,18 +722,18 @@ class TestDeadLetterReplay:
             db=db,
         )
 
-        replayed = jobs_crud.replay_dead_letter_job(job.id, now=T0, db=db)
+        result = jobs_crud.replay_dead_letter_job(job.id, now=T0, db=db)
 
-        assert replayed is True
+        assert (result.replayed, result.subscriber_id, result.event_type) == (True, job.subscriber_id, job.event_type)
         assert db.get(ProcessingJob, job.id).status == jobs_crud.STATUS_PENDING
 
     def test_replaying_a_job_that_is_not_dead_lettered_is_refused(self, db, event):
         job = _enqueue(event, db)
 
-        assert jobs_crud.replay_dead_letter_job(job.id, now=T0, db=db) is False
+        assert jobs_crud.replay_dead_letter_job(job.id, now=T0, db=db).replayed is False
 
     def test_replaying_an_unknown_job_is_refused(self, db):
-        assert jobs_crud.replay_dead_letter_job("nope", now=T0, db=db) is False
+        assert jobs_crud.replay_dead_letter_job("nope", now=T0, db=db).replayed is False
 
 
 class TestOutboxRelay:

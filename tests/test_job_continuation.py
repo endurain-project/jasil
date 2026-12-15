@@ -330,7 +330,7 @@ class TestContinuationAccounting:
         db.execute(update(ProcessingJob).where(ProcessingJob.id == job_id).values(status="dead_letter"))
         db.commit()
 
-        assert jobs_crud.replay_dead_letter_job(job_id, now=T0, db=db)
+        assert jobs_crud.replay_dead_letter_job(job_id, now=T0, db=db).replayed
 
         job = _job(db)
         assert (job.continuations, job.budget_offset) == (0, 0)

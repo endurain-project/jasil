@@ -8,6 +8,14 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+### Added
+
+- **`jasil.admin.replay_dead_letter_job(job_id, *, db=None, now=None)`.**
+  - With `db`, the replay joins the caller's transaction and is not committed, as `jasil.audit.stage` is: the caller's commit makes the replay and its audit row durable together, and a rollback undoes both.
+  - With `now`, no published platform is needed.
+  - Without either, it behaves as before.
+- **`JobReplayResult.subscriber_id` and `event_type`**: when `replayed` is true, the requeued job's subscriber and event type, read by the statement that requeued it (`UPDATE ... RETURNING`, or a locking read just before it on MySQL and MariaDB). See [Replaying a dead letter](docs/durable-jobs.md#replaying-a-dead-letter).
+
 ## [0.28.0] - 2026-12-13
 
 This release adds a startup call that creates the audit log's partitions, so a host that was stopped for longer than `audit.partition_days_ahead` can start again. Nothing existing changes, and there is no migration.

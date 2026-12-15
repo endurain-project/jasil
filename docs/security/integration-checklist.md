@@ -147,6 +147,9 @@ through.
 - [ ] Put authentication and authorization in front of every `jasil.admin` route.
       It exposes operational data and `replay_dead_letter_job` changes state.
       JASIL has no notion of who is calling.
+- [ ] Audit a replay in its own transaction: pass the session you `stage()` the
+      audit row on as `replay_dead_letter_job(job_id, db=db)`, so the replay and
+      its row commit or roll back together.
 - [ ] Do not reflect the summaries to end users. `recent_failures` carries error
       messages and `event_metadata`.
 - [ ] Expose worker and queue summaries through host-owned authenticated routes.

@@ -7,7 +7,8 @@ Hosts wanting the dashboard aggregates or dead-letter replay should use
 
 **Every function here commits the session it is given** — except where a
 ``commit`` flag says otherwise (``insert_job``, for the relay's single-
-transaction fan-out). The claim, the terminal state writes and the reaper all
+transaction fan-out; ``replay_dead_letter_job``, for a replay audited in the
+caller's transaction). The claim, the terminal state writes and the reaper all
 have to be durable before the caller moves on, so they are not optional. Pass a
 session JASIL owns, not one carrying a caller's uncommitted work.
 
@@ -1275,50 +1276,66 @@ def _attempt_fields(stats: Any, record_attempts: bool) -> dict[str, Any]:
     }
 
 
-def replay_dead_letter_job(job_id: str, *, now: datetime, db: Session) -> bool:
+def replay_dead_letter_job(
+    job_id: str, *, now: datetime, db: Session, commit: bool = True
+) -> jobs_schema.JobReplayResult:
     """
     Requeue a dead-lettered job for a fresh run.
 
     Resets the job to ``pending`` with a full attempt budget so the worker picks
-    it up again. Only a job currently in ``dead_letter`` is affected.
+    it up again. Only a job currently in ``dead_letter`` is affected. The job's
+    subscriber and event type are read by the statement that requeues it
+    (``UPDATE ... RETURNING``), or on MySQL and MariaDB, which cannot return from
+    an ``UPDATE``, by a locking read just before it; either way no other
+    transaction can change the job in between.
 
     Args:
         job_id: The job to replay.
         now: Current instant (the new availability time).
         db: Active database session.
+        commit: True to commit; False to flush only, so the replay commits or
+            rolls back with the caller's transaction.
 
     Returns:
-        True when a dead-letter job was requeued; False when none matched.
+        Whether a dead-letter job was requeued and, when it was, its subscriber
+        and event type.
     """
-    replayed = cast(
-        CursorResult[Any],
-        db.execute(
-            update(ProcessingJob)
-            .where(ProcessingJob.id == job_id, ProcessingJob.status == STATUS_DEAD_LETTER)
-            .values(
-                status=STATUS_PENDING,
-                attempts=0,
-                deferrals=0,
-                continuations=0,
-                budget_offset=0,
-                outage_deferrals=0,
-                outage_since=None,
-                available_at=now,
-                updated_at=now,
-                last_error=None,
-                locked_by=None,
-                locked_at=None,
-                lease_expires_at=None,
-                completed_at=None,
-                dead_letter_notified_at=None,
-                dead_letter_notify_after=None,
-                dead_letter_attempts=0,
-                dead_letter_callback_error=None,
-            )
-        ),
+    dead_lettered = (ProcessingJob.id == job_id, ProcessingJob.status == STATUS_DEAD_LETTER)
+    requeue = (
+        update(ProcessingJob)
+        .where(*dead_lettered)
+        .values(
+            status=STATUS_PENDING,
+            attempts=0,
+            deferrals=0,
+            continuations=0,
+            budget_offset=0,
+            outage_deferrals=0,
+            outage_since=None,
+            available_at=now,
+            updated_at=now,
+            last_error=None,
+            locked_by=None,
+            locked_at=None,
+            lease_expires_at=None,
+            completed_at=None,
+            dead_letter_notified_at=None,
+            dead_letter_notify_after=None,
+            dead_letter_attempts=0,
+            dead_letter_callback_error=None,
+        )
     )
-    db.commit()
-    return replayed.rowcount == 1
+    columns = (ProcessingJob.subscriber_id, ProcessingJob.event_type)
+    if db.get_bind(ProcessingJob).dialect.update_returning:
+        row = db.execute(requeue.returning(*columns)).first()
+    else:
+        row = db.execute(select(*columns).where(*dead_lettered).with_for_update()).first()
+        if row is not None:
+            db.execute(requeue)
+    commit_or_flush(db, commit)
+    if row is None:
+        return jobs_schema.JobReplayResult(replayed=False)
+    return jobs_schema.JobReplayResult(replayed=True, subscriber_id=row.subscriber_id, event_type=row.event_type)
 
 
 @dataclass(frozen=True)
