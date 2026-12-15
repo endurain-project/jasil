@@ -214,7 +214,7 @@ authorization.
 **Not a surface.** Every query is SQLAlchemy Core or ORM with bound parameters.
 The raw SQL in the package (the advisory-lock and migration-lock statements, the
 audit maintenance calls) passes every value as a bound parameter. The audit DDL
-and `grants_sql` / `retention_floor_sql` render role and schema names into SQL,
+and `grants_sql` / `retention_floor_sql` render role, schema and application names into SQL,
 always as quoted identifiers or literals; a schema name holding `$` is refused,
 since it could end a dollar-quoted function body. Table and column names are
 never interpolated from input.
@@ -311,6 +311,32 @@ hash-chained checkpoints over fixed windows, copied to a write-once sink, make a
 when it must bind every role ([Retention](../audit.md#retention)). The S3 sink writes each checkpoint with a
 conditional `PutObject`; only a bucket policy requiring that condition stops another holder of its credentials from
 replacing one.
+
+**Guarded on PostgreSQL: a second application's catalog writes.** A reader that also writes its own rows
+(`grants_sql(..., reader_app_name=...)`) gets `INSERT` on the log, which the triggers keep append-only, and
+`INSERT` and `UPDATE` on `jasil_audit_actions`. Row-level security limits those catalog writes to the rows whose
+`app_name` is its own and to JASIL's own actions, so it cannot redefine, claim or deprecate another application's
+action. JASIL enforces this with policies rather than with a `SECURITY DEFINER` routine for the catalog write. A
+routine would take the caller's `app_name` as an argument, so it could not tell which application is calling unless
+every role had a routine of its own. It would also have to repeat the sync in PL/pgSQL and in a MySQL procedure. The
+policies bind the role to its `app_name` in the database itself, and the sync stays one portable implementation. The
+trade-offs:
+
+- the policies name the reader's role and `app_name` and JASIL's own actions, so they are rerun with `grants_sql`
+  whenever one of these changes;
+- the table owner, a superuser and a `BYPASSRLS` role ignore them, and any other role writing the catalog needs a
+  policy of its own;
+- the reader may still claim a row no application owns yet, and rewrite the definition of one of JASIL's own actions.
+  Upgrade the host first, so its sync claims its rows before a second application starts.
+
+The catalog only describes rows; every audit row copies its category and severity, so a rewritten definition changes
+no row and no checkpoint.
+
+**Yours on MySQL and MariaDB: a second application's catalog writes.** They have no row-level security, so there the
+reader's `INSERT` and `UPDATE` on `jasil_audit_actions` cover every row. `sync_catalog()` keeps to its own rows, but a
+reader running its own SQL can rewrite or deprecate another application's catalog definitions (not the log, which the
+triggers keep append-only, nor the checkpoints). Pass `reader_app_name` there only for a reader you trust with the
+catalog.
 
 **Yours: default privileges.** `grants_sql` revokes on the four tables, not on the daily partitions, which are
 separate tables created by `jasil_audit_ensure_partitions`. A role that inherits `ALTER DEFAULT PRIVILEGES ... GRANT

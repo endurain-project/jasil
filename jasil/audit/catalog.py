@@ -29,6 +29,7 @@ from jasil.event_versioning import VersionedPayload
 
 __all__ = [
     "ACTION_ID_PATTERN",
+    "BUILTIN_ACTIONS",
     "CATALOG_SYNC",
     "INTEGRITY_VIOLATION",
     "RETENTION_CHANGE",
@@ -298,9 +299,14 @@ CATALOG_SYNC = AuditAction(
 )
 
 
+#: The actions JASIL itself emits, registered in every process. They belong to no application: every
+#: application's sync may insert or update them, and none deprecates them.
+BUILTIN_ACTIONS = (RETENTION_PRUNE, RETENTION_CHANGE, INTEGRITY_VIOLATION, CATALOG_SYNC)
+
+
 def _with_builtins() -> AuditCatalog:
     catalog = AuditCatalog()
-    for action in (RETENTION_PRUNE, RETENTION_CHANGE, INTEGRITY_VIOLATION, CATALOG_SYNC):
+    for action in BUILTIN_ACTIONS:
         catalog.register(action)
     return catalog
 

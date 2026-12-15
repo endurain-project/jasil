@@ -258,6 +258,14 @@ class TestCatalogListing:
         assert listed["data.record.delete"].severity == "high"
         assert listed["data.record.delete"].deprecated is False
 
+    def test_each_action_names_the_application_that_owns_it(self, audit_env, actions, session_factory):
+        audit_env.configure(app_name="host")
+        jasil_audit.sync_catalog()
+
+        listed = {action.id: action.app_name for action in jasil_audit.list_catalog()}
+
+        assert (listed["data.record.delete"], listed["audit.catalog.sync"]) == ("host", None)
+
     def test_it_is_empty_before_any_synchronization(self, audit_env, session_factory):
         assert jasil_audit.list_catalog() == []
 

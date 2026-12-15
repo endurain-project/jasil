@@ -96,6 +96,92 @@ class TestGrants:
             jasil_audit.grants_sql("", "ro")
 
 
+class TestAReaderThatAppends:
+    """``reader_app_name`` lets the reader append rows and sync its own slice of the catalog, and nothing more."""
+
+    BUILTINS = "'audit.retention.prune', 'audit.retention.change', 'audit.integrity.violation', 'audit.catalog.sync'"
+
+    def test_it_may_insert_into_the_log_and_write_the_catalog_but_only_read_the_rest(self):
+        granted = [s for s in _grants(reader_app_name="console") if s.startswith("GRANT") and '"app_ro"' in s]
+
+        assert sorted(granted) == sorted(
+            [
+                'GRANT SELECT, INSERT ON TABLE jasil_audit_log TO "app_ro"',
+                'GRANT SELECT, INSERT, UPDATE ON TABLE jasil_audit_actions TO "app_ro"',
+                'GRANT SELECT ON TABLE jasil_audit_checkpoints TO "app_ro"',
+                'GRANT SELECT ON TABLE jasil_instance TO "app_ro"',
+            ]
+        )
+
+    def test_row_level_security_limits_its_catalog_writes_to_its_own_rows_and_jasils(self):
+        statements = _grants(reader_app_name="console", maintenance_role="app_mx")
+        own = f"app_name = 'console' OR (app_name IS NULL AND id IN ({self.BUILTINS}))"
+
+        assert statements[-5:] == [
+            "ALTER TABLE jasil_audit_actions ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY jasil_audit_actions_read ON jasil_audit_actions FOR SELECT USING (true)",
+            'CREATE POLICY jasil_audit_actions_unrestricted ON jasil_audit_actions FOR ALL TO "app_rt", "app_mx" '
+            "USING (true) WITH CHECK (true)",
+            f'CREATE POLICY jasil_audit_actions_app_insert ON jasil_audit_actions FOR INSERT TO "app_ro" '
+            f"WITH CHECK ({own})",
+            f'CREATE POLICY jasil_audit_actions_app_update ON jasil_audit_actions FOR UPDATE TO "app_ro" '
+            f"USING (app_name = 'console' OR app_name IS NULL) WITH CHECK ({own})",
+        ]
+
+    def test_the_policies_are_dropped_first_so_running_the_list_converges(self):
+        statements = _grants(reader_app_name="console")
+        first_policy = next(i for i, s in enumerate(statements) if "POLICY" in s)
+
+        assert statements[first_policy : first_policy + 5] == [
+            "DROP POLICY IF EXISTS jasil_audit_actions_read ON jasil_audit_actions",
+            "DROP POLICY IF EXISTS jasil_audit_actions_unrestricted ON jasil_audit_actions",
+            "DROP POLICY IF EXISTS jasil_audit_actions_app_insert ON jasil_audit_actions",
+            "DROP POLICY IF EXISTS jasil_audit_actions_app_update ON jasil_audit_actions",
+            "ALTER TABLE jasil_audit_actions DISABLE ROW LEVEL SECURITY",
+        ]
+
+    def test_without_it_the_reader_only_reads_and_the_catalog_has_no_row_security(self):
+        statements = _grants()
+
+        assert statements[-5:] == [
+            "DROP POLICY IF EXISTS jasil_audit_actions_read ON jasil_audit_actions",
+            "DROP POLICY IF EXISTS jasil_audit_actions_unrestricted ON jasil_audit_actions",
+            "DROP POLICY IF EXISTS jasil_audit_actions_app_insert ON jasil_audit_actions",
+            "DROP POLICY IF EXISTS jasil_audit_actions_app_update ON jasil_audit_actions",
+            "ALTER TABLE jasil_audit_actions DISABLE ROW LEVEL SECURITY",
+        ]
+        assert not any("ENABLE ROW LEVEL SECURITY" in s or "CREATE POLICY" in s for s in statements)
+
+    def test_the_application_name_is_quoted_as_a_literal(self):
+        statements = " ".join(_grants(reader_app_name="o'brien"))
+
+        assert "app_name = 'o''brien'" in statements
+
+    def test_a_schema_qualifies_the_policies_table(self):
+        statements = _grants(reader_app_name="console", schema="audit")
+
+        assert 'ALTER TABLE "audit".jasil_audit_actions ENABLE ROW LEVEL SECURITY' in statements
+
+    @pytest.mark.parametrize(("app_name", "message"), [("", "must not be empty"), ("x" * 101, "exceeds")])
+    def test_an_empty_or_overlong_application_name_is_refused(self, app_name, message):
+        with pytest.raises(ValueError, match=message):
+            _grants(reader_app_name=app_name)
+
+    def test_on_mysql_the_catalog_grant_is_table_wide(self):
+        statements = _mysql_grants(reader_app_name="console")
+        granted = [s for s in statements if "`app_ro`" in s]
+
+        assert sorted(granted) == sorted(
+            [
+                "GRANT SELECT, INSERT ON TABLE jasil_audit_log TO `app_ro`",
+                "GRANT SELECT, INSERT, UPDATE ON TABLE jasil_audit_actions TO `app_ro`",
+                "GRANT SELECT ON TABLE jasil_audit_checkpoints TO `app_ro`",
+                "GRANT SELECT ON TABLE jasil_instance TO `app_ro`",
+            ]
+        )
+        assert not any("POLICY" in s or "ROW LEVEL SECURITY" in s for s in statements)
+
+
 class TestRetentionFloor:
     def test_it_bakes_the_floor_into_the_function(self):
         [statement] = jasil_audit.retention_floor_sql(45, schema="public")

@@ -12,10 +12,12 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from sqlalchemy import select, update
+from sqlalchemy import event, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session
 
 import jasil.audit as jasil_audit
+import jasil.audit.catalog as jasil_audit_catalog
 import jasil.audit.maintenance as maintenance
 import jasil.audit.retention as jasil_audit_retention
 import jasil.runtime as runtime
@@ -162,6 +164,131 @@ class TestCatalogSync:
 
         assert jasil_audit.sync_catalog() == jasil_audit.CatalogSyncResult()
         assert _rows(session_factory, AuditActionRecord) == []
+
+
+def _as_application(audit_env, app_name: str | None, *action_ids: str) -> None:
+    """Make this process the application ``app_name``, registering JASIL's own actions and ``action_ids``."""
+    audit_env.configure(app_name=app_name)
+    jasil_audit_catalog.reset()
+    for action_id in action_ids:
+        jasil_audit.get_catalog().register(AuditAction(action_id, Category.ADMIN, Severity.LOW, action_id, "d"))
+
+
+def _catalog(session_factory) -> dict[str, AuditActionRecord]:
+    return {row.id: row for row in _rows(session_factory, AuditActionRecord)}
+
+
+class TestCatalogOwnership:
+    """Several applications share one catalog table; each sync writes only the caller's slice of it."""
+
+    def test_two_applications_sync_in_turn_and_neither_deprecates_the_other(self, audit_env, session_factory):
+        _as_application(audit_env, "host", "shop.order.place")
+        jasil_audit.sync_catalog()
+        _as_application(audit_env, "console", "ops.job.replay")
+        jasil_audit.sync_catalog()
+        _as_application(audit_env, "host", "shop.order.place")
+
+        assert jasil_audit.sync_catalog() == jasil_audit.CatalogSyncResult()
+        rows = _catalog(session_factory)
+        assert (rows["shop.order.place"].app_name, rows["shop.order.place"].deprecated) == ("host", False)
+        assert (rows["ops.job.replay"].app_name, rows["ops.job.replay"].deprecated) == ("console", False)
+
+    def test_each_application_deprecates_its_own_removed_action(self, audit_env, session_factory):
+        _as_application(audit_env, "host", "shop.order.place", "shop.order.cancel")
+        jasil_audit.sync_catalog()
+        _as_application(audit_env, "console", "ops.job.replay", "ops.job.purge")
+        jasil_audit.sync_catalog()
+
+        _as_application(audit_env, "console", "ops.job.replay")
+        assert jasil_audit.sync_catalog().deprecated == 1
+        _as_application(audit_env, "host", "shop.order.place")
+        assert jasil_audit.sync_catalog().deprecated == 1
+
+        deprecated = {row.id for row in _catalog(session_factory).values() if row.deprecated}
+        assert deprecated == {"ops.job.purge", "shop.order.cancel"}
+
+    @pytest.mark.parametrize("caller", ["console", None])
+    def test_an_id_another_application_owns_is_refused_and_nothing_is_written(self, audit_env, session_factory, caller):
+        _as_application(audit_env, "host", "shop.order.place")
+        jasil_audit.sync_catalog()
+        before = len(_rows(session_factory, AuditLog))
+        _as_application(audit_env, caller, "shop.order.place", "ops.job.replay")
+
+        with pytest.raises(ValueError, match=r"shop\.order\.place.*'host'"):
+            jasil_audit.sync_catalog()
+
+        rows = _catalog(session_factory)
+        assert rows["shop.order.place"].app_name == "host"
+        assert "ops.job.replay" not in rows
+        assert len(_rows(session_factory, AuditLog)) == before
+
+    def test_the_builtin_actions_belong_to_no_application_and_are_never_deprecated(self, audit_env, session_factory):
+        _as_application(audit_env, "host", "shop.order.place")
+        jasil_audit.sync_catalog()
+        _as_application(audit_env, "console")
+        jasil_audit.sync_catalog()
+        # A process whose catalog lacks one of them, as a later release that stops emitting it would.
+        _as_application(audit_env, None)
+        del jasil_audit.get_catalog()._actions["audit.integrity.violation"]
+
+        assert jasil_audit.sync_catalog().deprecated == 0
+        builtins = {
+            action_id: row for action_id, row in _catalog(session_factory).items() if action_id.startswith("audit.")
+        }
+        assert set(builtins) == {action.id for action in jasil_audit_catalog.BUILTIN_ACTIONS}
+        assert all(row.app_name is None and not row.deprecated for row in builtins.values())
+
+    def test_an_ownerless_row_is_claimed_by_the_first_application_that_registers_it(self, audit_env, session_factory):
+        _as_application(audit_env, None, "shop.order.place", "shop.order.cancel")
+        jasil_audit.sync_catalog()
+        _as_application(audit_env, "host", "shop.order.place")
+
+        assert jasil_audit.sync_catalog().updated == 1
+        _as_application(audit_env, "console", "shop.order.place")
+        with pytest.raises(ValueError, match="'host'"):
+            jasil_audit.sync_catalog()
+        rows = _catalog(session_factory)
+        assert (rows["shop.order.place"].app_name, rows["shop.order.place"].deprecated) == ("host", False)
+        # Registered by nobody since, it stays as it was: no owner, not deprecated.
+        assert (rows["shop.order.cancel"].app_name, rows["shop.order.cancel"].deprecated) == (None, False)
+
+    def test_a_row_another_application_claims_after_it_was_read_is_not_taken_over(
+        self, audit_env, session_factory, monkeypatch
+    ):
+        _as_application(audit_env, None, "shop.order.place")
+        jasil_audit.sync_catalog()
+        _as_application(audit_env, "host", "shop.order.place")
+
+        pending = [True]
+
+        def claimed_meanwhile(orm_execute_state):
+            # Just before the sync's first UPDATE, which is its claim: after it read the row with no owner.
+            if pending and orm_execute_state.is_update:
+                pending.clear()
+                orm_execute_state.session.execute(update(AuditActionRecord).values(app_name="console"))
+
+        event.listen(Session, "do_orm_execute", claimed_meanwhile)
+        try:
+            with pytest.raises(ValueError, match=r"shop\.order\.place"):
+                jasil_audit.sync_catalog()
+        finally:
+            event.remove(Session, "do_orm_execute", claimed_meanwhile)
+        assert _catalog(session_factory)["shop.order.place"].app_name is None  # the refused sync wrote nothing
+
+    def test_a_single_application_without_a_name_owns_every_ownerless_row(self, actions, session_factory):
+        jasil_audit.sync_catalog()
+        del jasil_audit.get_catalog()._actions["shop.order.cancel"]
+
+        assert jasil_audit.sync_catalog().deprecated == 1
+        assert all(row.app_name is None for row in _catalog(session_factory).values())
+
+    def test_the_sync_row_records_the_application_that_synced(self, audit_env, session_factory):
+        _as_application(audit_env, "console", "ops.job.replay")
+
+        jasil_audit.sync_catalog()
+
+        row = next(r for r in _rows(session_factory, AuditLog) if r.action_id == "audit.catalog.sync")
+        assert row.app_name == "console"
 
 
 class TestRetention:

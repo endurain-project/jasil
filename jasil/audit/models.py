@@ -156,11 +156,14 @@ class AuditActionRecord(Base):
     """
     One row per catalog action, so a reader can describe rows without importing the host's code.
 
-    Synchronized by the host at startup: new actions are inserted, changed ones updated, and actions
-    no longer registered are marked ``deprecated``. Rows are never deleted.
+    Synchronized by each application at startup: its new actions are inserted, its changed ones updated, and
+    its actions no longer registered are marked ``deprecated``. Rows are never deleted. Ids are unique across
+    applications, so every audit row points at one definition.
 
     Attributes:
         id: The action id.
+        app_name: The application that registers the action (``audit.app_name``); ``None`` for JASIL's own
+            actions, for those of an application with no name, and for rows no sync has claimed yet.
         category: The action's category.
         severity: The action's severity.
         description_key: Translation key of the description.
@@ -173,6 +176,11 @@ class AuditActionRecord(Base):
     __tablename__ = "jasil_audit_actions"
 
     id: Mapped[str] = mapped_column(String(MAX_AUDIT_ACTION_ID_LENGTH), primary_key=True, comment="Action id")
+    app_name: Mapped[str | None] = mapped_column(
+        String(MAX_AUDIT_APP_NAME_LENGTH),
+        nullable=True,
+        comment="Application that registers the action; NULL for JASIL's own and unclaimed rows",
+    )
     category: Mapped[str] = mapped_column(String(MAX_AUDIT_NAME_LENGTH), nullable=False, comment="Category")
     severity: Mapped[str] = mapped_column(String(MAX_AUDIT_NAME_LENGTH), nullable=False, comment="Severity")
     description_key: Mapped[str] = mapped_column(

@@ -194,6 +194,8 @@ class AuditActionInfo(BaseModel):
         deprecated: The action is no longer emitted.
         first_seen_at: When it first appeared in a synchronization.
         last_seen_at: The last synchronization that saw it registered.
+        app_name: The application that registers it; ``None`` for JASIL's own actions, for those of an
+            application with no ``audit.app_name``, and for rows no synchronization has claimed yet.
     """
 
     model_config = ConfigDict(from_attributes=True)
@@ -206,6 +208,7 @@ class AuditActionInfo(BaseModel):
     deprecated: bool
     first_seen_at: datetime
     last_seen_at: datetime
+    app_name: str | None = None
 
     @field_validator("first_seen_at", "last_seen_at")
     @classmethod

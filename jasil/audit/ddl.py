@@ -7,8 +7,10 @@ migration), in its own deployment tooling. PostgreSQL, and MySQL or MariaDB with
 
 from typing import Literal
 
+from jasil._core.limits import MAX_AUDIT_APP_NAME_LENGTH, check_length
 from jasil.audit import _mysql as mysql
 from jasil.audit import _postgres as pg
+from jasil.audit.catalog import BUILTIN_ACTIONS
 
 __all__ = ["grants_sql", "retention_floor_sql"]
 
@@ -43,6 +45,7 @@ def grants_sql(
     reader_role: str,
     *,
     maintenance_role: str | None = None,
+    reader_app_name: str | None = None,
     schema: str | None = None,
     dialect: _Dialect = "postgresql",
 ) -> list[str]:
@@ -53,23 +56,36 @@ def grants_sql(
       cannot read, change or delete a row; ``SELECT`` and ``INSERT`` on ``jasil_instance`` and ``SELECT``,
       ``INSERT`` and ``UPDATE`` on ``jasil_audit_actions`` (the catalog synchronization); ``EXECUTE`` on
       ``jasil_audit_ensure_partitions``.
-    * ``reader_role`` — the observability product: ``SELECT`` on all four tables.
+    * ``reader_role`` — the observability product: ``SELECT`` on all four tables. With ``reader_app_name``
+      it is also an application of its own that writes its own rows: ``INSERT`` on ``jasil_audit_log`` (the
+      append-only triggers still refuse it an update or a delete) and ``INSERT`` and ``UPDATE`` on
+      ``jasil_audit_actions``, for its catalog synchronization. Nothing more: no routine, and only ``SELECT`` on
+      the checkpoints and the instance row.
     * ``maintenance_role`` (optional) — the process that calls ``run_audit_maintenance``: it must read the
       log to seal checkpoints, so it also gets ``SELECT`` on ``jasil_audit_log``, ``SELECT`` and
       ``INSERT`` on ``jasil_audit_checkpoints``, ``UPDATE`` on ``jasil_instance`` and ``EXECUTE`` on both
       routines. Passing the runtime role here gives the application read access to the trail; pass a
       separate role to keep it append-only.
 
+    A table grant cannot limit the reader's catalog writes to its own rows, so on PostgreSQL ``reader_app_name``
+    also turns on row-level security for ``jasil_audit_actions``: every role reads every row, the runtime and
+    maintenance roles write any row, and the reader inserts and updates only rows whose ``app_name`` is its own and
+    JASIL's own actions, and may claim a row no application owns yet. Without it the policies are dropped and
+    row-level security is turned off. MySQL and MariaDB have no row-level security: there the reader's catalog
+    grant covers the whole table, and only :func:`jasil.audit.sync_catalog` keeps it to its own rows.
+
     On PostgreSQL every statement first revokes what the role may already hold on these tables and functions,
-    so running the list converges to the intended state; the two functions are already closed to ``PUBLIC`` by
-    the migration. MySQL and MariaDB cannot revoke a privilege that was never granted without failing, so there
-    the statements only grant: start from roles that hold nothing on these tables, and nothing database-wide,
-    which a table-level grant cannot take away.
+    and the catalog's policies are dropped before any is created, so running the list converges to the intended
+    state; the two functions are already closed to ``PUBLIC`` by the migration. MySQL and MariaDB cannot revoke a
+    privilege that was never granted without failing, so there the statements only grant: start from roles that
+    hold nothing on these tables, and nothing database-wide, which a table-level grant cannot take away.
 
     Args:
         runtime_role: Role the application connects as.
         reader_role: Role the observability product connects as.
         maintenance_role: Role the maintenance job connects as, when it differs from the runtime role.
+        reader_app_name: The ``audit.app_name`` the reader writes its own rows under, when it writes any; ``None``
+            keeps it read-only.
         schema: Schema (on MySQL, database) holding the tables; the connection's default when omitted.
         dialect: ``"postgresql"``, or ``"mysql"`` for MySQL and MariaDB, where a role name is an account or
             role at host ``%``.
@@ -79,14 +95,19 @@ def grants_sql(
 
     Raises:
         ValueError: When a role name is empty, the reader role is also the runtime or the maintenance role
-            (which would make the trail readable by the process it audits, or writable by its reader), or the
-            dialect is not one of the two.
+            (which would make the trail readable by the process it audits, or writable by its reader),
+            ``reader_app_name`` is empty or longer than the ``app_name`` column, or the dialect is not one of
+            the two.
     """
     _check(dialect)
     if runtime_role == reader_role:
         raise ValueError("the runtime and reader roles must differ, or the application can read the trail it writes")
     if maintenance_role == reader_role:
         raise ValueError("the maintenance and reader roles must differ, or the reader can insert rows and checkpoints")
+    if reader_app_name is not None:
+        if not reader_app_name:
+            raise ValueError("a reader_app_name must not be empty")
+        check_length(reader_app_name, field="reader_app_name", limit=MAX_AUDIT_APP_NAME_LENGTH)
     log, actions, checkpoints, instance = (_qualified(dialect, schema, table) for table in _TABLES)
     if dialect == "mysql":
         routines = {
@@ -115,7 +136,10 @@ def grants_sql(
             statements.append(f"GRANT EXECUTE ON {routines[name]} TO {quoted}")
 
     role_access(runtime_role, {log: "INSERT", instance: "SELECT, INSERT", actions: "SELECT, INSERT, UPDATE"}, (ensure,))
-    role_access(reader_role, {table: "SELECT" for table in (log, actions, checkpoints, instance)})
+    reads = {table: "SELECT" for table in (log, actions, checkpoints, instance)}
+    if reader_app_name is not None:
+        reads |= {log: "SELECT, INSERT", actions: "SELECT, INSERT, UPDATE"}
+    role_access(reader_role, reads)
     if maintenance_role is not None:
         role_access(
             maintenance_role,
@@ -127,7 +151,34 @@ def grants_sql(
             },
             (ensure, drop),
         )
+    if dialect == "postgresql":
+        statements += pg.drop_action_policies(actions)
+        if reader_app_name is not None:
+            writers = [runtime_role] if maintenance_role is None else [runtime_role, maintenance_role]
+            statements += _action_policies(actions, writers, reader_role, reader_app_name)
     return statements
+
+
+def _action_policies(actions: str, writers: list[str], reader_role: str, reader_app_name: str) -> list[str]:
+    """Return the PostgreSQL statements that keep the reader's catalog writes to its own rows and JASIL's.
+
+    A row it updates must be its own or have no owner (a claim, or one of JASIL's actions), and every row it
+    writes must end up its own or be one of JASIL's actions with no owner.
+    """
+    read, unrestricted, app_insert, app_update = pg.ACTION_POLICIES
+    app_name = pg.quote_literal(reader_app_name)
+    builtins = ", ".join(pg.quote_literal(action.id) for action in BUILTIN_ACTIONS)
+    own = f"app_name = {app_name} OR (app_name IS NULL AND id IN ({builtins}))"
+    reader = _role("postgresql", reader_role)
+    return [
+        f"ALTER TABLE {actions} ENABLE ROW LEVEL SECURITY",
+        f"CREATE POLICY {read} ON {actions} FOR SELECT USING (true)",
+        f"CREATE POLICY {unrestricted} ON {actions} FOR ALL TO "
+        f"{', '.join(_role('postgresql', role) for role in writers)} USING (true) WITH CHECK (true)",
+        f"CREATE POLICY {app_insert} ON {actions} FOR INSERT TO {reader} WITH CHECK ({own})",
+        f"CREATE POLICY {app_update} ON {actions} FOR UPDATE TO {reader} "
+        f"USING (app_name = {app_name} OR app_name IS NULL) WITH CHECK ({own})",
+    ]
 
 
 def retention_floor_sql(floor_days: int, *, schema: str, dialect: _Dialect = "postgresql") -> list[str]:

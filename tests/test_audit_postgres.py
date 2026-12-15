@@ -602,6 +602,157 @@ class TestRoles:
             self._as(roles, ROLES[2], "SELECT jasil_audit_drop_partitions(now())")
 
 
+class TestAReaderThatAppends:
+    """``grants_sql(reader_app_name=...)``: the reader writes its own rows, and row-level security stops the rest."""
+
+    @pytest.fixture
+    def roles(self, migrated):
+        if not _scalar(migrated, "SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname = current_user"):
+            pytest.skip("creating roles needs CREATEROLE or a superuser")
+        with migrated.begin() as connection:
+            for role in ROLES:
+                connection.exec_driver_sql(f"CREATE ROLE {role} NOLOGIN")
+            for statement in jasil_audit.grants_sql(
+                ROLES[0], ROLES[1], maintenance_role=ROLES[2], reader_app_name="console"
+            ):
+                connection.exec_driver_sql(statement)
+            # As the table owner, which row-level security does not apply to: another application's row, an
+            # unclaimed one, and one of JASIL's own.
+            for action_id, app_name in (("shop.order.place", "host"), ("legacy.thing.happen", None)):
+                connection.execute(
+                    text(
+                        "INSERT INTO jasil_audit_actions (id, app_name, category, severity, description_key, "
+                        "description_default) VALUES (:id, :app, 'admin', 'low', 'k', 'd')"
+                    ),
+                    {"id": action_id, "app": app_name},
+                )
+            connection.execute(
+                text(
+                    "INSERT INTO jasil_audit_actions (id, category, severity, description_key, description_default) "
+                    "VALUES ('audit.catalog.sync', 'system', 'info', 'k', 'd')"
+                )
+            )
+            _insert_row(connection, datetime.now(UTC))
+        return migrated
+
+    def _rowcount_as(self, engine, role: str, sql: str) -> int:
+        with engine.connect() as connection:
+            connection.exec_driver_sql(f"SET ROLE {role}")
+            try:
+                return connection.execute(text(sql)).rowcount
+            finally:
+                connection.rollback()
+
+    def test_it_reads_every_row(self, roles):
+        with roles.connect() as connection:
+            connection.exec_driver_sql(f"SET ROLE {ROLES[1]}")
+            counts = {
+                name: connection.execute(select(func.count()).select_from(table(name))).scalar_one() for name in TABLES
+            }
+
+        assert counts == {
+            "jasil_audit_log": 1,
+            "jasil_audit_actions": 3,
+            "jasil_audit_checkpoints": 0,
+            "jasil_instance": 1,
+        }
+
+    def test_it_appends_a_row_and_syncs_its_own_catalog_through_the_orm(self, roles):
+        jasil_testing.install_test_platform(
+            ".",
+            clock=SystemClock(),
+            settings=jasil_settings.JasilSettings(audit=jasil_settings.AuditSettings(app_name="console")),
+        )
+        replay = jasil_audit.get_catalog().register(
+            AuditAction("ops.job.replay", Category.ADMIN, Severity.MEDIUM, "k", "d")
+        )
+        jasil_audit.get_catalog().register(AuditAction("legacy.thing.happen", Category.ADMIN, Severity.LOW, "k", "d"))
+        with roles.connect() as connection:
+            connection.exec_driver_sql(f"SET ROLE {ROLES[1]}")
+            factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+            jasil_orm.configure_sessionmaker(factory)
+
+            result = jasil_audit.sync_catalog()
+            with factory() as session:
+                jasil_audit.stage(session, replay, target_id="job-1")
+                session.commit()
+
+            owners = dict(connection.execute(text("SELECT id, app_name FROM jasil_audit_actions")).all())
+            staged = connection.execute(
+                text("SELECT app_name FROM jasil_audit_log WHERE action_id = 'ops.job.replay'")
+            ).scalar_one()
+            connection.rollback()
+
+        assert (result.added, result.updated) == (4, 2)  # three of JASIL's and its own; a claim and JASIL's sync row
+        assert owners["ops.job.replay"] == owners["legacy.thing.happen"] == "console"
+        assert owners["shop.order.place"] == "host"
+        assert owners["audit.catalog.sync"] is None
+        assert staged == "console"
+
+    @pytest.mark.parametrize(
+        "statement", ["UPDATE jasil_audit_log SET outcome = 'failure'", "DELETE FROM jasil_audit_log"]
+    )
+    def test_it_cannot_update_or_delete_a_log_row(self, roles, statement):
+        with pytest.raises(DBAPIError, match="permission denied"):
+            self._rowcount_as(roles, ROLES[1], statement)
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "UPDATE jasil_audit_actions SET description_default = 'x' WHERE id = 'shop.order.place'",
+            "UPDATE jasil_audit_actions SET app_name = 'console' WHERE id = 'shop.order.place'",
+            "UPDATE jasil_audit_actions SET deprecated = true WHERE app_name = 'host'",
+        ],
+    )
+    def test_another_applications_catalog_row_is_out_of_its_reach(self, roles, statement):
+        assert self._rowcount_as(roles, ROLES[1], statement) == 0
+
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "INSERT INTO jasil_audit_actions (id, app_name, category, severity, description_key, description_default) "
+            "VALUES ('shop.order.cancel', 'host', 'admin', 'low', 'k', 'd')",
+            "INSERT INTO jasil_audit_actions (id, category, severity, description_key, description_default) "
+            "VALUES ('shop.order.cancel', 'admin', 'low', 'k', 'd')",
+            "UPDATE jasil_audit_actions SET app_name = 'host' WHERE id = 'audit.catalog.sync'",
+            "UPDATE jasil_audit_actions SET description_default = 'x' WHERE id = 'legacy.thing.happen'",
+        ],
+    )
+    def test_it_cannot_write_a_row_for_another_application(self, roles, statement):
+        with pytest.raises(DBAPIError, match="row-level security"):
+            self._rowcount_as(roles, ROLES[1], statement)
+
+    def test_it_cannot_write_a_checkpoint_or_the_instance_row(self, roles):
+        for statement in (
+            "INSERT INTO jasil_audit_checkpoints (window_start, window_end, row_count, hash, retention_days, "
+            "legal_hold) VALUES (now(), now(), 0, 'h', 1, false)",
+            "UPDATE jasil_instance SET retention_days = 1",
+            "SELECT jasil_audit_ensure_partitions(8)",
+        ):
+            with pytest.raises(DBAPIError, match="permission denied"):
+                self._rowcount_as(roles, ROLES[1], statement)
+
+    def test_the_runtime_and_maintenance_roles_still_write_any_catalog_row(self, roles):
+        for role in (ROLES[0], ROLES[2]):
+            assert self._rowcount_as(roles, role, "UPDATE jasil_audit_actions SET last_seen_at = now()") == 3
+
+    def test_granting_the_reader_read_only_again_removes_its_writes_and_the_policies(self, roles):
+        with roles.begin() as connection:
+            for statement in jasil_audit.grants_sql(ROLES[0], ROLES[1], maintenance_role=ROLES[2]):
+                connection.exec_driver_sql(statement)
+
+        assert not _scalar(roles, "SELECT relrowsecurity FROM pg_class WHERE relname = 'jasil_audit_actions'")
+        assert _scalar(roles, "SELECT count(*) FROM pg_policies WHERE tablename = 'jasil_audit_actions'") == 0
+        with pytest.raises(DBAPIError, match="permission denied"):
+            self._rowcount_as(roles, ROLES[1], "UPDATE jasil_audit_actions SET app_name = 'console'")
+
+    def test_downgrading_past_the_owner_column_removes_the_policies(self, roles):
+        migrations.downgrade(roles, "rev0013")
+
+        assert not _scalar(roles, "SELECT relrowsecurity FROM pg_class WHERE relname = 'jasil_audit_actions'")
+        assert _scalar(roles, "SELECT count(*) FROM pg_policies WHERE tablename = 'jasil_audit_actions'") == 0
+
+
 class TestEndToEnd:
     def test_the_python_paths_work_on_the_partitioned_table(self, migrated, action):
         jasil_testing.install_test_platform(".", clock=SystemClock())

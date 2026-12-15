@@ -22,9 +22,9 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from sqlalchemy import select, text, update
+from sqlalchemy import CursorResult, select, text, update
 from sqlalchemy.engine import ScalarResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -37,6 +37,7 @@ from jasil.audit import _mysql as audit_mysql
 from jasil.audit import _postgres as audit_pg
 from jasil.audit import checkpoints, retention, service
 from jasil.audit.catalog import (
+    BUILTIN_ACTIONS,
     CATALOG_SYNC,
     RETENTION_CHANGE,
     RETENTION_PRUNE,
@@ -92,19 +93,27 @@ class CatalogSyncResult:
 
 def sync_catalog() -> CatalogSyncResult:
     """
-    Publish the registered catalog to ``jasil_audit_actions``.
+    Publish this application's slice of the catalog to ``jasil_audit_actions``.
 
-    New actions are inserted, changed ones updated, and actions no longer registered are marked
-    ``deprecated``; rows are never deleted. This is how the observability product learns the catalog
-    without importing the host's code, so call it at startup, after registering every action, and **only
-    from the application that owns the catalog**: a process with an empty catalog would deprecate
-    everything. Safe to call from several replicas at once. A change is recorded as
-    ``audit.catalog.sync``, which needs a partition for today: call :func:`ensure_partitions` first.
+    The rows belong to the application named by ``audit.app_name``, so several applications can share one
+    catalog table: each sync inserts the caller's new actions, updates its changed ones and marks ``deprecated``
+    those it no longer registers, and never writes another application's rows. JASIL's own actions belong to no
+    application: every sync may insert or update them, and none deprecates them. A row with no owner (one written
+    before ownership existed) is claimed by the first sync whose catalog holds its id; an unclaimed row stays as it
+    is. An application with no ``audit.app_name`` owns the rows with no owner, which is how a single application
+    behaved before ownership existed. Rows are never deleted.
+
+    This is how the observability product learns the catalog without importing the host's code, so call it at
+    startup, after registering every action: a process that registers fewer of the application's actions would
+    deprecate the rest. Safe to call from several replicas at once. A change is recorded as ``audit.catalog.sync``,
+    stamped with the caller's ``app_name``, which needs a partition for today: call :func:`ensure_partitions` first.
 
     Returns:
-        The counts of what changed.
+        The counts of what changed; a claimed row counts as updated.
 
     Raises:
+        ValueError: When the caller registers an id another application owns; nothing is written. Ids are unique
+            across applications, so every audit row points at one definition.
         sqlalchemy.exc.SQLAlchemyError: On a database error.
         RuntimeError: When ``jasil.orm.configure_sessionmaker`` has not run.
     """
@@ -121,6 +130,8 @@ def _sync_catalog() -> CatalogSyncResult:
     from jasil.audit.models import AuditActionRecord
 
     now = service.now()
+    owner = get_settings().audit.app_name
+    builtins = {action.id for action in BUILTIN_ACTIONS}
     registered = {action.id: action for action in get_catalog()}
     added = updated = deprecated = 0
     with jasil_orm.get_sessionmaker()() as db:
@@ -129,12 +140,22 @@ def _sync_catalog() -> CatalogSyncResult:
         service.ensure_instance_id(service.engine_of(db))
         stored: ScalarResult[AuditActionRecord] = db.scalars(select(AuditActionRecord))
         existing = {row.id: row for row in stored}
+        foreign = sorted(
+            f"{action_id} ({row.app_name!r})"
+            for action_id, row in existing.items()
+            if action_id in registered and action_id not in builtins and row.app_name not in (None, owner)
+        )
+        if foreign:
+            _refuse_foreign(owner, foreign)
+        claimed: list[str] = []
         for action in registered.values():
             row = existing.get(action.id)
+            app_name = None if action.id in builtins else owner
             if row is None:
                 db.add(
                     AuditActionRecord(
                         id=action.id,
+                        app_name=app_name,
                         category=action.category.value,
                         severity=action.severity.value,
                         description_key=action.description_key,
@@ -153,13 +174,33 @@ def _sync_catalog() -> CatalogSyncResult:
                 action.description_default,
                 action.deprecated,
             )
-            if wanted != (row.category, row.severity, row.description_key, row.description_default, row.deprecated):
+            changed = wanted != (
+                row.category,
+                row.severity,
+                row.description_key,
+                row.description_default,
+                row.deprecated,
+            )
+            if changed:
                 (row.category, row.severity, row.description_key, row.description_default, row.deprecated) = wanted
+            if row.app_name is None and app_name is not None:
+                claimed.append(action.id)
+            if changed or row.app_name != app_name:
                 updated += 1
         for action_id, row in existing.items():
-            if action_id not in registered and not row.deprecated:
+            mine = row.app_name == owner and action_id not in builtins
+            if mine and action_id not in registered and not row.deprecated:
                 row.deprecated = True
                 deprecated += 1
+        if claimed:
+            # Only while the row still has no owner: another application's sync may have claimed it since it was read.
+            claim = (
+                update(AuditActionRecord)
+                .where(AuditActionRecord.id.in_(claimed), AuditActionRecord.app_name.is_(None))
+                .values(app_name=owner)
+            )
+            if cast(CursorResult[Any], db.execute(claim)).rowcount != len(claimed):
+                _refuse_foreign(owner, claimed)
         if registered:
             db.execute(
                 update(AuditActionRecord)
@@ -176,6 +217,13 @@ def _sync_catalog() -> CatalogSyncResult:
     return result
 
 
+def _refuse_foreign(owner: str | None, action_ids: list[str]) -> None:
+    raise ValueError(
+        f"audit catalog sync as app_name {owner!r} refused: another application owns {', '.join(action_ids)}. "
+        "Action ids are unique across applications; register these actions under ids of your own"
+    )
+
+
 def _system_context() -> AbstractContextManager[AuditContext]:
     return audit_context(actor_type=ActorType.SYSTEM, actor_id=None, source=Source.WORKER)
 
@@ -186,7 +234,7 @@ def run_audit_maintenance() -> None:
 
     In order: record a change to the retention settings; create the next partitions (PostgreSQL, MySQL,
     MariaDB); seal the checkpoints that are due; apply retention. The catalog is left to
-    :func:`sync_catalog`, which only the application that registers every action may call: a maintenance
+    :func:`sync_catalog`, which each application calls with every action it registers: a maintenance
     process registering fewer would deprecate the rest. Each step runs on its own
     sessions and a failure in one is logged and does not skip the others. Retention prunes only what the
     newest sealed checkpoint allows, so while sealing fails or is catching up it prunes less or nothing.

@@ -10,11 +10,33 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ### Added
 
+- **`jasil_audit_actions.app_name`** (migration `rev0014`), the application that owns each catalog row, set from `audit.app_name`. `AuditActionInfo.app_name` returns it from `list_catalog()`. JASIL's own actions belong to no application and keep `None`. See [Publishing the catalog](docs/audit.md#publishing-the-catalog).
+- **`grants_sql(..., reader_app_name=None)`.** With the reader's `audit.app_name`, the reader role also gets `INSERT` on `jasil_audit_log` and `INSERT`, `UPDATE` on `jasil_audit_actions`, for rows of its own. It still gets only `SELECT` on the checkpoints and the instance row, and no routine.
+  - On PostgreSQL the statements also turn on row-level security for `jasil_audit_actions`. Every role reads every row, the runtime and maintenance roles write any row, and the reader writes only its own rows and JASIL's actions.
+  - Without `reader_app_name` they drop the policies and turn row-level security off, so the list still converges.
+  - MySQL and MariaDB have no row-level security, so there the reader's catalog grant covers the whole table; the threat model says what that leaves open.
+  - See [A reader that writes its own rows](docs/audit.md#a-reader-that-writes-its-own-rows).
 - **`jasil.admin.replay_dead_letter_job(job_id, *, db=None, now=None)`.**
   - With `db`, the replay joins the caller's transaction and is not committed, as `jasil.audit.stage` is: the caller's commit makes the replay and its audit row durable together, and a rollback undoes both.
   - With `now`, no published platform is needed.
   - Without either, it behaves as before.
 - **`JobReplayResult.subscriber_id` and `event_type`**: when `replayed` is true, the requeued job's subscriber and event type, read by the statement that requeued it (`UPDATE ... RETURNING`, or a locking read just before it on MySQL and MariaDB). See [Replaying a dead letter](docs/durable-jobs.md#replaying-a-dead-letter).
+
+### Changed
+
+- **`sync_catalog()` writes only the caller's rows.**
+  - It inserts, updates and deprecates the rows of the application named by `audit.app_name`, and never another application's.
+  - Every sync may insert or update JASIL's own actions, and none deprecates them.
+  - The first sync whose catalog holds the id of a row with no owner claims that row, and the claim counts as an update. A row nobody claims stays as it is.
+  - Registering an id that another application owns makes the sync raise `ValueError`, and it writes nothing.
+  - An application with no `audit.app_name` owns the rows with no owner, so a single application without a name behaves as before.
+
+### Upgrading
+
+- **Run migration `rev0014`.** It adds the nullable `app_name` to `jasil_audit_actions`; existing rows start with none. Downgrading drops it, and on PostgreSQL first drops the catalog's row-level security policies: run `grants_sql` without `reader_app_name` afterwards.
+- **Upgrade every host process before a second application syncs its catalog.** A process of the previous release still deprecates every catalog row it does not register, the second application's included. Release order: JASIL first, then the host on 0.29, then the second application.
+- **A host that sets `audit.app_name` claims the rows it registers on its first sync.** An action it stops registering in the same deploy keeps no owner, so no sync deprecates it. Mark it `deprecated=True` in the catalog instead of removing it.
+- **A second application that writes rows needs `grants_sql(..., reader_app_name=...)`**, run again as the table owner.
 
 ## [0.28.0] - 2026-12-13
 

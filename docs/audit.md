@@ -100,6 +100,11 @@ else: it seals no checkpoint and applies no retention.
 The first pass of `schedule_audit_maintenance(run_at_startup=True)` does not replace it: that pass runs only once the
 scheduler does, after the rows above are written.
 
+Another application that shares the database and writes rows of its own (see
+[Publishing the catalog](#publishing-the-catalog)) registers its actions and calls `sync_catalog()` at its own
+startup, with its own `audit.app_name`. It neither creates partitions nor runs maintenance: the host's keep the
+partitions ahead for every application's rows, so start it after the host's `ensure_partitions()` has run once.
+
 ## The two write paths
 
 | | `stage(db, action, ...)` | `record_detached(action, outcome=..., ...)` |
@@ -186,20 +191,36 @@ category and severity are copied onto each row so it stands alone, even if the a
 An id is never renamed or deleted. To retire one, stop emitting it and set `deprecated=True`; the rows that carry it
 still need describing.
 
-JASIL registers the actions it emits itself: `audit.retention.prune`, `audit.retention.change`,
-`audit.integrity.violation` and `audit.catalog.sync`.
+JASIL registers the actions it emits itself in every process: `audit.retention.prune`, `audit.retention.change`,
+`audit.integrity.violation` and `audit.catalog.sync`. They belong to no application.
 
 ### Publishing the catalog
 
-`jasil_audit.sync_catalog()` writes the registered catalog to `jasil_audit_actions`: new actions are inserted,
-changed ones updated, and actions that are no longer registered are marked `deprecated`. Rows are never deleted.
-This is how the observability product describes rows without importing your code (`jasil_audit.list_catalog()`).
+`jasil_audit.sync_catalog()` writes the registered catalog to `jasil_audit_actions`, so the observability product
+describes rows without importing your code (`jasil_audit.list_catalog()`). Rows are never deleted.
 
-Call it at startup, after registering every action and after `ensure_partitions()`
-(see [Startup order](#startup-order)), and **only from the application that owns the catalog**: a
-process with an empty catalog would mark everything deprecated. A change is itself audited as
-`audit.catalog.sync`. [Maintenance](#maintenance) never syncs the catalog, so it can run in a process that
-registers only JASIL's own actions.
+Each row belongs to the application that registers it: its `app_name` column holds that application's
+`audit.app_name`. Several applications can share one database and one trail, each syncing its own actions, and a sync
+writes only the caller's rows:
+
+- It inserts the caller's new actions, updates its changed ones and marks `deprecated` those it no longer registers.
+  Another application's rows are never touched.
+- JASIL's own actions belong to no application (`app_name` is `None`): every sync may insert or update them, and
+  none deprecates them.
+- Action ids are unique across applications, so every audit row points at one definition. A sync that registers an
+  id another application owns raises `ValueError` and writes nothing; give each application's actions a module
+  segment of its own.
+- A row with no owner, such as one written before 0.29, is claimed by the first sync whose catalog holds its id. A row
+  nobody registers keeps no owner and is left as it is.
+- An application with no `audit.app_name` owns the rows with no owner, which is how a single application has always
+  behaved.
+
+Call it at startup in each application, after registering every one of its actions and after `ensure_partitions()`
+(see [Startup order](#startup-order)): a process that registers only some of an application's actions would
+deprecate the rest. A change is itself audited as `audit.catalog.sync`, stamped with the caller's `app_name`.
+[Maintenance](#maintenance) never syncs the catalog, so it can run in a process that registers only JASIL's own
+actions. A second application that syncs as the reader role needs
+[`reader_app_name`](#a-reader-that-writes-its-own-rows).
 
 ## The ambient context
 
@@ -361,8 +382,8 @@ so run [`grants_sql`](#roles-and-grants) for the maintenance role again afterwar
 
 ## Roles and grants
 
-JASIL names no role. `jasil_audit.grants_sql(runtime_role, reader_role, *, maintenance_role=None, schema=None,
-dialect="postgresql")` returns the statements; review them and run them as the table owner. Pass `dialect="mysql"`
+JASIL names no role. `jasil_audit.grants_sql(runtime_role, reader_role, *, maintenance_role=None, reader_app_name=None,
+schema=None, dialect="postgresql")` returns the statements; review them and run them as the table owner. Pass `dialect="mysql"`
 for MySQL and MariaDB, where a role name is a role or account at host `%`:
 
 ```python
@@ -374,6 +395,7 @@ for statement in jasil_audit.grants_sql("app_runtime", "app_observability", main
 |---|---|---|
 | **Runtime** (the application) | `INSERT` on `jasil_audit_log`; `SELECT`, `INSERT` on `jasil_instance`; `SELECT`, `INSERT`, `UPDATE` on `jasil_audit_actions`; `EXECUTE` on `jasil_audit_ensure_partitions` | Read, update, delete or truncate the log; touch the checkpoints; drop a partition |
 | **Reader** (the observability product) | `SELECT` on all four tables | Write anything; execute either function |
+| **Reader that appends** (`reader_app_name="..."`) | What the reader gets, plus `INSERT` on the log and `INSERT`, `UPDATE` on the catalog, limited on PostgreSQL to its own rows and JASIL's actions | Update, delete or truncate the log; write another application's catalog row (PostgreSQL only); touch the checkpoints or the instance row; execute either function |
 | **Maintenance** (optional) | `SELECT`, `INSERT` on the log; `SELECT`, `INSERT` on the checkpoints; `SELECT`, `INSERT`, `UPDATE` on the catalog and the instance row; `EXECUTE` on both functions | Update or delete a log row |
 
 On PostgreSQL every statement first revokes whatever the role held on these tables, so running the list converges.
@@ -387,6 +409,33 @@ rows or checkpoints, or the application to read the trail it writes.
 on it. If that is the application's own role, the application can read the trail it writes. Either accept that, or
 run maintenance in a separate process (a worker, a scheduled job) that connects as the maintenance role. Passing
 the runtime role as `maintenance_role` is the explicit way to choose the former.
+
+### A reader that writes its own rows
+
+An observability product that also changes things, such as replaying a dead-lettered job, audits those changes in
+the same trail, under its own `audit.app_name`, and in the same transaction as the change: `stage()` on the session
+it passes to [`jasil.admin.replay_dead_letter_job(job_id, db=db)`](durable-jobs.md#replaying-a-dead-letter). Pass
+that `app_name` as `reader_app_name`. The reader then also gets `INSERT` on the log and `INSERT`, `UPDATE` on the
+catalog, for its own [catalog sync](#publishing-the-catalog). The host's runtime role still cannot read the trail.
+
+A table grant cannot limit an `UPDATE` to one application's rows, so **on PostgreSQL** the statements also turn on
+row-level security for `jasil_audit_actions`, with four policies:
+
+- every role reads every row;
+- the runtime and maintenance roles write any row;
+- the reader inserts and updates only rows whose `app_name` is its own, and JASIL's own actions, and may claim a row
+  no application owns yet.
+
+A write outside that fails with `new row violates row-level security policy`, or, for an update of another
+application's row, changes nothing. The table owner, a superuser and a role with `BYPASSRLS` are not subject to the
+policies; any other role you let write the catalog needs a policy of its own while row-level security is on. Running
+the list without `reader_app_name` drops the policies and turns row-level security off. The policies name JASIL's own
+actions, so when a release adds one its changelog says so: run the list again then.
+
+**MySQL and MariaDB have no row-level security.** There the reader's catalog grant covers the whole table:
+`sync_catalog()` keeps to the reader's own rows, but a reader running SQL of its own could change another
+application's catalog definitions. The log stays append-only through the triggers, and the checkpoints and the
+instance row stay read-only. Weigh that before passing `reader_app_name` on these servers.
 
 ## Maintenance
 
@@ -633,7 +682,7 @@ while page.next_cursor is not None:
 | `list_entries(filters, cursor, limit)` | A page of `AuditEntry`, newest first, with `next_cursor` |
 | `get_entry(entry_id, occurred_at)` | One entry (the timestamp lets PostgreSQL go to one partition) |
 | `summary(hours)` | Counts by category, outcome and severity, and the top actions |
-| `list_catalog()` | The synchronized catalog, deprecated actions included |
+| `list_catalog()` | The synchronized catalog, deprecated actions included, each with the `app_name` that owns it |
 | `verify_checkpoints(public_key, from_ts, to_ts)` | A `VerificationReport` |
 
 Filters: `action_ids`, `categories`, `severities`, `outcomes`, `actor_id`, `actor_type`, `target_type`, `target_id`,
@@ -724,6 +773,19 @@ On MySQL and MariaDB, migration `rev0012` makes `occurred_at` and the other time
 the log blocks audit writes while it runs; see [Revision `rev0012`](observability.md#migrations). Adopting an
 unversioned schema with `adopt_existing_schema` does not compare column precision, so a schema that already had
 `rev0011` and lost its version table is stamped at `rev0012` unconverted, as is one whose `rev0012` stopped part way: check every timestamp column, not only `occurred_at`: `SELECT table_name, column_name FROM information_schema.COLUMNS WHERE table_schema = DATABASE() AND table_name IN ('jasil_event_log', 'jasil_event_outbox', 'jasil_processing_jobs', 'jasil_job_workers', 'jasil_job_attempts', 'jasil_audit_log', 'jasil_audit_actions', 'jasil_audit_checkpoints', 'jasil_instance') AND data_type = 'datetime' AND datetime_precision = 0`. If it returns rows, set the version back without converting anything, with `UPDATE jasil_alembic_version SET version_num = 'rev0011'`, and call `migrations.upgrade(engine)`; the upgrade widens each column and keeps the fractions already stored. Do not use `migrations.downgrade`, which rounds them away.
+
+Migration `rev0014` adds a nullable `app_name` to `jasil_audit_actions`, the application that owns each catalog row.
+Existing rows start with none; each application's first sync claims the rows it registers.
+
+- Processes of the previous release neither read nor write the column. They still deprecate every catalog row they
+  do not register, a second application's included, so **upgrade every process of the host first**, and only then
+  let a second application sync its catalog.
+- An application that sets `audit.app_name` claims only the rows it registers. An action it stops registering in the
+  deploy that brings this release keeps no owner, so no sync deprecates it: register it with `deprecated=True`
+  instead of removing it.
+- Downgrading drops the column. On PostgreSQL it first drops the catalog's row-level security policies, which read
+  the column, and turns row-level security off, so a [reader that writes its own rows](#a-reader-that-writes-its-own-rows)
+  can then write any catalog row: run `grants_sql` without `reader_app_name` afterwards.
 
 ## For the host's architecture tests
 
