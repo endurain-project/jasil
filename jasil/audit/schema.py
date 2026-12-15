@@ -104,6 +104,7 @@ class AuditFilters(BaseModel):
         categories: Match any of these categories.
         severities: Match any of these severities.
         outcomes: Match any of these outcomes.
+        app_names: Match rows written by any of these applications (their ``audit.app_name``).
         actor_id: Match this actor.
         actor_type: Match this kind of actor.
         target_type: Match this kind of target.
@@ -121,6 +122,7 @@ class AuditFilters(BaseModel):
     categories: list[str] | None = None
     severities: list[str] | None = None
     outcomes: list[str] | None = None
+    app_names: list[str] | None = None
     actor_id: str | None = None
     actor_type: str | None = None
     target_type: str | None = None

@@ -147,6 +147,43 @@ class TestFilters:
         assert self._ids(from_ts=T0 - timedelta(days=31), to_ts=T0) == ["r2", "r1", None]
 
 
+class TestApplicationFilter:
+    """Every row carries the ``app_name`` of the application that wrote it; ``app_names`` selects by it."""
+
+    @pytest.fixture(autouse=True)
+    def _rows(self, audit_env, actions, session_factory):
+        for app_name, action, target_id, outcome in (
+            ("host", "login", "h1", Outcome.SUCCESS),
+            ("host", "delete", "h2", Outcome.DENIED),
+            ("console", "delete", "c1", Outcome.SUCCESS),
+            (None, "login", "n1", Outcome.SUCCESS),
+        ):
+            audit_env.configure(app_name=app_name)
+            _write(audit_env, actions[action], minutes_ago=10, target_id=target_id, outcome=outcome)
+
+    def _ids(self, **filters) -> set[str | None]:
+        return {entry.target_id for entry in jasil_audit.list_entries(AuditFilters(**filters)).entries}
+
+    @pytest.mark.parametrize(
+        ("filters", "expected"),
+        [
+            ({"app_names": ["console"]}, {"c1"}),
+            ({"app_names": ["host", "console"]}, {"h1", "h2", "c1"}),
+            ({"app_names": ["host"], "outcomes": ["denied"]}, {"h2"}),
+            ({"app_names": ["console"], "action_ids": ["auth.session.login"]}, set()),
+            ({"app_names": []}, set()),
+            ({}, {"h1", "h2", "c1", "n1"}),
+        ],
+    )
+    def test_it_returns_only_the_named_applications_rows(self, filters, expected):
+        assert self._ids(**filters) == expected
+
+    def test_the_summary_counts_only_the_named_applications_rows(self):
+        assert jasil_audit.summary(app_names=["host"]).by_outcome == {"success": 1, "denied": 1}
+        assert jasil_audit.summary(app_names=["console", "host"]).total == 3
+        assert jasil_audit.summary().total == 4
+
+
 class TestPagination:
     @pytest.fixture(autouse=True)
     def _rows(self, audit_env, actions, session_factory):

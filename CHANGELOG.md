@@ -21,6 +21,7 @@ What counts as a breaking change — and what does not — is defined in [API st
   - With `now`, no published platform is needed.
   - Without either, it behaves as before.
 - **`JobReplayResult.subscriber_id` and `event_type`**: when `replayed` is true, the requeued job's subscriber and event type, read by the statement that requeued it (`UPDATE ... RETURNING`, or a locking read just before it on MySQL and MariaDB). See [Replaying a dead letter](docs/durable-jobs.md#replaying-a-dead-letter).
+- **`AuditFilters.app_names`** and **`summary(hours, *, app_names=None)`** select the rows written by the named applications. No index is added: like every filter, it applies within a time range of at most 31 days.
 
 ### Changed
 

@@ -80,6 +80,7 @@ def list_entries(
         (AuditLog.category, filters.categories),
         (AuditLog.severity, filters.severities),
         (AuditLog.outcome, filters.outcomes),
+        (AuditLog.app_name, filters.app_names),
     ):
         if values is not None:
             conditions.append(column.in_(values))
@@ -139,12 +140,14 @@ def get_entry(entry_id: str, occurred_at: datetime) -> AuditEntry | None:
         return AuditEntry.model_validate(row) if row is not None else None
 
 
-def summary(hours: int = 24) -> AuditSummary:
+def summary(hours: int = 24, *, app_names: list[str] | None = None) -> AuditSummary:
     """
     Count entries over a look-back window.
 
     Args:
         hours: The window, ending now: 1 to 744 (31 days).
+        app_names: Count only rows written by these applications (their ``audit.app_name``); every row when
+            omitted.
 
     Returns:
         Counts by category, outcome and severity, and the most frequent actions.
@@ -160,6 +163,8 @@ def summary(hours: int = 24) -> AuditSummary:
         raise ValueError(f"hours must be between 1 and {longest}, not {hours}")
     until = service.now()
     window = [AuditLog.occurred_at >= until - timedelta(hours=hours), AuditLog.occurred_at <= until]
+    if app_names is not None:
+        window.append(AuditLog.app_name.in_(app_names))
 
     def counts(column: SQLColumnExpression[str]) -> dict[str, int]:
         return {key: count for key, count in db.execute(select(column, func.count()).where(*window).group_by(column))}

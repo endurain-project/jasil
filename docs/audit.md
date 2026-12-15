@@ -681,11 +681,11 @@ while page.next_cursor is not None:
 |---|---|
 | `list_entries(filters, cursor, limit)` | A page of `AuditEntry`, newest first, with `next_cursor` |
 | `get_entry(entry_id, occurred_at)` | One entry (the timestamp lets PostgreSQL go to one partition) |
-| `summary(hours)` | Counts by category, outcome and severity, and the top actions |
+| `summary(hours, app_names=None)` | Counts by category, outcome and severity, and the top actions; only the named applications' rows when `app_names` is given |
 | `list_catalog()` | The synchronized catalog, deprecated actions included, each with the `app_name` that owns it |
 | `verify_checkpoints(public_key, from_ts, to_ts)` | A `VerificationReport` |
 
-Filters: `action_ids`, `categories`, `severities`, `outcomes`, `actor_id`, `actor_type`, `target_type`, `target_id`,
+Filters: `action_ids`, `categories`, `severities`, `outcomes`, `app_names`, `actor_id`, `actor_type`, `target_type`, `target_id`,
 `target_owner_id`, `request_id`, `event_id`, `source`, `scope`, `from_ts`, `to_ts` (both inclusive). Pagination is keyset
 over `(occurred_at, id)`, never offset. The time range is **always bounded** so partition pruning applies: it
 defaults to the 24 hours before `to_ts`, which defaults to now, and may cover at most 31 days (`summary(hours)`
