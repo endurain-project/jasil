@@ -8,6 +8,10 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-15
+
+This release lets more than one application share a JASIL database and audit trail, each writing its own rows. The catalog becomes owned per application, so two applications that sync no longer deprecate each other's actions. `grants_sql` can let a reader also append its own rows. A dead-lettered job can be replayed inside the caller's transaction, so the replay and its audit row commit together. Audit entries can be filtered by application. Nothing existing breaks; run migration `rev0014`, and upgrade every host process before a second application syncs its catalog (see **Upgrading**).
+
 ### Added
 
 - **`jasil_audit_actions.app_name`** (migration `rev0014`), the application that owns each catalog row, set from `audit.app_name`. `AuditActionInfo.app_name` returns it from `list_catalog()`. JASIL's own actions belong to no application and keep `None`. See [Publishing the catalog](docs/audit.md#publishing-the-catalog).
