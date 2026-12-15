@@ -33,8 +33,8 @@ __all__ = [
 LOG = "jasil_audit_log"
 ACTIONS = "jasil_audit_actions"
 INSTANCE = "jasil_instance"
-#: The row-level security policies :func:`jasil.audit.grants_sql` puts on the catalog for a reader that also syncs
-#: its own rows: every role reads every row, the runtime and maintenance roles write any row, the reader its own.
+#: The row-level security policies :func:`jasil.audit.grants_sql` puts on the catalog: every role reads every row,
+#: the runtime and maintenance roles write any row, and a reader given an ``app_name`` writes its own.
 ACTION_POLICIES = (
     "jasil_audit_actions_read",
     "jasil_audit_actions_unrestricted",

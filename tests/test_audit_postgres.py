@@ -632,7 +632,8 @@ class TestAReaderThatAppends:
                     "VALUES ('audit.catalog.sync', 'system', 'info', 'k', 'd')"
                 )
             )
-            _insert_row(connection, datetime.now(UTC))
+            # The database's own time, which the migration created today's partition for.
+            _insert_row(connection, connection.execute(text("SELECT now()")).scalar_one())
         return migrated
 
     def _rowcount_as(self, engine, role: str, sql: str) -> int:
@@ -660,7 +661,7 @@ class TestAReaderThatAppends:
     def test_it_appends_a_row_and_syncs_its_own_catalog_through_the_orm(self, roles):
         jasil_testing.install_test_platform(
             ".",
-            clock=SystemClock(),
+            clock=jasil_testing.FixedClock(as_utc(_scalar(roles, "SELECT now()"))),
             settings=jasil_settings.JasilSettings(audit=jasil_settings.AuditSettings(app_name="console")),
         )
         replay = jasil_audit.get_catalog().register(
@@ -716,6 +717,10 @@ class TestAReaderThatAppends:
             "VALUES ('shop.order.cancel', 'admin', 'low', 'k', 'd')",
             "UPDATE jasil_audit_actions SET app_name = 'host' WHERE id = 'audit.catalog.sync'",
             "UPDATE jasil_audit_actions SET description_default = 'x' WHERE id = 'legacy.thing.happen'",
+            # JASIL's own actions keep no owner: the reader cannot claim one either.
+            "UPDATE jasil_audit_actions SET app_name = 'console' WHERE id = 'audit.catalog.sync'",
+            "INSERT INTO jasil_audit_actions (id, app_name, category, severity, description_key, description_default) "
+            "VALUES ('audit.integrity.violation', 'console', 'system', 'high', 'k', 'd')",
         ],
     )
     def test_it_cannot_write_a_row_for_another_application(self, roles, statement):
@@ -736,15 +741,41 @@ class TestAReaderThatAppends:
         for role in (ROLES[0], ROLES[2]):
             assert self._rowcount_as(roles, role, "UPDATE jasil_audit_actions SET last_seen_at = now()") == 3
 
-    def test_granting_the_reader_read_only_again_removes_its_writes_and_the_policies(self, roles):
+    def test_granting_the_reader_read_only_again_removes_its_writes_and_keeps_row_security_on(self, roles):
         with roles.begin() as connection:
             for statement in jasil_audit.grants_sql(ROLES[0], ROLES[1], maintenance_role=ROLES[2]):
                 connection.exec_driver_sql(statement)
 
-        assert not _scalar(roles, "SELECT relrowsecurity FROM pg_class WHERE relname = 'jasil_audit_actions'")
-        assert _scalar(roles, "SELECT count(*) FROM pg_policies WHERE tablename = 'jasil_audit_actions'") == 0
+        assert _scalar(roles, "SELECT relrowsecurity FROM pg_class WHERE relname = 'jasil_audit_actions'")
+        policies = _scalar(
+            roles,
+            "SELECT array_agg(policyname ORDER BY policyname) FROM pg_policies WHERE tablename = 'jasil_audit_actions'",
+        )
+        assert policies == ["jasil_audit_actions_read", "jasil_audit_actions_unrestricted"]
         with pytest.raises(DBAPIError, match="permission denied"):
             self._rowcount_as(roles, ROLES[1], "UPDATE jasil_audit_actions SET app_name = 'console'")
+
+    def test_a_former_reader_the_grants_no_longer_name_writes_no_catalog_row(self, roles):
+        """Granting another reader leaves the old one its table grants; row-level security leaves it no row."""
+        with roles.begin() as connection:
+            connection.exec_driver_sql("CREATE ROLE jasil_t_reader_next NOLOGIN")
+        try:
+            with roles.begin() as connection:
+                for statement in jasil_audit.grants_sql(ROLES[0], "jasil_t_reader_next", maintenance_role=ROLES[2]):
+                    connection.exec_driver_sql(statement)
+
+            assert self._rowcount_as(roles, ROLES[1], "UPDATE jasil_audit_actions SET last_seen_at = now()") == 0
+            with pytest.raises(DBAPIError, match="row-level security"):
+                self._rowcount_as(
+                    roles,
+                    ROLES[1],
+                    "INSERT INTO jasil_audit_actions (id, app_name, category, severity, description_key, "
+                    "description_default) VALUES ('ops.job.purge', 'console', 'admin', 'low', 'k', 'd')",
+                )
+        finally:
+            with roles.begin() as connection:
+                connection.exec_driver_sql("DROP OWNED BY jasil_t_reader_next")
+                connection.exec_driver_sql("DROP ROLE jasil_t_reader_next")
 
     def test_downgrading_past_the_owner_column_removes_the_policies(self, roles):
         migrations.downgrade(roles, "rev0013")

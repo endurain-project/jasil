@@ -178,6 +178,40 @@ def _catalog(session_factory) -> dict[str, AuditActionRecord]:
     return {row.id: row for row in _rows(session_factory, AuditActionRecord)}
 
 
+@contextlib.contextmanager
+def _claimed_meanwhile(session_factory, action_id: str, *owners: str | None):
+    """Have another sync commit each of ``owners`` on ``action_id`` in turn, one per attempt of the sync under test.
+
+    Each lands after the attempt read the catalog and before its first write to it.
+    """
+    pending = list(owners)
+    armed = [False]
+
+    def race(orm_execute_state):
+        mapper = orm_execute_state.bind_mapper
+        if mapper is None or mapper.class_ is not AuditActionRecord:
+            return
+        if orm_execute_state.is_select:
+            armed[0] = bool(pending)
+        elif orm_execute_state.is_update and armed[0]:
+            armed[0] = False
+            with session_factory() as other:
+                other.execute(
+                    update(AuditActionRecord)
+                    .where(AuditActionRecord.id == action_id)
+                    .values(app_name=pending.pop(0))
+                    .execution_options(synchronize_session=False)
+                )
+                other.commit()
+
+    event.listen(Session, "do_orm_execute", race)
+    try:
+        yield
+    finally:
+        event.remove(Session, "do_orm_execute", race)
+    assert not pending, "the sync did not write as often as the race expected"
+
+
 class TestCatalogOwnership:
     """Several applications share one catalog table; each sync writes only the caller's slice of it."""
 
@@ -252,28 +286,56 @@ class TestCatalogOwnership:
         # Registered by nobody since, it stays as it was: no owner, not deprecated.
         assert (rows["shop.order.cancel"].app_name, rows["shop.order.cancel"].deprecated) == (None, False)
 
-    def test_a_row_another_application_claims_after_it_was_read_is_not_taken_over(
-        self, audit_env, session_factory, monkeypatch
-    ):
+    def test_a_row_another_application_claims_after_it_was_read_is_not_taken_over(self, audit_env, session_factory):
         _as_application(audit_env, None, "shop.order.place")
         jasil_audit.sync_catalog()
         _as_application(audit_env, "host", "shop.order.place")
 
-        pending = [True]
+        with (
+            _claimed_meanwhile(session_factory, "shop.order.place", "console"),
+            pytest.raises(ValueError, match="'console'"),
+        ):
+            jasil_audit.sync_catalog()
 
-        def claimed_meanwhile(orm_execute_state):
-            # Just before the sync's first UPDATE, which is its claim: after it read the row with no owner.
-            if pending and orm_execute_state.is_update:
-                pending.clear()
-                orm_execute_state.session.execute(update(AuditActionRecord).values(app_name="console"))
+        assert _catalog(session_factory)["shop.order.place"].app_name == "console"
 
-        event.listen(Session, "do_orm_execute", claimed_meanwhile)
-        try:
-            with pytest.raises(ValueError, match=r"shop\.order\.place"):
-                jasil_audit.sync_catalog()
-        finally:
-            event.remove(Session, "do_orm_execute", claimed_meanwhile)
-        assert _catalog(session_factory)["shop.order.place"].app_name is None  # the refused sync wrote nothing
+    def test_a_row_another_replica_claims_after_it_was_read_is_synced_as_its_own(self, audit_env, session_factory):
+        _as_application(audit_env, None, "shop.order.place")
+        jasil_audit.sync_catalog()
+        _as_application(audit_env, "host", "shop.order.place")
+
+        with _claimed_meanwhile(session_factory, "shop.order.place", "host"):
+            result = jasil_audit.sync_catalog()
+
+        assert result == jasil_audit.CatalogSyncResult()  # the other replica claimed it
+        row = _catalog(session_factory)["shop.order.place"]
+        assert (row.app_name, row.last_seen_at.replace(tzinfo=UTC)) == ("host", T0)
+
+    def test_a_sync_without_a_name_does_not_deprecate_a_row_claimed_after_it_was_read(self, audit_env, session_factory):
+        _as_application(audit_env, None, "shop.order.place")
+        jasil_audit.sync_catalog()
+        _as_application(audit_env, None)
+
+        with _claimed_meanwhile(session_factory, "shop.order.place", "console"):
+            assert jasil_audit.sync_catalog().deprecated == 0
+
+        row = _catalog(session_factory)["shop.order.place"]
+        assert (row.app_name, row.deprecated) == ("console", False)
+
+    def test_a_sync_the_rows_keep_changing_under_gives_up_with_nothing_written(self, audit_env, session_factory):
+        _as_application(audit_env, None, "shop.order.place", "shop.order.cancel")
+        jasil_audit.sync_catalog()
+        before = len(_rows(session_factory, AuditLog))
+        _as_application(audit_env, "host", "shop.order.place")
+
+        with (
+            _claimed_meanwhile(session_factory, "shop.order.place", "host", None),
+            pytest.raises(RuntimeError, match="changed"),
+        ):
+            jasil_audit.sync_catalog()
+
+        assert _catalog(session_factory)["shop.order.cancel"].app_name is None
+        assert len(_rows(session_factory, AuditLog)) == before
 
     def test_a_single_application_without_a_name_owns_every_ownerless_row(self, actions, session_factory):
         jasil_audit.sync_catalog()

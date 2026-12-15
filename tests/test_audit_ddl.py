@@ -115,7 +115,10 @@ class TestAReaderThatAppends:
 
     def test_row_level_security_limits_its_catalog_writes_to_its_own_rows_and_jasils(self):
         statements = _grants(reader_app_name="console", maintenance_role="app_mx")
-        own = f"app_name = 'console' OR (app_name IS NULL AND id IN ({self.BUILTINS}))"
+        # Disjoint: the reader can neither claim a built-in action nor give one of its own rows no owner.
+        own = (
+            f"(app_name = 'console' AND id NOT IN ({self.BUILTINS})) OR (app_name IS NULL AND id IN ({self.BUILTINS}))"
+        )
 
         assert statements[-5:] == [
             "ALTER TABLE jasil_audit_actions ENABLE ROW LEVEL SECURITY",
@@ -137,20 +140,31 @@ class TestAReaderThatAppends:
             "DROP POLICY IF EXISTS jasil_audit_actions_unrestricted ON jasil_audit_actions",
             "DROP POLICY IF EXISTS jasil_audit_actions_app_insert ON jasil_audit_actions",
             "DROP POLICY IF EXISTS jasil_audit_actions_app_update ON jasil_audit_actions",
-            "ALTER TABLE jasil_audit_actions DISABLE ROW LEVEL SECURITY",
+            "ALTER TABLE jasil_audit_actions ENABLE ROW LEVEL SECURITY",
         ]
 
-    def test_without_it_the_reader_only_reads_and_the_catalog_has_no_row_security(self):
+    def test_without_it_the_reader_only_reads_and_row_security_stays_on_for_roles_this_list_does_not_name(self):
+        """A role a former list gave the app policies keeps its table grants; with no policy for it, it writes nothing."""
         statements = _grants()
 
-        assert statements[-5:] == [
+        assert statements[-7:] == [
             "DROP POLICY IF EXISTS jasil_audit_actions_read ON jasil_audit_actions",
             "DROP POLICY IF EXISTS jasil_audit_actions_unrestricted ON jasil_audit_actions",
             "DROP POLICY IF EXISTS jasil_audit_actions_app_insert ON jasil_audit_actions",
             "DROP POLICY IF EXISTS jasil_audit_actions_app_update ON jasil_audit_actions",
-            "ALTER TABLE jasil_audit_actions DISABLE ROW LEVEL SECURITY",
+            "ALTER TABLE jasil_audit_actions ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY jasil_audit_actions_read ON jasil_audit_actions FOR SELECT USING (true)",
+            'CREATE POLICY jasil_audit_actions_unrestricted ON jasil_audit_actions FOR ALL TO "app_rt" '
+            "USING (true) WITH CHECK (true)",
         ]
-        assert not any("ENABLE ROW LEVEL SECURITY" in s or "CREATE POLICY" in s for s in statements)
+
+    def test_a_runtime_role_that_also_maintains_is_named_once(self):
+        statements = _grants(maintenance_role="app_rt")
+
+        assert (
+            'CREATE POLICY jasil_audit_actions_unrestricted ON jasil_audit_actions FOR ALL TO "app_rt" '
+            "USING (true) WITH CHECK (true)"
+        ) in statements
 
     def test_the_application_name_is_quoted_as_a_literal(self):
         statements = " ".join(_grants(reader_app_name="o'brien"))

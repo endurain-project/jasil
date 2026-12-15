@@ -326,8 +326,12 @@ trade-offs:
   whenever one of these changes;
 - the table owner, a superuser and a `BYPASSRLS` role ignore them, and any other role writing the catalog needs a
   policy of its own;
-- the reader may still claim a row no application owns yet, and rewrite the definition of one of JASIL's own actions.
-  Upgrade the host first, so its sync claims its rows before a second application starts.
+- the reader may still claim a row no application owns yet (never one of JASIL's own actions), and rewrite the
+  definition of one of JASIL's own actions. Upgrade the host first, so its sync claims its rows before a second
+  application starts.
+
+Row-level security stays on when the list names no writing reader, so a role an earlier list named as the reader, and
+that keeps its table grants, writes no catalog row.
 
 The catalog only describes rows; every audit row copies its category and severity, so a rewritten definition changes
 no row and no checkpoint.

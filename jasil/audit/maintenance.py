@@ -115,15 +115,20 @@ def sync_catalog() -> CatalogSyncResult:
         ValueError: When the caller registers an id another application owns; nothing is written. Ids are unique
             across applications, so every audit row points at one definition.
         sqlalchemy.exc.SQLAlchemyError: On a database error.
-        RuntimeError: When ``jasil.orm.configure_sessionmaker`` has not run.
+        RuntimeError: When ``jasil.orm.configure_sessionmaker`` has not run, or when other syncs changed the rows
+            this one read on two attempts in a row; nothing is written.
     """
     if not get_settings().audit.enabled:
         return CatalogSyncResult()
     try:
         return _sync_catalog()
-    except IntegrityError:
-        # Another replica inserted the same action first; its rows are visible now.
+    except (IntegrityError, _CatalogChangedError):
+        # Another replica or application wrote the same rows first; its writes are visible now.
         return _sync_catalog()
+
+
+class _CatalogChangedError(RuntimeError):
+    """Another sync changed the owner of a row between this sync's read and its write."""
 
 
 def _sync_catalog() -> CatalogSyncResult:
@@ -146,67 +151,46 @@ def _sync_catalog() -> CatalogSyncResult:
             if action_id in registered and action_id not in builtins and row.app_name not in (None, owner)
         )
         if foreign:
-            _refuse_foreign(owner, foreign)
-        claimed: list[str] = []
+            raise ValueError(
+                f"audit catalog sync as app_name {owner!r} refused: another application owns {', '.join(foreign)}. "
+                "Action ids are unique across applications; register these actions under ids of your own"
+            )
+        # Every write to a stored row holds only while the row keeps the owner read above, so a row another
+        # application claims meanwhile is never taken over (see _write_if_owned).
+        touched: dict[str | None, list[str]] = {}
         for action in registered.values():
             row = existing.get(action.id)
             app_name = None if action.id in builtins else owner
+            definition: dict[str, Any] = {
+                "category": action.category.value,
+                "severity": action.severity.value,
+                "description_key": action.description_key,
+                "description_default": action.description_default,
+                "deprecated": action.deprecated,
+            }
             if row is None:
                 db.add(
                     AuditActionRecord(
-                        id=action.id,
-                        app_name=app_name,
-                        category=action.category.value,
-                        severity=action.severity.value,
-                        description_key=action.description_key,
-                        description_default=action.description_default,
-                        deprecated=action.deprecated,
-                        first_seen_at=now,
-                        last_seen_at=now,
+                        id=action.id, app_name=app_name, **definition, first_seen_at=now, last_seen_at=now
                     )
                 )
                 added += 1
                 continue
-            wanted = (
-                action.category.value,
-                action.severity.value,
-                action.description_key,
-                action.description_default,
-                action.deprecated,
-            )
-            changed = wanted != (
-                row.category,
-                row.severity,
-                row.description_key,
-                row.description_default,
-                row.deprecated,
-            )
-            if changed:
-                (row.category, row.severity, row.description_key, row.description_default, row.deprecated) = wanted
+            changes = {name: value for name, value in definition.items() if getattr(row, name) != value}
             if row.app_name is None and app_name is not None:
-                claimed.append(action.id)
-            if changed or row.app_name != app_name:
+                changes["app_name"] = app_name
+            if changes:
+                _write_if_owned(db, [row.id], row.app_name, last_seen_at=now, **changes)
                 updated += 1
+            else:
+                touched.setdefault(row.app_name, []).append(row.id)
+        for read_owner, action_ids in touched.items():
+            _write_if_owned(db, action_ids, read_owner, last_seen_at=now)
         for action_id, row in existing.items():
             mine = row.app_name == owner and action_id not in builtins
             if mine and action_id not in registered and not row.deprecated:
-                row.deprecated = True
+                _write_if_owned(db, [action_id], owner, deprecated=True)
                 deprecated += 1
-        if claimed:
-            # Only while the row still has no owner: another application's sync may have claimed it since it was read.
-            claim = (
-                update(AuditActionRecord)
-                .where(AuditActionRecord.id.in_(claimed), AuditActionRecord.app_name.is_(None))
-                .values(app_name=owner)
-            )
-            if cast(CursorResult[Any], db.execute(claim)).rowcount != len(claimed):
-                _refuse_foreign(owner, claimed)
-        if registered:
-            db.execute(
-                update(AuditActionRecord)
-                .where(AuditActionRecord.id.in_([action_id for action_id in registered if action_id in existing]))
-                .values(last_seen_at=now)
-            )
         result = CatalogSyncResult(added, updated, deprecated)
         if result.changed:
             with _system_context():
@@ -217,11 +201,25 @@ def _sync_catalog() -> CatalogSyncResult:
     return result
 
 
-def _refuse_foreign(owner: str | None, action_ids: list[str]) -> None:
-    raise ValueError(
-        f"audit catalog sync as app_name {owner!r} refused: another application owns {', '.join(action_ids)}. "
-        "Action ids are unique across applications; register these actions under ids of your own"
+def _write_if_owned(db: Session, action_ids: list[str], read_owner: str | None, **values: Any) -> None:
+    """Write ``values`` to the catalog rows ``action_ids``, provided each still has the owner the sync read.
+
+    Raises:
+        _CatalogChangedError: When one of them has another owner now; the caller's transaction is left to roll back.
+    """
+    from jasil.audit.models import AuditActionRecord
+
+    owned = AuditActionRecord.app_name.is_(None) if read_owner is None else AuditActionRecord.app_name == read_owner
+    statement = (
+        update(AuditActionRecord)
+        .where(AuditActionRecord.id.in_(action_ids), owned)
+        .values(**values)
+        .execution_options(synchronize_session=False)
     )
+    if cast(CursorResult[Any], db.execute(statement)).rowcount != len(action_ids):
+        raise _CatalogChangedError(
+            "audit catalog sync gave up: other syncs changed the owner of the rows it read on two attempts in a row"
+        )
 
 
 def _system_context() -> AbstractContextManager[AuditContext]:

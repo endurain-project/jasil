@@ -56,7 +56,7 @@ def _dead_letter_job(db, now) -> str:
     is unreproducible on MySQL, whose DATETIME rounds to the nearest second and
     so can place ``available_at`` fractionally in the future.
     """
-    event = new_event("order.created", {"order_id": 1}, source="api:create_order")
+    event = new_event("order.created", {"order_id": 1}, source="api:create_order", now=now)
     job = db.get(ProcessingJob, jobs_crud.insert_job(event, SUBSCRIBER, max_attempts=1, now=now, db=db))
     claimed_at = now + timedelta(seconds=1)
     claimed = jobs_crud.claim_jobs(worker_id="worker-1", limit=10, lease_seconds=60, now=claimed_at, db=db)[0]
@@ -382,7 +382,7 @@ class TestReplayInTheCallersSession:
         assert (second.replayed, second.subscriber_id, second.event_type) == (False, None, None)
 
     def test_a_job_that_is_not_dead_lettered_reports_false(self, db):
-        event = new_event("order.created", {"order_id": 1}, source="api:create_order")
+        event = new_event("order.created", {"order_id": 1}, source="api:create_order", now=self.T0)
         job_id = jobs_crud.insert_job(event, SUBSCRIBER, max_attempts=1, now=self.T0, db=db)
 
         assert jasil_admin.replay_dead_letter_job(job_id, db=db, now=self.T0).replayed is False

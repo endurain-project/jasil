@@ -214,6 +214,9 @@ writes only the caller's rows:
   nobody registers keeps no owner and is left as it is.
 - An application with no `audit.app_name` owns the rows with no owner, which is how a single application has always
   behaved.
+- Replicas and applications may sync at the same time. A sync writes a row only while it keeps the owner the sync
+  read; if another sync changed it meanwhile, the sync starts over once, and raises `RuntimeError` with nothing
+  written if the rows changed again.
 
 Call it at startup in each application, after registering every one of its actions and after `ensure_partitions()`
 (see [Startup order](#startup-order)): a process that registers only some of an application's actions would
@@ -418,19 +421,21 @@ it passes to [`jasil.admin.replay_dead_letter_job(job_id, db=db)`](durable-jobs.
 that `app_name` as `reader_app_name`. The reader then also gets `INSERT` on the log and `INSERT`, `UPDATE` on the
 catalog, for its own [catalog sync](#publishing-the-catalog). The host's runtime role still cannot read the trail.
 
-A table grant cannot limit an `UPDATE` to one application's rows, so **on PostgreSQL** the statements also turn on
-row-level security for `jasil_audit_actions`, with four policies:
+A table grant cannot limit an `UPDATE` to one application's rows, so **on PostgreSQL** the statements turn on
+row-level security for `jasil_audit_actions`, with or without `reader_app_name`, and put these policies on it:
 
 - every role reads every row;
 - the runtime and maintenance roles write any row;
-- the reader inserts and updates only rows whose `app_name` is its own, and JASIL's own actions, and may claim a row
-  no application owns yet.
+- with `reader_app_name`, the reader inserts and updates only rows whose `app_name` is its own, and JASIL's own
+  actions, which keep no owner. It may claim a row no application owns yet, but not one of JASIL's actions, and it
+  cannot leave one of its own rows without an owner.
 
 A write outside that fails with `new row violates row-level security policy`, or, for an update of another
 application's row, changes nothing. The table owner, a superuser and a role with `BYPASSRLS` are not subject to the
-policies; any other role you let write the catalog needs a policy of its own while row-level security is on. Running
-the list without `reader_app_name` drops the policies and turns row-level security off. The policies name JASIL's own
-actions, so when a release adds one its changelog says so: run the list again then.
+policies; any other role you let write the catalog needs a policy of its own. Running the list without
+`reader_app_name` drops the reader's policies and leaves row-level security on, so a role an earlier list named as the
+reader keeps its table grants but writes no catalog row. The policies name JASIL's own actions, so when a release adds
+one its changelog says so: run the list again then.
 
 **MySQL and MariaDB have no row-level security.** There the reader's catalog grant covers the whole table:
 `sync_catalog()` keeps to the reader's own rows, but a reader running SQL of its own could change another
