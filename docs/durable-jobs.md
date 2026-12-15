@@ -575,8 +575,11 @@ Durable jobs use the database only; Redis is not a job-queue dependency.
 
 ## Dead letters
 
-Dead-lettered jobs are rare and human-actionable, so they are never pruned. Once
-the cause is fixed:
+Dead-lettered jobs are rare and human-actionable, so they are never pruned.
+
+### Replaying a dead letter
+
+Once the cause is fixed:
 
 ```python
 import jasil.admin as jasil_admin
@@ -584,7 +587,32 @@ import jasil.admin as jasil_admin
 jasil_admin.replay_dead_letter_job(job_id)
 ```
 
-which returns the job to `pending` with a fresh attempt budget.
+which returns the job to `pending` with a fresh attempt budget, on a session of its own that it commits. Only a job
+in `dead_letter` is replayed: the result's `replayed` is `False` for any other, a second replay included. When it is
+`True`, `subscriber_id` and `event_type` name the job it requeued, read by the statement that requeued it
+(`UPDATE ... RETURNING`, or a locking read just before it on MySQL and MariaDB), so no other read can race it.
+
+To audit the replay, pass your session as `db`. The replay then joins your transaction instead of committing, as
+[`jasil.audit.stage`](audit.md#the-two-write-paths) does, so your commit makes the replay and its audit row durable
+together and a rollback undoes both. `now` sets when the job becomes available again; with it, no published platform
+is needed:
+
+```python
+import jasil.admin as jasil_admin
+import jasil.audit as jasil_audit
+
+with session_factory() as db:
+    result = jasil_admin.replay_dead_letter_job(job_id, db=db, now=clock.now())
+    if result.replayed:
+        jasil_audit.stage(
+            db,
+            JOB_REPLAY,  # an action your application registered
+            target_type="processing_job",
+            target_id=job_id,
+            details=JobReplayDetails(subscriber_id=result.subscriber_id, event_type=result.event_type),
+        )
+    db.commit()
+```
 
 `jasil_admin.get_jobs_summary()` gives counts by status and queue, recent
 throughput, backlog age, handler durations, and the dead-letter list (each with
@@ -599,8 +627,9 @@ the next call. See [Observability](observability.md#worker-registry).
     The CRUD layer is where these queries live, but it is the wrong thing to wire
     a route to: it reaches a model at import time (so it cannot be imported
     before `map_models` has run) and every function commits the session it is
-    given. `jasil.admin` is importable from anywhere and takes no session, so an
-    admin route cannot accidentally hand JASIL its own open transaction.
+    given. `jasil.admin` is importable from anywhere and its reads take no
+    session, so an admin route cannot accidentally hand JASIL its own open
+    transaction; the replay takes one only to leave its write uncommitted in it.
 
 ## Sending mail
 

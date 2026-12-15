@@ -62,6 +62,7 @@ EXPECTED_REVISIONS = {
     "rev0011_audit_scope.py",
     "rev0012_mysql_microsecond_timestamps.py",
     "rev0013_job_outage_since.py",
+    "rev0014_audit_action_owner.py",
 }
 
 

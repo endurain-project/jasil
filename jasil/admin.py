@@ -10,9 +10,12 @@ uncommitted work, commits that too.
 
 This module is the stable seam in front of them. It is safe to import from
 anywhere in the host's import graph (the model imports are deferred into the
-functions), and nothing here accepts a session: each call opens a short-lived one
-of its own, so a host cannot hand JASIL the transaction its request is in the
-middle of::
+functions), and no read here accepts a session: each opens a short-lived one of
+its own, so a host cannot hand JASIL the transaction its request is in the middle
+of. The one write, :func:`replay_dead_letter_job`, opens and commits its own
+session too, unless the caller passes ``db``: then it only adds the replay to that
+transaction, as :func:`jasil.audit.stage` adds an audit row, and the caller's
+commit or rollback decides both::
 
     import jasil.admin as jasil_admin
 
@@ -29,6 +32,10 @@ importing from an internal module. Authentication and authorization are the
 host's: these functions expose operational data and one state-changing action,
 and JASIL has no notion of who is calling.
 """
+
+from datetime import datetime
+
+from sqlalchemy.orm import Session
 
 import jasil.orm as jasil_orm
 import jasil.runtime as platform_runtime
@@ -286,25 +293,37 @@ def get_worker_attempts(
         )
 
 
-def replay_dead_letter_job(job_id: str) -> JobReplayResult:
+def replay_dead_letter_job(job_id: str, *, db: Session | None = None, now: datetime | None = None) -> JobReplayResult:
     """Requeue a dead-lettered job for a fresh run with a full attempt budget.
 
     Only a job currently in ``dead_letter`` is affected, so replaying one twice
     is harmless: the second call finds it ``pending`` and reports ``False``.
 
+    Without ``db`` the replay runs and commits on a session of its own. With it,
+    the replay is added to the caller's transaction and not committed, so an audit
+    row staged on the same session (:func:`jasil.audit.stage`) is made durable by
+    the same commit, and a rollback undoes both.
+
     Args:
         job_id: The job to replay.
+        db: The caller's session, to replay in its transaction without committing.
+        now: The instant the job becomes available again; the published
+            platform's clock when omitted.
 
     Returns:
-        Whether a dead-letter job was requeued.
+        Whether a dead-letter job was requeued and, when it was, its subscriber
+        and event type, read by the statement that requeued it.
 
     Raises:
-        RuntimeError: When no platform has been published, or when
-            ``jasil.orm.configure_sessionmaker`` has not run.
+        RuntimeError: When ``now`` is omitted and no platform has been published,
+            or when ``db`` is omitted and ``jasil.orm.configure_sessionmaker`` has
+            not run.
     """
     import jasil.jobs.crud as jobs_crud
 
-    now = platform_runtime.get_active_platform().clock.now()
-    with jasil_orm.get_sessionmaker()() as db:
-        replayed = jobs_crud.replay_dead_letter_job(job_id, now=now, db=db)
-    return JobReplayResult(replayed=replayed)
+    if now is None:
+        now = platform_runtime.get_active_platform().clock.now()
+    if db is not None:
+        return jobs_crud.replay_dead_letter_job(job_id, now=now, db=db, commit=False)
+    with jasil_orm.get_sessionmaker()() as session:
+        return jobs_crud.replay_dead_letter_job(job_id, now=now, db=session)

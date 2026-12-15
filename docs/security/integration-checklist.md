@@ -147,6 +147,9 @@ through.
 - [ ] Put authentication and authorization in front of every `jasil.admin` route.
       It exposes operational data and `replay_dead_letter_job` changes state.
       JASIL has no notion of who is calling.
+- [ ] Audit a replay in its own transaction: pass the session you `stage()` the
+      audit row on as `replay_dead_letter_job(job_id, db=db)`, so the replay and
+      its row commit or roll back together.
 - [ ] Do not reflect the summaries to end users. `recent_failures` carries error
       messages and `event_metadata`.
 - [ ] Expose worker and queue summaries through host-owned authenticated routes.
@@ -161,6 +164,13 @@ through.
       [grant](../audit.md#roles-and-grants) the application `INSERT` on `jasil_audit_log` and nothing else on it.
 - [ ] Give the observability product a separate, `SELECT`-only role, and run `run_audit_maintenance` as a role
       that can read the log, ideally not the application's.
+- [ ] If the observability product also writes audit rows of its own, pass its `audit.app_name` as
+      `reader_app_name` to `grants_sql` rather than granting it more by hand. On PostgreSQL row-level security then
+      keeps its catalog writes to its own rows; on MySQL and MariaDB its catalog grant covers every row
+      ([A reader that writes its own rows](../audit.md#a-reader-that-writes-its-own-rows)). Give every application
+      its own `audit.app_name` and its own action ids.
+- [ ] Upgrade every host process to JASIL 0.29 before a second application syncs its catalog: an older host
+      deprecates every catalog row it does not register.
 - [ ] Call `ensure_partitions()` at startup, after the JASIL migrations and before anything that writes an audit row,
       and let its failure stop the startup; see [Startup order](../audit.md#startup-order).
 - [ ] Set the context (`set_context`/`audit_context`) in every entry point: with none, rows say `anonymous`/`api`.

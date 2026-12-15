@@ -552,7 +552,7 @@ class TestReplay:
         sweep(runner)
         assert len(calls) == 1
 
-        assert jobs_crud.replay_dead_letter_job(job.id, now=clock.now(), db=db)
+        assert jobs_crud.replay_dead_letter_job(job.id, now=clock.now(), db=db).replayed
         replayed = stored_job(db)
         assert replayed.dead_letter_notified_at is None
         assert replayed.status == jobs_crud.STATUS_PENDING
@@ -629,7 +629,7 @@ class TestDeliveryGuards:
         self._dead(db)
         registry.register("a.b", "s", _boom, on_dead_letter=lambda e, r: None)
         stale = jobs_crud.claim_dead_letter_callbacks(["s"], now=T0, lease_seconds=300, db=db)[0]
-        assert jobs_crud.replay_dead_letter_job(stale.id, now=T0, db=db)
+        assert jobs_crud.replay_dead_letter_job(stale.id, now=T0, db=db).replayed
         later = T0 + timedelta(minutes=1)
         claimed = jobs_crud.claim_jobs(worker_id="w", limit=1, lease_seconds=60, now=later, db=db)[0]
         jobs_crud.mark_job_failed(

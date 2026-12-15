@@ -3,7 +3,8 @@
 What is under test is not the aggregation itself (:mod:`tests.test_jobs` and
 :mod:`tests.test_event_log` cover that) but the two properties the facade exists
 to provide: it is importable from anywhere in a host's import graph, and it never
-commits a session the caller handed it — because it is handed none.
+commits a session the caller handed it: the reads are handed none, and the replay
+leaves its write in the caller's transaction.
 """
 
 import base64
@@ -12,14 +13,17 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import select
 
 import jasil.admin as jasil_admin
+import jasil.audit as jasil_audit
 import jasil.container as container
 import jasil.event_log.crud as event_log_crud
 import jasil.jobs.crud as jobs_crud
 import jasil.runtime as platform_runtime
 import jasil.settings as settings
 import jasil.testing as jasil_testing
+from jasil.audit.models import AuditLog
 from jasil.events import new_event
 from jasil.jobs.models import JobWorker, ProcessingJob
 
@@ -52,7 +56,7 @@ def _dead_letter_job(db, now) -> str:
     is unreproducible on MySQL, whose DATETIME rounds to the nearest second and
     so can place ``available_at`` fractionally in the future.
     """
-    event = new_event("order.created", {"order_id": 1}, source="api:create_order")
+    event = new_event("order.created", {"order_id": 1}, source="api:create_order", now=now)
     job = db.get(ProcessingJob, jobs_crud.insert_job(event, SUBSCRIBER, max_attempts=1, now=now, db=db))
     claimed_at = now + timedelta(seconds=1)
     claimed = jobs_crud.claim_jobs(worker_id="worker-1", limit=10, lease_seconds=60, now=claimed_at, db=db)[0]
@@ -309,8 +313,9 @@ class TestReplay:
     def test_a_dead_letter_job_is_requeued(self, platform, db, now):
         job_id = _dead_letter_job(db, now)
 
-        assert jasil_admin.replay_dead_letter_job(job_id).replayed is True
+        result = jasil_admin.replay_dead_letter_job(job_id)
 
+        assert (result.replayed, result.subscriber_id, result.event_type) == (True, SUBSCRIBER, "order.created")
         db.rollback()  # the facade committed on its own session, not this one
         assert db.get(ProcessingJob, job_id).status == jobs_crud.STATUS_PENDING
 
@@ -318,10 +323,76 @@ class TestReplay:
         job_id = _dead_letter_job(db, now)
         jasil_admin.replay_dead_letter_job(job_id)
 
-        assert jasil_admin.replay_dead_letter_job(job_id).replayed is False
+        result = jasil_admin.replay_dead_letter_job(job_id)
+
+        assert (result.replayed, result.subscriber_id, result.event_type) == (False, None, None)
 
     def test_an_unknown_job_reports_false(self, platform, db):
         assert jasil_admin.replay_dead_letter_job("nope").replayed is False
+
+
+class TestReplayInTheCallersSession:
+    """Given ``db``, the replay joins the caller's transaction as ``stage`` does: it commits or rolls back with it."""
+
+    T0 = datetime(2026, 3, 1, 12, tzinfo=UTC)
+
+    @pytest.fixture
+    def admin_action(self, audit_env):
+        return jasil_audit.get_catalog().register(
+            jasil_audit.AuditAction(
+                id="ops.job.replay",
+                category=jasil_audit.Category.ADMIN,
+                severity=jasil_audit.Severity.MEDIUM,
+                description_key="audit.ops.job.replay",
+                description_default="A dead-lettered job was replayed",
+            )
+        )
+
+    def test_a_rollback_leaves_the_job_dead_lettered(self, db):
+        job_id = _dead_letter_job(db, self.T0)
+
+        assert jasil_admin.replay_dead_letter_job(job_id, db=db, now=self.T0).replayed is True
+
+        db.rollback()
+        assert db.get(ProcessingJob, job_id).status == jobs_crud.STATUS_DEAD_LETTER
+
+    def test_the_callers_commit_makes_the_replay_and_its_audit_row_durable(
+        self, audit_env, admin_action, db, session_factory
+    ):
+        audit_env.configure(app_name="ops-console")
+        job_id = _dead_letter_job(db, audit_env.clock.now())
+
+        result = jasil_admin.replay_dead_letter_job(job_id, db=db)
+        with jasil_audit.audit_context(actor_type=jasil_audit.ActorType.USER, actor_id="operator-1"):
+            jasil_audit.stage(db, admin_action, target_type="processing_job", target_id=job_id)
+        db.commit()
+
+        assert (result.replayed, result.subscriber_id, result.event_type) == (True, SUBSCRIBER, "order.created")
+        with session_factory() as other:
+            assert other.get(ProcessingJob, job_id).status == jobs_crud.STATUS_PENDING
+            row = other.scalars(select(AuditLog)).one()
+        assert (row.action_id, row.target_id, row.app_name) == ("ops.job.replay", job_id, "ops-console")
+
+    def test_replaying_twice_reports_false_the_second_time(self, db):
+        job_id = _dead_letter_job(db, self.T0)
+
+        assert jasil_admin.replay_dead_letter_job(job_id, db=db, now=self.T0).replayed is True
+        second = jasil_admin.replay_dead_letter_job(job_id, db=db, now=self.T0)
+
+        assert (second.replayed, second.subscriber_id, second.event_type) == (False, None, None)
+
+    def test_a_job_that_is_not_dead_lettered_reports_false(self, db):
+        event = new_event("order.created", {"order_id": 1}, source="api:create_order", now=self.T0)
+        job_id = jobs_crud.insert_job(event, SUBSCRIBER, max_attempts=1, now=self.T0, db=db)
+
+        assert jasil_admin.replay_dead_letter_job(job_id, db=db, now=self.T0).replayed is False
+        assert db.get(ProcessingJob, job_id).status == jobs_crud.STATUS_PENDING
+
+    def test_no_platform_is_needed_when_now_is_given(self, db):
+        job_id = _dead_letter_job(db, self.T0)
+        assert not platform_runtime.is_platform_active()
+
+        assert jasil_admin.replay_dead_letter_job(job_id, db=db, now=self.T0).replayed is True
 
 
 class TestItOwnsItsSessions:
@@ -330,8 +401,9 @@ class TestItOwnsItsSessions:
     Every function in :mod:`jasil.jobs.crud` and :mod:`jasil.event_log.crud`
     takes a session and commits it. A host wiring an admin route would naturally
     pass the one its request already holds, and so have JASIL commit work it
-    never meant to commit. Nothing here accepts a session, so that mistake is not
-    available to make.
+    never meant to commit. No read accepts a session, so that mistake is not
+    available to make; the replay accepts one only to leave its write uncommitted
+    in it (:class:`TestReplayInTheCallersSession`).
     """
 
     @pytest.mark.parametrize(
@@ -340,10 +412,9 @@ class TestItOwnsItsSessions:
             jasil_admin.get_jobs_summary,
             jasil_admin.get_event_log_summary,
             jasil_admin.get_workers_summary,
-            jasil_admin.replay_dead_letter_job,
         ],
     )
-    def test_no_entry_point_accepts_a_session(self, function):
+    def test_no_read_accepts_a_session(self, function):
         assert "db" not in inspect.signature(function).parameters
 
     def test_every_entry_point_works_with_no_session_open(self, platform, session_factory, now):

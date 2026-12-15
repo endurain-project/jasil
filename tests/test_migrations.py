@@ -849,6 +849,31 @@ class TestOutageSince:
         assert f"MODIFY deferrals INTEGER NOT NULL DEFAULT '0' COMMENT '{self._NEW_COMMENT}'" in sql
 
 
+class TestAuditActionOwner:
+    """rev0014 adds ``app_name`` to the audit catalog, and its downgrade drops it."""
+
+    def test_it_adds_only_the_column_and_its_downgrade_drops_it(self, engine):
+        migrations.upgrade(engine, "rev0013")
+        before = _schema(engine)
+
+        migrations.upgrade(engine, "rev0014")
+        after = _schema(engine)
+        migrations.downgrade(engine, "rev0013")
+
+        assert _schema(engine) == before
+        actions = "jasil_audit_actions"
+        assert set(after[actions]) - set(before[actions]) == {"app_name"}
+        assert {table: columns for table, columns in after.items() if table != actions} == {
+            table: columns for table, columns in before.items() if table != actions
+        }
+
+    def test_on_postgresql_the_downgrade_first_removes_the_catalog_policies(self):
+        downgrade = TestMicrosecondTimestamps._render("postgresql://offline/none", "rev0014:rev0013", downgrade=True)
+
+        assert "DROP POLICY IF EXISTS jasil_audit_actions_app_update ON jasil_audit_actions" in downgrade
+        assert downgrade.index("DISABLE ROW LEVEL SECURITY") < downgrade.index("DROP COLUMN app_name")
+
+
 class TestRevisionTransactions:
     """Each revision commits on its own, so no lock one takes is held through the next."""
 

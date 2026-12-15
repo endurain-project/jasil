@@ -18,6 +18,7 @@ import re
 from jasil._core.limits import MAX_AUDIT_RETENTION_DAYS, MAX_PARTITION_DAYS_AHEAD
 
 __all__ = [
+    "drop_action_policies",
     "drop_partitions_function",
     "ensure_partitions_function",
     "forbid_mutation_function",
@@ -30,7 +31,16 @@ __all__ = [
 ]
 
 LOG = "jasil_audit_log"
+ACTIONS = "jasil_audit_actions"
 INSTANCE = "jasil_instance"
+#: The row-level security policies :func:`jasil.audit.grants_sql` puts on the catalog: every role reads every row,
+#: the runtime and maintenance roles write any row, and a reader given an ``app_name`` writes its own.
+ACTION_POLICIES = (
+    "jasil_audit_actions_read",
+    "jasil_audit_actions_unrestricted",
+    "jasil_audit_actions_app_insert",
+    "jasil_audit_actions_app_update",
+)
 FORBID_FUNCTION = "jasil_audit_forbid_mutation"
 ENSURE_FUNCTION = "jasil_audit_ensure_partitions"
 DROP_FUNCTION = "jasil_audit_drop_partitions"
@@ -273,6 +283,18 @@ def install_statements(schema: str, floor_days: int, days_ahead: int) -> list[st
         f"SELECT {s}.{ENSURE_FUNCTION}({int(days_ahead)})",
     ]
     return statements
+
+
+def drop_action_policies(table: str) -> list[str]:
+    """Return the statements that remove the catalog's row-level security, leaving only the table grants.
+
+    Args:
+        table: ``jasil_audit_actions``, qualified with its schema when it is not the connection's default.
+    """
+    return [
+        *(f"DROP POLICY IF EXISTS {policy} ON {table}" for policy in ACTION_POLICIES),
+        f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY",
+    ]
 
 
 def uninstall_statements(schema: str) -> list[str]:

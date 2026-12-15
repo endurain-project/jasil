@@ -160,9 +160,14 @@ class JobReplayResult(BaseModel):
 
     Attributes:
         replayed: True when the job was requeued for a fresh run.
+        subscriber_id: The requeued job's subscriber, read by the statement that requeued it; ``None`` when
+            ``replayed`` is false.
+        event_type: The requeued job's event type, read the same way; ``None`` when ``replayed`` is false.
     """
 
     replayed: bool
+    subscriber_id: str | None = None
+    event_type: str | None = None
 
 
 WorkerStatus = Literal["running", "stale", "stopped"]

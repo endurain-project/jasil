@@ -104,6 +104,7 @@ class AuditFilters(BaseModel):
         categories: Match any of these categories.
         severities: Match any of these severities.
         outcomes: Match any of these outcomes.
+        app_names: Match rows written by any of these applications (their ``audit.app_name``).
         actor_id: Match this actor.
         actor_type: Match this kind of actor.
         target_type: Match this kind of target.
@@ -121,6 +122,7 @@ class AuditFilters(BaseModel):
     categories: list[str] | None = None
     severities: list[str] | None = None
     outcomes: list[str] | None = None
+    app_names: list[str] | None = None
     actor_id: str | None = None
     actor_type: str | None = None
     target_type: str | None = None
@@ -194,6 +196,8 @@ class AuditActionInfo(BaseModel):
         deprecated: The action is no longer emitted.
         first_seen_at: When it first appeared in a synchronization.
         last_seen_at: The last synchronization that saw it registered.
+        app_name: The application that registers it; ``None`` for JASIL's own actions, for those of an
+            application with no ``audit.app_name``, and for rows no synchronization has claimed yet.
     """
 
     model_config = ConfigDict(from_attributes=True)
@@ -206,6 +210,7 @@ class AuditActionInfo(BaseModel):
     deprecated: bool
     first_seen_at: datetime
     last_seen_at: datetime
+    app_name: str | None = None
 
     @field_validator("first_seen_at", "last_seen_at")
     @classmethod

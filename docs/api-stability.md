@@ -31,7 +31,7 @@ modules:
 | `jasil.runtime` | `set_active_platform`, `get_active_platform`, `is_platform_active`, `get_state`, `reset`. |
 | `jasil.lifecycle` | `shutdown`, and the order in which it releases what JASIL owns. |
 | `jasil.testing` | `FixedClock`, `MemoryMail` (`outbox`, `built`, `clear`), `InProcessRealtime` (`clear`), `capture_hints`, `capture_audit` with `AuditCapture` (`entries`, `matching`, `assert_audited`, `assert_not_audited`), `install_test_platform`, `memory_mail`, `reset_all`. Covered because a host's test suite depends on it as much as its production code does. |
-| `jasil.admin` | `get_jobs_summary`, `get_event_log_summary`, `get_workers_summary`, `get_job`, `get_event_jobs`, `get_worker_attempts`, `replay_dead_letter_job`, and the response schemas re-exported alongside them. |
+| `jasil.admin` | `get_jobs_summary`, `get_event_log_summary`, `get_workers_summary`, `get_job`, `get_event_jobs`, `get_worker_attempts`, `replay_dead_letter_job` (including its `db` contract: given the caller's session, it joins that transaction and never commits it), and the response schemas re-exported alongside them. |
 | `jasil.publisher` | `publish`, `publish_committing`, `publish_many_committing`, `publish_on_commit`, `publish_many_on_commit`. |
 | `jasil.subscribers` | `best_effort`. |
 | `jasil.deps` | `get_platform`, `get_state`, `get_storage`, `get_events`, `get_lock`, `get_clock`, `get_mail`, `get_realtime`, `get_geocoding`, and the order they resolve a platform in. |
@@ -98,7 +98,10 @@ The columns, indexes and constraints of `jasil_event_log`, `jasil_event_outbox`,
 `jasil_audit_actions`, `jasil_audit_checkpoints`, and `jasil_instance`; and, on PostgreSQL, the names and
 signatures of `jasil_audit_ensure_partitions(integer)` and `jasil_audit_drop_partitions(timestamptz, timestamptz)`, the
 append-only behaviour of `jasil_audit_log`, and that retention drops whole partitions. The partition names
-(`jasil_audit_log_pYYYYMMDD`) are covered too. On MySQL and MariaDB the same holds for the procedures
+(`jasil_audit_log_pYYYYMMDD`) are covered too, as are the names of the row-level security policies `grants_sql` puts
+on `jasil_audit_actions` (`jasil_audit_actions_read`,
+`jasil_audit_actions_unrestricted`, `jasil_audit_actions_app_insert`, `jasil_audit_actions_app_update`), which a
+migration may drop by name. On MySQL and MariaDB the same holds for the procedures
 `jasil_audit_ensure_partitions(days_ahead)` and `jasil_audit_drop_partitions(cutoff, prune_at)`, each returning its
 result as a one-row result set, and for the partition names (`pYYYYMMDD`). Schema
 changes ship as Alembic revisions, and a revision must be forward-compatible with

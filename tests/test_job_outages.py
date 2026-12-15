@@ -171,7 +171,7 @@ class TestStorageOutage:
         clock.advance(61)
         runner.run_once()
 
-        assert jobs_crud.replay_dead_letter_job(job_id, now=clock.now(), db=db)
+        assert jobs_crud.replay_dead_letter_job(job_id, now=clock.now(), db=db).replayed
 
         assert _job(db).outage_deferrals == 0
 
@@ -371,7 +371,7 @@ class TestOutageWindow:
         runner.run_once()
         assert _job(db).status == "dead_letter"
 
-        assert jobs_crud.replay_dead_letter_job(job_id, now=clock.now(), db=db)
+        assert jobs_crud.replay_dead_letter_job(job_id, now=clock.now(), db=db).replayed
 
         assert _job(db).outage_since is None
 
