@@ -45,12 +45,12 @@ redis = [
 ]
 # S3-compatible object storage backend.
 s3 = [
-    "boto3>=1.44.19",
+    "boto3>=1.44.20",
 ]
 # PostgreSQL advisory locks. JASIL never creates the engine (the host owns it);
 # this extra exists so a host can pull a driver from the same declaration.
 postgres = [
-    "psycopg[binary]>=3.3.9",
+    "psycopg[binary]>=3.3.10",
 ]
 # Durable jobs: the outbox relay and lease-expiry schedules.
 # The tested floor remains above 3.10.1, whose package-scope ``pkg_resources``
@@ -60,7 +60,7 @@ jobs = [
 ]
 # FastAPI `Depends` helpers exposing the platform providers to routes.
 fastapi = [
-    "fastapi>=0.165.1",
+    "fastapi>=0.165.2",
 ]
 # HTTP reverse-geocoding backend (nominatim / photon / geocode.maps.co).
 # urllib3 >= 2.6.0 decompresses a streamed body chunk by chunk (CVE-2025-66471), which the 1 MiB
@@ -81,10 +81,10 @@ audit = [
 # Convenience: every optional backend at once.
 all = [
     "redis>=8.2.0",
-    "boto3>=1.44.19",
-    "psycopg[binary]>=3.3.9",
+    "boto3>=1.44.20",
+    "psycopg[binary]>=3.3.10",
     "apscheduler>=3.11.3",
-    "fastapi>=0.165.1",
+    "fastapi>=0.165.2",
     "requests>=2.34.2",
     "urllib3>=2.8.0",
     "alembic>=1.20.1",
@@ -94,9 +94,9 @@ all = [
 [dependency-groups]
 typecheck = [
     "mypy>=2.4.1",
-    "ty>=1.2.0",
+    "ty>=1.3.0",
     "types-requests>=2.33.0.20261030",
-    "boto3-stubs[s3]>=1.44.19",
+    "boto3-stubs[s3]>=1.44.20",
 ]
 lint = [
     "ruff>=0.17.6",
@@ -104,7 +104,7 @@ lint = [
 ]
 test = [
     "faker>=40.69.0",
-    "hypothesis>=6.170.28",
+    "hypothesis>=6.170.33",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
@@ -115,13 +115,13 @@ test = [
     "redis>=8.2.0",
     "fakeredis[lua]>=2.41.0",
     # The remaining backends and integrations are all exercised by the suite.
-    "boto3>=1.44.19",
+    "boto3>=1.44.20",
     "apscheduler>=3.11.3",
-    "fastapi>=0.165.1",
+    "fastapi>=0.165.2",
     "requests>=2.34.2",
     "responses>=0.26.3",
     # The database-outage tests wrap real psycopg errors, and refuse connections through its dialect.
-    "psycopg[binary]>=3.3.9",
+    "psycopg[binary]>=3.3.10",
     # The migrations suite drives the packaged Alembic revisions.
     "alembic>=1.20.1",
     # The audit checkpoint tests sign and verify with Ed25519.
@@ -131,7 +131,7 @@ test = [
 # in-memory SQLite (built into Python) and needs neither; set
 # JASIL_TEST_DATABASE_URL to run the suite against another backend.
 test-db = [
-    "psycopg[binary]>=3.3.9",
+    "psycopg[binary]>=3.3.10",
     "pymysql>=1.2.4",
 ]
 dev = [
@@ -156,7 +156,7 @@ docs = [
 # ``tool_version_not_supported`` when ``required-version`` excludes it. Raising
 # this floor above the uv that Dependabot bundles silently stops all dependency
 # updates, security ones included. Check what it supports before raising it.
-required-version = ">=0.13.5,<0.14"
+required-version = ">=0.13.7,<0.14"
 # The locked `uv` is a transitive dependency of hatch, separate from the uv that
 # runs the build. Keep it on the same 0.13 series as `required-version` so the
 # lock never jumps a minor series on an unrelated upgrade.

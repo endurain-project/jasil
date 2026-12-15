@@ -35,6 +35,7 @@ This release lets more than one application share a JASIL database and audit tra
   - The first sync whose catalog holds the id of a row with no owner claims that row, and the claim counts as an update. A row nobody claims stays as it is.
   - Registering an id that another application owns makes the sync raise `ValueError`, and it writes nothing.
   - An application with no `audit.app_name` owns the rows with no owner, so a single application without a name behaves as before.
+- Refreshed the locked dependency graph, in all extras and groups, to the newest releases allowed by the supply-chain cooldown, and raised the changed direct minimums to their locked versions: `boto3` 1.44.20, `fastapi` 0.165.2 and `psycopg` 3.3.10 among the runtime extras, and `boto3-stubs`, `hypothesis` and `ty` in the development groups. uv's `required-version` floor is now 0.13.7, the release Dependabot bundles; a higher floor would stop its update jobs. Every pinned GitHub Action is on its newest release except `github/codeql-action` v4.39.7, which is still inside the cooldown.
 
 ### Upgrading
 
