@@ -3,8 +3,9 @@ name: Test matrix jasil
 # Portability matrix on top of the fast default `test-jasil` job:
 #   * every supported Python (3.12, 3.13, 3.14, 3.15) on the default SQLite backend,
 #     plus one run on Windows (the storage traversal guard is OS-sensitive);
-#   * the suite against real Postgres, MySQL and MariaDB servers (proving the ORM
-#     models and queries stay database-agnostic);
+#   * the suite against real Postgres (every major upstream still supports),
+#     MySQL and MariaDB servers (proving the ORM models and queries stay
+#     database-agnostic);
 #   * the suite against the lowest dependency versions pyproject actually allows,
 #     rather than the locked ones; and
 #   * a bare `import jasil` with only the base dependencies installed (no
@@ -76,14 +77,18 @@ jobs:
       - name: Run tests
         run: uv run --no-sync --python ${{ matrix.python }} pytest
 
-  # 2. The suite against a real PostgreSQL server.
+  # 2. The suite against every PostgreSQL major version upstream still supports.
   test-postgres:
-    name: jasil (postgres)
+    name: jasil (postgres ${{ matrix.postgres }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["15", "16", "17", "18", "19"]
     services:
       postgres:
-        image: postgres:17
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_USER: jasil
           POSTGRES_PASSWORD: jasil

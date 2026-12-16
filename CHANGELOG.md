@@ -8,6 +8,10 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+### Changed
+
+- **The audit trail on PostgreSQL needs PostgreSQL 15 or newer**, up from 13. PostgreSQL 13 and 14 are past their upstream end of life. CI now runs the suite against PostgreSQL 15, 16, 17, 18 and 19.
+
 ## [0.29.0] - 2026-12-15
 
 This release lets more than one application share a JASIL database and audit trail, each writing its own rows. The catalog becomes owned per application, so two applications that sync no longer deprecate each other's actions. `grants_sql` can let a reader also append its own rows. A dead-lettered job can be replayed inside the caller's transaction, so the replay and its audit row commit together. Audit entries can be filtered by application. Nothing existing breaks; run migration `rev0014`, and upgrade every host process before a second application syncs its catalog (see **Upgrading**).

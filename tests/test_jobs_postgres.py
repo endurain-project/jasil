@@ -1,6 +1,6 @@
 """PostgreSQL conformance for selective and competing durable-job workers.
 
-The normal test matrix points the whole suite at PostgreSQL 17. These tests are
+The normal test matrix points the whole suite at PostgreSQL 15 to 19. These tests are
 skipped on the SQLite developer default and the MySQL/MariaDB matrix jobs; no SQL
 or session is mocked here.
 """

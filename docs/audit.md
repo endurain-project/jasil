@@ -299,7 +299,7 @@ string or an audit row could not store, and `publish()` logs the refusal and ret
 
 ### On PostgreSQL
 
-The migration (`rev0006`, PostgreSQL 13 or newer) builds the log differently from SQLite:
+The migration (`rev0006`, PostgreSQL 15 or newer) builds the log differently from SQLite:
 
 - It is **range-partitioned by `occurred_at`, one partition per UTC day**.
 - A `BEFORE UPDATE OR DELETE` row trigger and a `BEFORE TRUNCATE` statement trigger raise an exception. Statement
