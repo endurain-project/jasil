@@ -3,8 +3,8 @@ name: Test matrix jasil
 # Portability matrix on top of the fast default `test-jasil` job:
 #   * every supported Python (3.12, 3.13, 3.14, 3.15) on the default SQLite backend,
 #     plus one run on Windows (the storage traversal guard is OS-sensitive);
-#   * the suite against real Postgres (every major upstream still supports),
-#     MySQL and MariaDB servers (proving the ORM models and queries stay
+#   * the suite against real Postgres, MySQL and MariaDB servers, one job per
+#     version upstream still supports (proving the ORM models and queries stay
 #     database-agnostic);
 #   * the suite against the lowest dependency versions pyproject actually allows,
 #     rather than the locked ones; and
@@ -121,14 +121,18 @@ jobs:
       - name: Run tests
         run: uv run --no-sync --python "$DATABASE_JOB_PYTHON" pytest
 
-  # 3. The suite against a real MySQL server.
+  # 3. The suite against every MySQL LTS release Oracle still supports.
   test-mysql:
-    name: jasil (mysql)
+    name: jasil (mysql ${{ matrix.mysql }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mysql: ["8.4", "9.7"]
     services:
       mysql:
-        image: mysql:8.4
+        image: mysql:${{ matrix.mysql }}
         env:
           MYSQL_USER: jasil
           MYSQL_PASSWORD: jasil
@@ -159,7 +163,7 @@ jobs:
       - name: Sync dependencies (with database drivers)
         run: uv sync --frozen --no-dev --group test --group test-db --no-install-project --python "$DATABASE_JOB_PYTHON"
 
-      # MySQL 8 logs binary by default, and then only SUPER may create the audit
+      # MySQL logs binary by default, and then only SUPER may create the audit
       # log's triggers (migration rev0008) unless this is set. MariaDB does not
       # log binary by default, so its job needs no such step.
       - name: Let the test account create triggers
@@ -174,14 +178,18 @@ jobs:
   #    other job exercises. It is also the MySQL-compatible server most
   #    self-hosted deployments actually run.
   test-mariadb:
-    name: jasil (mariadb)
+    name: jasil (mariadb ${{ matrix.mariadb }})
     runs-on: ubuntu-latest
     # Higher than the other two: MariaDB is markedly slower at the per-test
     # DDL the suite does than either PostgreSQL or MySQL.
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mariadb: ["10.11", "11.4", "11.8", "12.3"]
     services:
       mariadb:
-        image: mariadb:11.4
+        image: mariadb:${{ matrix.mariadb }}
         env:
           MARIADB_USER: jasil
           MARIADB_PASSWORD: jasil

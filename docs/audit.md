@@ -322,7 +322,7 @@ margin calls `ensure_partitions()` when it starts; see [Startup order](#startup-
 
 ### On MySQL and MariaDB
 
-Migration `rev0008` (MySQL 8.0.1+, MariaDB 10.6+) gives the log the same guarantees:
+Migration `rev0008` (MySQL 8.4+, MariaDB 10.11+) gives the log the same guarantees:
 
 - It is **`RANGE COLUMNS` partitioned by `occurred_at`, one partition per UTC day**, named `p<YYYYMMDD>`. There is
   no catch-all partition, so **a row whose day has no partition is rejected**, as on PostgreSQL, and
@@ -733,7 +733,7 @@ On MySQL and MariaDB, migration `rev0008` then partitions the log and adds the t
 
 - It gives every day that already has rows its own partition, so retention drops them day by day as on a new
   install. Partitioning rebuilds the table, which **blocks writes to the audit log** while its rows are copied.
-- Run it as the account that should own the procedures. With binary logging on (the MySQL 8 default), creating a
+- Run it as the account that should own the procedures. With binary logging on (the MySQL default), creating a
   trigger needs `SUPER` or the server variable `log_bin_trust_function_creators=1`; without either the revision fails
   before it rebuilds the table and records nothing. DDL is not transactional there, so a revision that failed
   part-way can be run again: it replaces what the failed run created.

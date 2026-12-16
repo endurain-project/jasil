@@ -8,6 +8,11 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+### Changed
+
+- **On MySQL and MariaDB, JASIL needs MySQL 8.4 or newer or MariaDB 10.11 or newer**, up from MySQL 8.0.1 and MariaDB 10.6, which are past their upstream (community) end of life. This applies to the jobs database and to the audit trail (migration `rev0008`). CI now runs the suite against MySQL 8.4 and 9.7 and MariaDB 10.11, 11.4, 11.8 and 12.3.
+- **[API stability](docs/api-stability.md#database-versions) now states which database server versions are supported**: those their upstream project still supports (for MySQL and MariaDB, the LTS releases). Dropping a version past its upstream end of life is not a breaking change.
+
 ## [0.29.1] - 2026-12-17
 
 ### Changed

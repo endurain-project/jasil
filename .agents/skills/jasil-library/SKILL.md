@@ -29,6 +29,7 @@ Where this skill and either disagree, they win.
 | Writing code, docstrings, logging, errors or typing | `references/code-standards.md` |
 | Writing or fixing tests | `references/testing.md` |
 | Touching secrets, outbound calls, SQL, locks or anything on the threat model | `references/security.md` |
+| Touching a CI database job, a stated database minimum, or SQL that needs a server feature | `references/database-versions.md` |
 
 ## Before finishing
 
