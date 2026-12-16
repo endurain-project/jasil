@@ -8,6 +8,8 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+## [0.29.1] - 2026-12-17
+
 ### Changed
 
 - **The audit trail on PostgreSQL needs PostgreSQL 15 or newer**, up from 13. PostgreSQL 13 and 14 are past their upstream end of life. CI now runs the suite against PostgreSQL 15, 16, 17, 18 and 19.
