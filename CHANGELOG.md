@@ -8,6 +8,17 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+### Changed
+
+- **On MySQL and MariaDB, JASIL needs MySQL 8.4 or newer or MariaDB 10.11 or newer**, up from MySQL 8.0.1 and MariaDB 10.6, which are past their upstream (community) end of life. This applies to the jobs database and to the audit trail (migration `rev0008`). CI now runs the suite against MySQL 8.4 and 9.7 and MariaDB 10.11, 11.4, 11.8 and 12.3.
+- **[API stability](docs/api-stability.md#database-versions) now states which database server versions are supported**: those their upstream project still supports (for MySQL and MariaDB, the LTS releases). Dropping a version past its upstream end of life is not a breaking change.
+
+## [0.29.1] - 2026-12-17
+
+### Changed
+
+- **The audit trail on PostgreSQL needs PostgreSQL 15 or newer**, up from 13. PostgreSQL 13 and 14 are past their upstream end of life. CI now runs the suite against PostgreSQL 15, 16, 17, 18 and 19.
+
 ## [0.29.0] - 2026-12-15
 
 This release lets more than one application share a JASIL database and audit trail, each writing its own rows. The catalog becomes owned per application, so two applications that sync no longer deprecate each other's actions. `grants_sql` can let a reader also append its own rows. A dead-lettered job can be replayed inside the caller's transaction, so the replay and its audit row commit together. Audit entries can be filtered by application. Nothing existing breaks; run migration `rev0014`, and upgrade every host process before a second application syncs its catalog (see **Upgrading**).

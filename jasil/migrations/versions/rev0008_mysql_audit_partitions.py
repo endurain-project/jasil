@@ -9,7 +9,7 @@ procedure from ``AuditSettings.retention_floor_days`` as it is when this revisio
 with ``jasil.audit.retention_floor_sql(..., dialect="mysql")``. Nothing changes on other databases.
 
 Partitioning rebuilds the table, which blocks writes to the audit log while the rows are copied. Run it as
-the account that should own the procedures. With binary logging on (the MySQL 8 default) creating a trigger
+the account that should own the procedures. With binary logging on (the MySQL default) creating a trigger
 needs ``SUPER`` or ``log_bin_trust_function_creators=1``. DDL commits on these servers, so a run that fails
 part-way is not rolled back; running it again replaces what the failed run created. The partitions are chosen
 from the rows in the table, so this revision cannot be rendered as SQL for MySQL; it renders as nothing for

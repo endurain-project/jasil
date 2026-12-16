@@ -13,7 +13,7 @@ the function from ``AuditSettings.retention_floor_days`` as it is when this revi
 afterwards with ``jasil.audit.retention_floor_sql``. On other databases the log is a plain table with the
 same columns.
 
-Needs PostgreSQL 13 or newer. Run it as the role that should own the table and the functions. Processes
+Needs PostgreSQL 15 or newer. Run it as the role that should own the table and the functions. Processes
 of the previous release are unaffected: nothing else reads or writes the new tables, they write jobs without
 the nullable column, and on PostgreSQL the index is built ``CONCURRENTLY``, after the rest of the revision
 has committed, so their workers keep claiming jobs while it builds.

@@ -208,6 +208,22 @@ major change. Adding support for a new one is not.
 Support tracks upstream: a Python version is dropped no earlier than its
 end-of-life.
 
+## Database versions
+
+JASIL supports a database server version for as long as its upstream project
+does:
+
+- **PostgreSQL**: every major version the PostgreSQL project still supports.
+- **MySQL**: every LTS release Oracle still supports. Innovation releases are
+  not covered.
+- **MariaDB**: every LTS release still in community support. Rolling releases
+  are not covered.
+
+The test matrix (`.github/workflows/test-matrix-jasil.yml`) runs the suite
+against each of them. A version is dropped no earlier than its upstream end of
+life, and dropping one past that point is not a breaking change; the changelog
+says when it happens. Adding support for a new version is not breaking either.
+
 ## Optional dependencies
 
 Which extra provides which backend is stable. The **version ranges** within an

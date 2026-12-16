@@ -1,7 +1,7 @@
 """MySQL and MariaDB DDL for the audit log: partition management, append-only triggers, the retention guard.
 
 Used by migration ``rev0008`` and by :func:`jasil.audit.retention_floor_sql` with ``dialect="mysql"``. It
-needs MySQL 8.0.1+ or MariaDB 10.6+; nothing here is applied on another dialect.
+needs MySQL 8.4+ or MariaDB 10.11+; nothing here is applied on another dialect.
 
 The log is ``RANGE COLUMNS`` partitioned by ``occurred_at``, one partition per UTC day named
 ``p<YYYYMMDD>`` that holds the rows before the end of that day. ``BEFORE UPDATE`` and ``BEFORE DELETE``

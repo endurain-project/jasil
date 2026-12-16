@@ -1,8 +1,7 @@
 """PostgreSQL DDL for the audit log: partition management, append-only triggers, the retention guard.
 
-Used by migration ``rev0006`` and by :func:`jasil.audit.retention_floor_sql`. Everything here is
-PostgreSQL 13 or newer (BEFORE row triggers on partitioned tables); nothing is applied on another
-dialect, where the audit log is a plain table.
+Used by migration ``rev0006`` and by :func:`jasil.audit.retention_floor_sql`. Everything here needs
+PostgreSQL 15 or newer; nothing is applied on another dialect, where the audit log is a plain table.
 
 The two functions are ``SECURITY DEFINER`` so a runtime role holding no DDL rights can still create the
 next day's partition and drop an expired one. Both pin ``search_path`` to ``pg_catalog, pg_temp`` (an

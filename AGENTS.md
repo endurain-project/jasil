@@ -13,6 +13,7 @@ Published to PyPI; the public API is governed by SemVer (`docs/api-stability.md`
 | Commit messages and PRs | `.agents/skills/conventional-commits/SKILL.md` |
 | Writing or editing a skill | `.agents/skills/skill-authoring/SKILL.md` |
 | What is public and what SemVer covers | `docs/api-stability.md` |
+| Supported database versions and the CI database matrix | `.agents/skills/jasil-library/references/database-versions.md` |
 | Providers, backends and URI schemes | `docs/providers-and-backends.md` |
 | Deployment profiles and topology | `docs/deployment-profiles.md` |
 | Events and the outbox | `docs/events-and-outbox.md` |
@@ -49,7 +50,7 @@ uv run pytest
 - KISS: pick the simplest design that solves the underlying problem; no indirection, abstraction layer or option without a current need. Simple means few moving parts, not a small diff or a patch over the symptom.
 - YAGNI: build only what the task needs now; no speculative parameters, flags, hooks, config or extension points. What you do build must be complete and proper, not a stub or shortcut.
 - DRY: reuse an existing helper, type or fixture before writing another; extract shared code at the third repetition, not the second, and only when the copies change for the same reason.
-- Do not change CI workflows, release or publish configuration, supported Python versions, dependency constraints or the `uv` cooldown settings unless asked.
+- Do not change CI workflows, release or publish configuration, supported Python or database versions, dependency constraints or the `uv` cooldown settings unless asked.
 - Never run `git commit` (or any commit-creating command) unless the user explicitly asks; staging for inspection is fine.
 - Commit messages and PR titles follow Conventional Commits (enforced in CI); see the `conventional-commits` skill.
 - Local-only notes go in `devdocs/`, helper scripts in `devscripts/` (both gitignored).

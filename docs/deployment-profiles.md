@@ -149,7 +149,7 @@ What each shape requires:
 | Isolation | `process` or `inline` | `process` | `process` |
 | Storage | `local` | `local` on a shared volume, or S3 | S3 |
 | Audit sink, if any | `file` or S3 | `file` or S3 | S3 |
-| Jobs database | SQLite or a server database | PostgreSQL, MySQL 8.0.1+ or MariaDB 10.6+ | the same |
+| Jobs database | SQLite or a server database | PostgreSQL 15+, MySQL 8.4+ or MariaDB 10.11+ | the same |
 
 The middle column needs Redis whenever state or events are used. That is not a
 choice JASIL makes: two processes cannot share memory.
