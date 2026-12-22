@@ -306,6 +306,29 @@ class TestRetentionSource:
         assert calls == []
         assert self._left(db) == (1, 1)
 
+    def test_two_disabled_windows_end_the_run_before_any_table_is_reached(self, monkeypatch):
+        """As with the settings, so a process that never mapped the models can still call it."""
+        monkeypatch.setattr(retention, "_run_prune", Mock(side_effect=AssertionError("reached the tables")))
+        retention.configure_retention_source(lambda: retention.RecordRetention(event_log_days=0, jobs_days=-1))
+
+        retention.prune_expired_records()
+
+    def test_one_installed_while_a_run_is_starting_waits_for_the_next_run(self, monkeypatch, db):
+        """The check made before the lock never calls a source, not even one installed during it."""
+        calls = []
+        real = retention.get_settings
+
+        def installing_a_source():
+            retention.configure_retention_source(lambda: calls.append(1) or retention.RecordRetention(0, 0))
+            return real()
+
+        monkeypatch.setattr(retention, "get_settings", installing_a_source)
+
+        retention.prune_expired_records()
+
+        assert calls == []
+        assert self._left(db) == (0, 0)
+
     @pytest.mark.parametrize("windows", [(36_501, 30), (30, 36_501), (float("inf"), 30)])
     def test_a_window_the_settings_would_refuse_deletes_nothing(self, db, windows):
         retention.configure_retention_source(lambda: retention.RecordRetention(*windows))

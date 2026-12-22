@@ -81,17 +81,17 @@ def configure_retention_source(source: Callable[[], RecordRetention] | None) -> 
     _source = source
 
 
-def _retention_in_force() -> RecordRetention:
-    """Return the runtime source's windows when one is installed, otherwise the settings'.
+def _retention_from(source: Callable[[], RecordRetention] | None) -> RecordRetention:
+    """Return the windows ``source`` supplies, or the settings' when there is none.
 
     Raises:
         ValueError: When the source returns a window the settings would refuse.
         Exception: Whatever the source raises.
     """
     settings = get_settings()
-    if _source is None:
+    if source is None:
         return RecordRetention(event_log_days=settings.event_log.retention_days, jobs_days=settings.jobs.retention_days)
-    retention = _source()
+    retention = source()
     # Rebuilding the settings runs their validation, so a source cannot ask for what a setting could not.
     replace(settings.event_log, retention_days=retention.event_log_days)
     replace(settings.jobs, retention_days=retention.jobs_days)
@@ -120,7 +120,8 @@ def prune_expired_records() -> None:
         ValueError: When the runtime source returns a window the settings would refuse; nothing is deleted.
         Exception: Whatever the runtime source raises, with nothing deleted, or the first failure of a delete.
     """
-    if _source is None and _is_disabled(_retention_in_force()):
+    source = _source  # read once, so one installed while this run starts is not called before the lock
+    if source is None and _is_disabled(_retention_from(source)):
         return
 
     platform = platform_runtime.get_active_platform()
@@ -128,7 +129,9 @@ def prune_expired_records() -> None:
         if not acquired:
             logger.debug("Retention prune: another replica holds the lock; skipping")
             return
-        retention = _retention_in_force()
+        retention = _retention_from(source)
+        if _is_disabled(retention):
+            return
         _run_prune(platform.clock.now(), retention.event_log_days, retention.jobs_days)
 
 
