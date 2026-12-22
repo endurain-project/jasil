@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import event as sqlalchemy_event
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 
 import jasil.admin as jasil_admin
@@ -659,6 +659,31 @@ class TestBulkReplay:
         assert jasil_admin.replay_dead_letter_jobs(self.DEAD, db=db, now=self.T0 + timedelta(days=2)).replayed == 0
         assert jasil_admin.replay_dead_letter_jobs(self.DEAD, db=db, now=self.T0).replayed == 1
         assert db.get(ProcessingJob, "a").available_at.replace(tzinfo=UTC) == self.T0
+
+    @pytest.mark.parametrize("dead_at", [T0 - timedelta(minutes=1), None])
+    def test_a_job_dead_lettered_again_after_it_was_selected_is_left_alone(
+        self, db, db_engine, session_factory, dead_at
+    ):
+        """Another replay and another failure in between make it a new dead letter, which nobody selected."""
+        self._job(db, "again", completed_at=dead_at)
+        self._job(db, "same", completed_at=dead_at)
+        jobs = ProcessingJob.__table__
+        done = []
+
+        def fail_it_again_before_the_replay(connection, _cursor, statement, *_rest) -> None:
+            if statement.startswith("UPDATE") and not done:
+                done.append(True)
+                connection.execute(update(jobs).where(jobs.c.id == "again").values(completed_at=self.T0))
+
+        sqlalchemy_event.listen(db_engine, "before_cursor_execute", fail_it_again_before_the_replay)
+        try:
+            result = jasil_admin.replay_dead_letter_jobs(self.DEAD)
+        finally:
+            sqlalchemy_event.remove(db_engine, "before_cursor_execute", fail_it_again_before_the_replay)
+
+        assert done
+        assert result.replayed == 1
+        assert self._pending(session_factory) == {"same"}
 
     def test_two_calls_at_once_count_each_job_once(self, db, db_engine, session_factory):
         """Both select the same batch before either writes; the ``UPDATE`` decides who requeued each job."""

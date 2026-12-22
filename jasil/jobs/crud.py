@@ -1385,16 +1385,28 @@ def replay_dead_letter_job(
     return jobs_schema.JobReplayResult(replayed=True, subscriber_id=row.subscriber_id, event_type=row.event_type)
 
 
+def _same_dead_letter(job_id: str, dead_at: datetime | None) -> ColumnElement[bool]:
+    """Match the job while it is still the dead letter it became at ``dead_at`` (its ``completed_at``).
+
+    The status alone is not enough: a job replayed and dead-lettered again is a new dead letter.
+    """
+    return and_(
+        ProcessingJob.id == job_id,
+        ProcessingJob.status == STATUS_DEAD_LETTER,
+        ProcessingJob.completed_at.is_(None) if dead_at is None else ProcessingJob.completed_at == dead_at,
+    )
+
+
 def replay_dead_letter_jobs(
     filters: jobs_schema.JobFilters, *, now: datetime, db: Session, limit: int, commit: bool = True
 ) -> jobs_schema.JobsReplayResult:
     """
     Requeue the oldest dead letters matching ``filters``, as :func:`replay_dead_letter_job` requeues one.
 
-    The ids are read without locking them. A locking read would hold every row MySQL and MariaDB scan to find
-    them, jobs that do not match included, until the transaction ends, which with ``commit=False`` is the
-    caller's to decide. The ``UPDATE`` therefore asserts ``dead_letter`` again: a job another transaction
-    requeued in between is neither changed nor counted.
+    The jobs are selected without locking them. A locking read would hold every row MySQL and MariaDB scan to
+    find them, jobs that do not match included, until the transaction ends, which with ``commit=False`` is the
+    caller's to decide. The ``UPDATE`` therefore asserts that each is still the dead letter selected: a job
+    another transaction requeued in between, even one that has failed again since, is neither changed nor counted.
 
     Args:
         filters: Which dead letters; ``statuses`` may only be omitted or ``["dead_letter"]``.
@@ -1410,19 +1422,21 @@ def replay_dead_letter_jobs(
     check_limit(limit, maximum=MAX_DASHBOARD_LIST_LIMIT, name="limit")
     if filters.statuses is not None and filters.statuses != [STATUS_DEAD_LETTER]:
         raise ValueError(f"only {STATUS_DEAD_LETTER} jobs can be replayed; leave statuses unset")
-    job_ids: list[str] = list(
-        db.scalars(
-            select(ProcessingJob.id)
-            .where(*_matching_jobs(filters, now=now), ProcessingJob.status == STATUS_DEAD_LETTER)
-            .order_by(ProcessingJob.created_at, ProcessingJob.id)
-            .limit(limit)
-        )
-    )
+    selected = db.execute(
+        select(ProcessingJob.id, ProcessingJob.completed_at)
+        .where(*_matching_jobs(filters, now=now), ProcessingJob.status == STATUS_DEAD_LETTER)
+        .order_by(ProcessingJob.created_at, ProcessingJob.id)
+        .limit(limit)
+    ).all()
     replayed = 0
-    if job_ids:
+    if selected:
         requeue = (
             update(ProcessingJob)
-            .where(ProcessingJob.id.in_(job_ids), ProcessingJob.status == STATUS_DEAD_LETTER)
+            .where(
+                # Implied by the condition below; it lets the database find the rows by primary key.
+                ProcessingJob.id.in_([row.id for row in selected]),
+                or_(*(_same_dead_letter(row.id, row.completed_at) for row in selected)),
+            )
             .values(**_replayed(now))
         )
         replayed = cast(CursorResult[Any], db.execute(requeue)).rowcount
@@ -1618,19 +1632,14 @@ def release_dead_letter_claim(claim: DeadLetterJob, *, db: Session) -> bool:
 
 def _update_dead_letter(claim: DeadLetterJob, *, db: Session, **values: Any) -> bool:
     """Write to a dead letter only while ``claim`` is still the live claim of the same dead letter."""
-    same_dead_letter = (
-        ProcessingJob.completed_at.is_(None) if claim.dead_at is None else ProcessingJob.completed_at == claim.dead_at
-    )
     updated = cast(
         CursorResult[Any],
         db.execute(
             update(ProcessingJob)
             .where(
-                ProcessingJob.id == claim.id,
-                ProcessingJob.status == STATUS_DEAD_LETTER,
+                _same_dead_letter(claim.id, claim.dead_at),
                 ProcessingJob.dead_letter_notified_at.is_(None),
                 ProcessingJob.dead_letter_attempts == claim.delivery_attempt,
-                same_dead_letter,
             )
             .values(**values)
         ),
