@@ -8,6 +8,17 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-22
+
+This release lets an operator tool list and filter jobs, events and attempts, read one worker, and replay many dead letters at once. Event log and job retention can now change while the system runs. Everything is additive, and there is no migration to run.
+
+### Added
+
+- **`jasil.admin.list_jobs`, `list_events` and `list_attempts`**, paged listings, newest first, with filters (`JobFilters`, `EventFilters`, `AttemptFilters`). `list_events` can filter by `request_id`, and `list_attempts` finds a job that failed and then succeeded on a retry. The time range defaults to the last 24 hours and may cover at most 366 days. Payloads are never returned. See [Listing jobs, events and attempts](docs/observability.md#listing-jobs-events-and-attempts).
+- **`jasil.admin.replay_dead_letter_jobs(filters, *, limit=100, db=None, now=None)`** replays the oldest dead letters matching a `JobFilters`, up to `limit`. With `db` it joins the caller's transaction, so one audit row can record the whole batch. See [Replaying many dead letters](docs/durable-jobs.md#replaying-many-dead-letters).
+- **`jasil.admin.get_worker(instance_id)`** returns one worker with the same values `get_workers_summary` lists for it, or `None`.
+- **`jasil.retention.configure_retention_source`** and `RecordRetention`: a callable that supplies the event log and job retention windows at run time instead of the settings. When it raises or returns a refused value, that run deletes nothing. See [Changing retention at run time](docs/observability.md#changing-retention-at-run-time).
+
 ## [0.30.0] - 2026-12-22
 
 This release raises the oldest database servers JASIL supports to versions their upstream projects still maintain, and makes it work on the newest ones: MySQL 9.7 can run the migrations and audit maintenance, and `sync_catalog()` handles the write conflicts MariaDB 11.8 and newer report. Check your database version before upgrading, and run migration `rev0015` (see **Upgrading**).
