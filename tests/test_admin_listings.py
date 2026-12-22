@@ -1,4 +1,4 @@
-"""The paged operator listing of jobs: ``list_jobs``.
+"""The paged operator listings: ``list_jobs`` and ``list_events``.
 
 The rows are inserted directly, so every filterable column is under the test's control; the state machine that
 writes them in production is covered by ``test_jobs``, ``test_event_log`` and ``test_job_attempts``.
@@ -13,6 +13,8 @@ from sqlalchemy import event as sqlalchemy_event
 
 import jasil.admin as jasil_admin
 import jasil.testing as jasil_testing
+from jasil.event_log.models import EventLog
+from jasil.events import META_REQUEST_ID
 from jasil.jobs.models import ProcessingJob
 
 T0 = datetime(2026, 1, 1, 12, tzinfo=UTC)
@@ -48,13 +50,32 @@ def _job(db, job_id, *, minutes_ago=0, **overrides) -> None:
     db.commit()
 
 
+def _event(db, event_id, *, minutes_ago=0, **overrides) -> None:
+    values = {
+        "id": event_id,
+        "event_type": "order.created",
+        "event_source": "test",
+        "event_payload": {"secret": "payload-value"},
+        "event_metadata": None,
+        "status": "completed",
+        "created_at": T0 - timedelta(minutes=minutes_ago),
+    }
+    db.add(EventLog(**values | overrides))
+    db.commit()
+
+
 def _jobs(**filters) -> list[str]:
     return [job.id for job in jasil_admin.list_jobs(jasil_admin.JobFilters(**filters)).jobs]
+
+
+def _events(**filters) -> list[str]:
+    return [event.id for event in jasil_admin.list_events(jasil_admin.EventFilters(**filters)).events]
 
 
 #: (listing, its filter model, the page's row field, the row inserter)
 LISTINGS = [
     pytest.param(jasil_admin.list_jobs, jasil_admin.JobFilters, "jobs", _job, id="jobs"),
+    pytest.param(jasil_admin.list_events, jasil_admin.EventFilters, "events", _event, id="events"),
 ]
 
 
@@ -180,6 +201,82 @@ class TestListJobs:
         assert row.model_dump() == detail.model_dump(exclude={"history", "attempts_recorded"})
 
 
+class TestListEvents:
+    @pytest.fixture
+    def rows(self, db):
+        _event(db, "a", minutes_ago=3, status="failed", error_message="boom", event_metadata={META_REQUEST_ID: "r1"})
+        _event(db, "b", minutes_ago=2, status="queued", event_metadata={META_REQUEST_ID: "r2", "extra": "r1"})
+        _event(db, "c", minutes_ago=1, status="completed", event_type="user.created")
+
+    @pytest.mark.parametrize(
+        ("filters", "expected"),
+        [
+            ({}, ["c", "b", "a"]),
+            ({"statuses": ["failed", "queued"]}, ["b", "a"]),
+            ({"event_types": ["user.created"]}, ["c"]),
+            ({"request_id": "r1"}, ["a"]),
+            ({"request_id": "r1", "statuses": ["queued"]}, []),
+            ({"request_id": "R1"}, []),
+            ({"request_id": "r1 "}, []),
+            ({"request_id": "r"}, []),
+            ({"request_id": ""}, []),
+            ({"statuses": []}, []),
+            ({"event_types": []}, []),
+        ],
+    )
+    def test_each_filter_narrows(self, rows, filters, expected):
+        assert _events(**filters) == expected
+
+    def test_events_without_a_request_id_never_match_one(self, db):
+        _event(db, "no-metadata", event_metadata=None)
+        _event(db, "empty", event_metadata={})
+        _event(db, "null", event_metadata={META_REQUEST_ID: None})
+        _event(db, "elsewhere", event_metadata={"nested": {META_REQUEST_ID: "r1"}})
+
+        assert _events(request_id="r1") == []
+        assert _events(request_id="null") == []
+
+    def test_a_request_id_with_special_characters_matches_only_itself(self, db):
+        request_ids = ['a"b', "a'b", "a\\b", "a\\\\b", "a%b", "a_b", "axb", "%", "a\nb", 'x", "y": "z', "é", "e", "🚲"]
+        for index, request_id in enumerate(request_ids):
+            _event(db, f"event-{index}", event_metadata={META_REQUEST_ID: request_id})
+
+        assert {request_id: _events(request_id=request_id) for request_id in request_ids} == {
+            request_id: [f"event-{index}"] for index, request_id in enumerate(request_ids)
+        }
+
+    def test_a_row_carries_the_whole_lifecycle_but_the_payload(self, db):
+        _event(
+            db,
+            "a",
+            status="failed",
+            handler_name="h",
+            worker_id="w",
+            error_message="boom",
+            retry_count=2,
+            processing_time_ms=7,
+            event_metadata={META_REQUEST_ID: "r1", "extra": 1},
+            processed_at=T0,
+            completed_at=T0,
+        )
+
+        [row] = jasil_admin.list_events().events
+
+        assert row.model_dump(exclude={"created_at", "processed_at", "completed_at"}) == {
+            "id": "a",
+            "event_type": "order.created",
+            "event_source": "test",
+            "status": "failed",
+            "handler_name": "h",
+            "worker_id": "w",
+            "error_message": "boom",
+            "retry_count": 2,
+            "processing_time_ms": 7,
+            "event_metadata": {META_REQUEST_ID: "r1", "extra": 1},
+        }
+        assert None not in (row.created_at, row.processed_at, row.completed_at)
+
+
 class TestPayloadsStayInTheDatabase:
     """A payload can be large and hold personal data, so a listing does not even select it."""
 
@@ -187,6 +284,7 @@ class TestPayloadsStayInTheDatabase:
         ("listing", "insert"),
         [
             pytest.param(jasil_admin.list_jobs, _job, id="jobs"),
+            pytest.param(jasil_admin.list_events, _event, id="events"),
         ],
     )
     def test_neither_the_result_nor_the_query_holds_it(self, db, db_engine, listing, insert):

@@ -686,9 +686,12 @@ class TestSchemasAreReExported:
         "name",
         [
             "DeadLetterJob",
+            "EventFilters",
+            "EventInfo",
             "EventLogFailure",
             "EventLogPending",
             "EventLogSummary",
+            "EventPage",
             "EventTypeStats",
             "JobFilters",
             "JobInfo",

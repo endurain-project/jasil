@@ -16,9 +16,10 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, func
+from sqlalchemy import ColumnElement, DateTime, and_, func, type_coerce
 from sqlalchemy.dialects import mysql
 from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.compiler import compiles
@@ -29,6 +30,7 @@ __all__ = [
     "MICROSECOND_DATETIME",
     "MicrosecondNow",
     "insert_ignoring_conflict",
+    "json_string_equals",
     "needs_locking_read",
     "supports_skip_locked",
 ]
@@ -110,6 +112,32 @@ def needs_locking_read(bind: Any) -> bool:
         True on MySQL and MariaDB, False on every other database and when there is no bind.
     """
     return bind is not None and bind.dialect.name in ("mysql", "mariadb")
+
+
+def json_string_equals(column: Any, key: str, value: str, *, bind: Any) -> ColumnElement[bool]:
+    """Build "the string under ``key`` in the JSON object ``column`` is ``value``".
+
+    PostgreSQL uses the containment operator (``column @> '{"key": "value"}'``), the only form a
+    ``jsonb_path_ops`` GIN index can serve; ``->>`` cannot use one. Every other database compares the extracted
+    string.
+
+    Args:
+        column: A mapped JSON attribute (``JSONB`` on PostgreSQL) holding an object or nothing.
+        key: The top-level key.
+        value: The string to match exactly.
+        bind: The session's bind (an ``Engine`` or ``Connection``) for the column's table.
+
+    Returns:
+        The condition; a row without the object or the key does not match.
+    """
+    if bind.dialect.name == "postgresql":  # pragma: no cover - exercised on Postgres, not in SQLite tests
+        return type_coerce(column, JSONB).contains({key: value})
+    text = column[key].as_string()
+    if bind.dialect.name in ("mysql", "mariadb"):  # pragma: no cover - exercised on MySQL, not in SQLite tests
+        # The extracted string has a collation that pads with spaces, so ``=`` alone also matches a value that
+        # differs only in its trailing spaces.
+        return and_(text == value, func.char_length(text) == len(value))
+    return text == value
 
 
 def insert_ignoring_conflict(model: Any, values: dict, *, conflict_columns: Sequence[str], db: Any):

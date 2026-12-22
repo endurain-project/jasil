@@ -44,9 +44,12 @@ import jasil.runtime as platform_runtime
 from jasil._core.limits import MAX_DASHBOARD_LIST_LIMIT, MAX_DASHBOARD_WINDOW_HOURS, check_limit
 from jasil._core.write_conflict import is_write_conflict
 from jasil.event_log.schema import (
+    EventFilters,
+    EventInfo,
     EventLogFailure,
     EventLogPending,
     EventLogSummary,
+    EventPage,
     EventTypeStats,
 )
 from jasil.jobs.schema import (
@@ -72,10 +75,13 @@ from jasil.settings import get_settings
 __all__ = [
     "DeadLetterJob",
     "DurationBuckets",
+    "EventFilters",
+    "EventInfo",
     "EventJobs",
     "EventLogFailure",
     "EventLogPending",
     "EventLogSummary",
+    "EventPage",
     "EventTypeStats",
     "JobAttemptInfo",
     "JobDetail",
@@ -96,6 +102,7 @@ __all__ = [
     "get_jobs_summary",
     "get_worker_attempts",
     "get_workers_summary",
+    "list_events",
     "list_jobs",
     "replay_dead_letter_job",
     "replay_dead_letter_jobs",
@@ -240,6 +247,35 @@ def list_jobs(filters: JobFilters | None = None, cursor: str | None = None, limi
     now = platform_runtime.get_active_platform().clock.now()
     with jasil_orm.get_sessionmaker()() as db:
         return jobs_crud.list_jobs(filters or JobFilters(), now=now, db=db, cursor=cursor, limit=limit)
+
+
+def list_events(filters: EventFilters | None = None, cursor: str | None = None, limit: int = 100) -> EventPage:
+    """List the event log, newest first, one keyset page at a time.
+
+    ``queued`` is the final status of a durable event here; its outcome is in :func:`get_event_jobs`.
+
+    Args:
+        filters: What to match; see :class:`~jasil.event_log.schema.EventFilters`. The time range is over
+            ``created_at``, defaults to the 24 hours before ``to_ts``, which defaults to now, and may cover at most
+            366 days. It bounds a ``request_id`` search too.
+        cursor: The previous page's ``next_cursor``, or ``None`` for the first page.
+        limit: Events per page, from 1 through 500.
+
+    Returns:
+        The page and the cursor of the next one. Payloads are never returned; ``error_message`` and
+        ``event_metadata`` are.
+
+    Raises:
+        ValueError: When ``limit`` is out of range, ``from_ts`` is after ``to_ts``, the range is longer than
+            366 days, or ``cursor`` is not one this function returned.
+        RuntimeError: When no platform has been published, or when
+            ``jasil.orm.configure_sessionmaker`` has not run.
+    """
+    import jasil.event_log.crud as event_log_crud
+
+    now = platform_runtime.get_active_platform().clock.now()
+    with jasil_orm.get_sessionmaker()() as db:
+        return event_log_crud.list_events(filters or EventFilters(), now=now, db=db, cursor=cursor, limit=limit)
 
 
 def get_job(job_id: str, *, attempt_limit: int = 50) -> JobDetail | None:
