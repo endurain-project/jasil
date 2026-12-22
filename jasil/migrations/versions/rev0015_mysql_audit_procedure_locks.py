@@ -8,14 +8,14 @@ which keeps every name inside the 64-character limit. Nothing changes on other d
 whose routines are not installed — a plain log table, an adopted schema — is left exactly as it is.
 
 The retention floor of the installed ``jasil_audit_drop_partitions`` is kept, so a change made with
-``jasil.audit.retention_floor_sql`` survives the upgrade. A floor that cannot be read from the body stops the
-revision before anything changes. Only when that procedure is missing is the floor taken from
-``AuditSettings.retention_floor_days``, with a warning.
+``jasil.audit.retention_floor_sql`` survives the upgrade. The floor is never taken from the settings, which may
+hold a lower one: when it cannot be read from the body, or that procedure is missing, the revision stops before
+changing anything, until the procedure is recreated with ``retention_floor_sql``.
 
 Dropping a procedure removes the ``EXECUTE`` grants on it, so run ``jasil.audit.grants_sql`` for the
 maintenance role again. DDL commits on these servers, so a run that fails part-way can leave one procedure
 missing; running it again recreates both. A run that fails between dropping and creating the drop procedure
-has lost its floor, and the next one takes it from the settings.
+has lost its floor, so the next one stops until the procedure is recreated as above.
 
 The procedure lock names change with this revision: while processes of the previous release and of this one
 run side by side they hold different locks, so run audit maintenance with only one release's processes up.
@@ -29,21 +29,17 @@ Revises: rev0014
 Create Date: 2026-12-22
 """
 
-import logging
 from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
 
 from jasil.audit import _mysql as audit_mysql
-from jasil.settings import get_settings
 
 revision: str = "rev0015"
 down_revision: str | None = "rev0014"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
-
-logger = logging.getLogger(__name__)
 
 
 def _mysql() -> bool:
@@ -67,15 +63,11 @@ def upgrade() -> None:
         schema = bind.execute(sa.text("SELECT DATABASE()")).scalar_one()
         drop_procedure = bind.execute(sa.text(audit_mysql.DROP_BODY_SQL)).first()
         if drop_procedure is None:
-            floor_days = get_settings().audit.retention_floor_days
-            logger.warning(
-                "%s is missing: recreating it with a retention floor of %d days, from the settings. If the floor "
-                "was different, apply jasil.audit.retention_floor_sql",
-                audit_mysql.DROP_PROCEDURE,
-                floor_days,
+            raise RuntimeError(
+                f"{audit_mysql.DROP_PROCEDURE} is missing, so its retention floor is unknown: recreate it with "
+                "jasil.audit.retention_floor_sql(floor_days, schema=..., dialect='mysql'), then upgrade again"
             )
-        else:
-            floor_days = audit_mysql.declared_floor_days(drop_procedure[0])
+        floor_days = audit_mysql.declared_floor_days(drop_procedure[0])
         for statement in audit_mysql.procedures_ddl(schema, floor_days):
             op.execute(sa.text(statement))
 

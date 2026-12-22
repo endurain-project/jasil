@@ -335,34 +335,41 @@ class TestProcedureLockNames:
         assert migrations.db_revision(engine) == "rev0014"
         assert self._body(engine, audit_mysql.DROP_PROCEDURE) == "SELECT 1"
 
-    @pytest.mark.parametrize("failing", ["ensure_partitions_procedure", "drop_partitions_procedure"])
-    def test_a_run_that_failed_part_way_is_completed_by_the_next(self, engine, monkeypatch, failing):
-        """DDL commits statement by statement, so a failed run must leave enough to be recognised again."""
+    def _fail_part_way(self, engine, monkeypatch, failing: str) -> None:
+        """Run rev0015 over a floor of 365 days, with the ``CREATE`` that ``failing`` renders refused."""
         migrations.upgrade(engine, "rev0014")
         self._install_md5_procedures(engine)
+        self._change_floor(engine, 365)
         with monkeypatch.context() as patch:
             patch.setattr(audit_mysql, failing, lambda *args: "CREATE PROCEDURE")
             with pytest.raises(DBAPIError):
                 migrations.upgrade(engine, "rev0015")
 
-        migrations.upgrade(engine, "rev0015")
-
+    def _assert_completed_with_a_floor_of_365_days(self, engine) -> None:
         for name in (audit_mysql.ENSURE_PROCEDURE, audit_mysql.DROP_PROCEDURE):
             assert "SHA2" in self._body(engine, name)
+        with pytest.raises(DBAPIError, match="floor of 365 days"):
+            _drop(engine, datetime.now(UTC) - timedelta(days=40))
 
-    def test_a_missing_drop_procedure_takes_the_floor_from_the_settings_and_says_so(self, engine, caplog):
-        migrations.upgrade(engine, "rev0014")
-        with engine.begin() as connection:
-            connection.exec_driver_sql(f"DROP PROCEDURE {audit_mysql.DROP_PROCEDURE}")
-        jasil_settings.configure(
-            jasil_settings.JasilSettings(audit=jasil_settings.AuditSettings(retention_floor_days=45))
-        )
+    def test_a_run_that_failed_on_the_ensure_procedure_is_completed_by_the_next(self, engine, monkeypatch):
+        self._fail_part_way(engine, monkeypatch, "ensure_partitions_procedure")
 
         migrations.upgrade(engine, "rev0015")
 
-        assert "retention floor of 45 days" in caplog.text
-        with pytest.raises(DBAPIError, match="floor of 45 days"):
-            _drop(engine, datetime.now(UTC) - timedelta(days=40))
+        self._assert_completed_with_a_floor_of_365_days(engine)
+
+    def test_a_run_that_lost_the_drop_procedure_waits_for_the_floor_to_be_restored(self, engine, monkeypatch):
+        """The floor went with the procedure, and the settings may hold a lower one, so it is not guessed."""
+        self._fail_part_way(engine, monkeypatch, "drop_partitions_procedure")
+
+        with pytest.raises(RuntimeError, match="retention_floor_sql"):
+            migrations.upgrade(engine, "rev0015")
+        assert migrations.db_revision(engine) == "rev0014"
+
+        self._change_floor(engine, 365)
+        migrations.upgrade(engine, "rev0015")
+
+        self._assert_completed_with_a_floor_of_365_days(engine)
 
     def test_it_is_a_no_op_when_the_routines_are_not_installed(self, engine):
         """A database whose log was never partitioned — an adopted plain schema — keeps no procedures."""

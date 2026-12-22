@@ -798,9 +798,9 @@ that server every maintenance call failed with `FUNCTION ... MD5 does not exist`
 their locks with `SHA2` instead; nothing else about them changes.
 
 - The retention floor of the installed procedure is kept, including one changed with `retention_floor_sql`. If the
-  floor cannot be read from the procedure, the revision stops before changing anything. If the drop procedure is
-  missing, for example after a run that failed while creating it, the floor comes from
-  `audit.retention_floor_days` and a warning says so.
+  floor cannot be read, or the drop procedure is missing (for example after a run that failed while creating it),
+  the revision stops before changing anything: recreate the procedure with the floor you want using
+  `retention_floor_sql`, then upgrade again.
 - Dropping a procedure removes its `EXECUTE` grants, so run `grants_sql` for the maintenance role again.
 - A database whose routines are not installed — a plain log table, an adopted schema — is left as it is.
 - It cannot be rendered as SQL (`--sql`) for MySQL or MariaDB: whether the routines are installed is something only
