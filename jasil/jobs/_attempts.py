@@ -10,14 +10,20 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, case, delete, exists, func, or_, select
+from sqlalchemy import and_, case, delete, exists, func, select
 from sqlalchemy.orm import Session
 
-from jasil._core.cursors import decode_cursor, encode_cursor
 from jasil._core.limits import check_limit
+from jasil._core.listing import fetch_page
 from jasil._core.pruning import PRUNE_BATCH_SIZE, PRUNE_MAX_BATCHES
 from jasil.jobs.models import JobAttempt, ProcessingJob
-from jasil.jobs.schema import DurationBuckets, EventJobs, JobAttemptInfo, JobDetail, WorkerAttempts
+from jasil.jobs.schema import (
+    DurationBuckets,
+    EventJobs,
+    JobAttemptInfo,
+    JobDetail,
+    WorkerAttempts,
+)
 
 #: How one attempt to run a job ended, as recorded in ``job_attempts.outcome``.
 OUTCOME_COMPLETED = "completed"  # the handler succeeded and this claim recorded it
@@ -202,26 +208,19 @@ def get_worker_attempts(
 ) -> WorkerAttempts:
     """Return one page of a worker instance's attempts, newest first."""
     check_limit(limit, maximum=MAX_WORKER_ATTEMPT_PAGE_SIZE, name="limit")
-    statement = select(JobAttempt).where(JobAttempt.worker_id == instance_id)
-    if cursor is not None:
-        claimed_at, attempt_id = decode_cursor(cursor, name="worker attempts")
-        statement = statement.where(
-            or_(
-                JobAttempt.claimed_at < claimed_at,
-                and_(JobAttempt.claimed_at == claimed_at, JobAttempt.id < attempt_id),
-            )
-        )
-    rows: list[JobAttempt] = list(
-        db.execute(statement.order_by(JobAttempt.claimed_at.desc(), JobAttempt.id.desc()).limit(limit + 1))
-        .scalars()
-        .all()
+    rows, next_cursor = fetch_page(
+        select(JobAttempt).where(JobAttempt.worker_id == instance_id),
+        JobAttempt.claimed_at,
+        JobAttempt.id,
+        db=db,
+        cursor=cursor,
+        limit=limit,
+        name="worker attempts",
     )
-    has_more = len(rows) > limit
-    rows = rows[:limit]
     return WorkerAttempts(
         instance_id=instance_id,
         attempts=[JobAttemptInfo.model_validate(row) for row in rows],
-        next_cursor=encode_cursor(rows[-1].claimed_at, rows[-1].id) if has_more else None,
+        next_cursor=next_cursor,
         attempts_recorded=record_attempts,
     )
 

@@ -7,8 +7,8 @@ from typing import Any, cast
 from sqlalchemy import CursorResult, and_, case, delete, func, or_, select
 from sqlalchemy.orm import Session
 
-from jasil._core.cursors import decode_cursor, encode_cursor
 from jasil._core.limits import MAX_JOB_SECONDS, check_limit
+from jasil._core.listing import fetch_page
 from jasil._core.pruning import PRUNE_BATCH_SIZE, PRUNE_MAX_BATCHES
 from jasil._core.timestamps import age_seconds
 from jasil.jobs._worker_metadata import normalize_worker_metadata
@@ -147,22 +147,15 @@ def get_workers_summary(
             )
         ).scalar_one()
     )
-    statement = select(JobWorker)
-    if cursor is not None:
-        cursor_started_at, cursor_instance_id = _decode_cursor(cursor)
-        statement = statement.where(
-            or_(
-                JobWorker.started_at < cursor_started_at,
-                and_(JobWorker.started_at == cursor_started_at, JobWorker.instance_id < cursor_instance_id),
-            )
-        )
-    rows: list[JobWorker] = list(
-        db.execute(statement.order_by(JobWorker.started_at.desc(), JobWorker.instance_id.desc()).limit(limit + 1))
-        .scalars()
-        .all()
+    rows, next_cursor = fetch_page(
+        select(JobWorker),
+        JobWorker.started_at,
+        JobWorker.instance_id,
+        db=db,
+        cursor=cursor,
+        limit=limit,
+        name="worker summary",
     )
-    has_more = len(rows) > limit
-    rows = rows[:limit]
     instance_ids = [row.instance_id for row in rows]
     claim_rows = (
         db.execute(
@@ -226,7 +219,7 @@ def get_workers_summary(
         stale=int(stale),
         stopped=int(stopped),
         workers=workers,
-        next_cursor=_encode_cursor(rows[-1]) if has_more else None,
+        next_cursor=next_cursor,
     )
 
 
@@ -246,14 +239,6 @@ def _outcome_counts(counts: dict[str, int], record_attempts: bool) -> dict[str, 
         "released": counts.get("released", 0),
         "abandoned": counts.get("abandoned", 0),
     }
-
-
-def _encode_cursor(worker: JobWorker) -> str:
-    return encode_cursor(worker.started_at, worker.instance_id)
-
-
-def _decode_cursor(cursor: str) -> tuple[datetime, str]:
-    return decode_cursor(cursor, name="worker summary")
 
 
 def prune_worker_records_before(cutoff: datetime, *, db: Session, batch_size: int = PRUNE_BATCH_SIZE) -> int:
