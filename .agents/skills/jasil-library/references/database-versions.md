@@ -33,12 +33,18 @@ Leave the version checks in `jasil/_core/dialects.py` alone: they protect server
 
 ## Verify a version CI has never run
 
-Start the server as the CI service does and run the suite against it:
+Start the server as the CI service does, on loopback only, and run the suite against it once it accepts
+connections. The commands are chained so that a container left from an earlier run stops them; check that the
+printed version is the one you mean to test.
 
 ```bash
-docker run -d --name jasil-db -p 5432:5432 -e POSTGRES_USER=jasil -e POSTGRES_PASSWORD=jasil -e POSTGRES_DB=jasil postgres:<major>
 uv sync --all-extras --group dev --group test-db
-JASIL_TEST_DATABASE_URL=postgresql+psycopg://jasil:jasil@localhost:5432/jasil uv run pytest
+docker run -d --name jasil-db -p 127.0.0.1:5432:5432 -e POSTGRES_USER=jasil -e POSTGRES_PASSWORD=jasil -e POSTGRES_DB=jasil postgres:<major> &&
+  for _ in $(seq 60); do docker exec jasil-db pg_isready -h 127.0.0.1 -U jasil -d jasil && break; sleep 1; done &&
+  docker exec jasil-db psql -h 127.0.0.1 -U jasil -d jasil -Atc "SHOW server_version" &&
+  JASIL_TEST_DATABASE_URL=postgresql+psycopg://jasil:jasil@localhost:5432/jasil uv run pytest
 ```
+
+Remove the container afterwards with `docker rm -f jasil-db`.
 
 For MySQL and MariaDB use `mysql+pymysql://` and the service settings from the workflow; MySQL also needs `SET PERSIST log_bin_trust_function_creators = 1` as root, as the workflow's MySQL job does.
