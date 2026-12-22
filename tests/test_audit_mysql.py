@@ -264,6 +264,132 @@ class TestMigration:
         migrations.verify_schema_current(migrated)
 
 
+class TestProcedureLockNames:
+    """rev0015 recreates the audit procedures: their lock names hashed the database name with MD5, which
+    MySQL 9.7 moved to an optional component that is not installed by default."""
+
+    @staticmethod
+    def _body(engine, name: str) -> str:
+        with engine.connect() as connection:
+            return connection.execute(
+                text(
+                    "SELECT ROUTINE_DEFINITION FROM information_schema.ROUTINES "
+                    "WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_NAME = :name"
+                ),
+                {"name": name},
+            ).scalar_one()
+
+    @staticmethod
+    def _install_md5_procedures(engine) -> None:
+        """Put the previous release's procedures in place: the same bodies, MD5 lock names."""
+        with engine.begin() as connection:
+            schema = _database(connection)
+            for name in (audit_mysql.DROP_PROCEDURE, audit_mysql.ENSURE_PROCEDURE):
+                connection.execute(text(f"DROP PROCEDURE IF EXISTS {name}"))
+            for statement in (
+                audit_mysql.ensure_partitions_procedure(schema),
+                audit_mysql.drop_partitions_procedure(schema, 30),
+            ):
+                # text() escapes the % of the DATE_FORMAT patterns for the driver, as the migration's
+                # op.execute(sa.text(...)) does; exec_driver_sql would not.
+                connection.execute(text(statement.replace("LEFT(SHA2(DATABASE(), 256), 32)", "MD5(DATABASE())")))
+
+    def test_it_recreates_both_procedures_without_md5(self, engine):
+        migrations.upgrade(engine, "rev0014")
+        self._install_md5_procedures(engine)
+        assert "MD5" in self._body(engine, audit_mysql.ENSURE_PROCEDURE)
+
+        migrations.upgrade(engine, "rev0015")
+
+        for name in (audit_mysql.ENSURE_PROCEDURE, audit_mysql.DROP_PROCEDURE):
+            body = self._body(engine, name)
+            assert "MD5" not in body
+            assert "SHA2" in body
+
+    @staticmethod
+    def _change_floor(engine, floor_days: int) -> None:
+        with engine.begin() as connection:
+            for statement in jasil_audit.retention_floor_sql(floor_days, schema=_database(connection), dialect="mysql"):
+                connection.execute(text(statement))
+
+    def test_it_keeps_the_floor_of_the_installed_procedure(self, engine):
+        """An operator's ``retention_floor_sql`` change survives, whatever the settings say at migration time."""
+        migrations.upgrade(engine, "rev0014")  # bakes the default floor of 30 days
+        self._install_md5_procedures(engine)
+        self._change_floor(engine, 365)
+
+        migrations.upgrade(engine, "rev0015")
+
+        with pytest.raises(DBAPIError, match="floor of 365 days"):
+            _drop(engine, datetime.now(UTC) - timedelta(days=40))
+
+    def test_it_refuses_to_guess_a_floor_it_cannot_read(self, engine):
+        migrations.upgrade(engine, "rev0014")
+        with engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP PROCEDURE {audit_mysql.DROP_PROCEDURE}")
+            connection.exec_driver_sql(f"CREATE PROCEDURE {audit_mysql.DROP_PROCEDURE}() SELECT 1")
+
+        with pytest.raises(RuntimeError, match="retention floor"):
+            migrations.upgrade(engine, "rev0015")
+
+        assert migrations.db_revision(engine) == "rev0014"
+        assert self._body(engine, audit_mysql.DROP_PROCEDURE) == "SELECT 1"
+
+    @pytest.mark.parametrize("failing", ["ensure_partitions_procedure", "drop_partitions_procedure"])
+    def test_a_run_that_failed_part_way_is_completed_by_the_next(self, engine, monkeypatch, failing):
+        """DDL commits statement by statement, so a failed run must leave enough to be recognised again."""
+        migrations.upgrade(engine, "rev0014")
+        self._install_md5_procedures(engine)
+        with monkeypatch.context() as patch:
+            patch.setattr(audit_mysql, failing, lambda *args: "CREATE PROCEDURE")
+            with pytest.raises(DBAPIError):
+                migrations.upgrade(engine, "rev0015")
+
+        migrations.upgrade(engine, "rev0015")
+
+        for name in (audit_mysql.ENSURE_PROCEDURE, audit_mysql.DROP_PROCEDURE):
+            assert "SHA2" in self._body(engine, name)
+
+    def test_a_missing_drop_procedure_takes_the_floor_from_the_settings_and_says_so(self, engine, caplog):
+        migrations.upgrade(engine, "rev0014")
+        with engine.begin() as connection:
+            connection.exec_driver_sql(f"DROP PROCEDURE {audit_mysql.DROP_PROCEDURE}")
+        jasil_settings.configure(
+            jasil_settings.JasilSettings(audit=jasil_settings.AuditSettings(retention_floor_days=45))
+        )
+
+        migrations.upgrade(engine, "rev0015")
+
+        assert "retention floor of 45 days" in caplog.text
+        with pytest.raises(DBAPIError, match="floor of 45 days"):
+            _drop(engine, datetime.now(UTC) - timedelta(days=40))
+
+    def test_it_is_a_no_op_when_the_routines_are_not_installed(self, engine):
+        """A database whose log was never partitioned — an adopted plain schema — keeps no procedures."""
+        migrations.upgrade(engine, "rev0014")
+        with engine.begin() as connection:
+            for statement in audit_mysql.uninstall_statements(_database(connection)):
+                connection.exec_driver_sql(statement)
+            connection.exec_driver_sql("ALTER TABLE jasil_audit_log REMOVE PARTITIONING")
+
+        migrations.upgrade(engine, "rev0015")
+
+        with engine.connect() as connection:
+            assert connection.execute(text(audit_mysql.INSTALLED_SQL)).scalar() is None
+
+    def test_the_downgrade_leaves_the_recreated_procedures_working(self, engine):
+        """The previous release never named these locks from Python, and SHA2 exists on every supported server."""
+        migrations.upgrade(engine, "rev0015")
+
+        migrations.downgrade(engine, "rev0014")
+
+        assert migrations.db_revision(engine) == "rev0014"
+        for name in (audit_mysql.ENSURE_PROCEDURE, audit_mysql.DROP_PROCEDURE):
+            body = self._body(engine, name)
+            assert "MD5" not in body
+            assert "SHA2" in body
+
+
 class TestMicrosecondTimestamps:
     """rev0012: a ``DATETIME`` keeps whole seconds and rounds, so every JASIL timestamp column is ``DATETIME(6)``."""
 

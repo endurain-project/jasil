@@ -874,6 +874,21 @@ class TestAuditActionOwner:
         assert downgrade.index("DISABLE ROW LEVEL SECURITY") < downgrade.index("DROP COLUMN app_name")
 
 
+class TestMysqlAuditProcedureLocksRender:
+    """rev0015 recreates the procedures only where they are installed, which only a live server can answer."""
+
+    @pytest.mark.parametrize("url", ["mysql+pymysql://offline/none", "mariadb+pymysql://offline/none"])
+    def test_it_refuses_to_render_offline_for_mysql(self, url):
+        with pytest.raises(RuntimeError, match="rev0015"):
+            TestMicrosecondTimestamps._render(url, "rev0014:rev0015")
+
+    def test_it_renders_nothing_for_postgresql(self):
+        sql = TestMicrosecondTimestamps._render("postgresql://offline/none", "rev0014:rev0015")
+
+        assert "PROCEDURE" not in sql
+        assert "rev0015" in sql  # only the version stamp
+
+
 class TestRevisionTransactions:
     """Each revision commits on its own, so no lock one takes is held through the next."""
 
@@ -1805,8 +1820,8 @@ _LOCK_PROBES = {
         " AND query LIKE '%pg_try_advisory_lock(%'",
     ),
     "mysql": (
-        "SELECT GET_LOCK(CONCAT('jasil_migrations', ':', MD5(COALESCE(DATABASE(), ''))), 0)",
-        "SELECT RELEASE_LOCK(CONCAT('jasil_migrations', ':', MD5(COALESCE(DATABASE(), ''))))",
+        "SELECT GET_LOCK(CONCAT('jasil_migrations', ':', LEFT(SHA2(COALESCE(DATABASE(), ''), 256), 32)), 0)",
+        "SELECT RELEASE_LOCK(CONCAT('jasil_migrations', ':', LEFT(SHA2(COALESCE(DATABASE(), ''), 256), 32)))",
         "SELECT count(*) FROM information_schema.processlist WHERE state = 'User lock'",
     ),
 }

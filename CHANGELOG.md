@@ -13,6 +13,15 @@ What counts as a breaking change — and what does not — is defined in [API st
 - **On MySQL and MariaDB, JASIL needs MySQL 8.4 or newer or MariaDB 10.11 or newer**, up from MySQL 8.0.1 and MariaDB 10.6, which are past their upstream (community) end of life. This applies to the jobs database and to the audit trail (migration `rev0008`). CI now runs the suite against MySQL 8.4 and 9.7 and MariaDB 10.11, 11.4, 11.8 and 12.3.
 - **[API stability](docs/api-stability.md#database-versions) now states which database server versions are supported**: those their upstream project still supports (for MySQL and MariaDB, the LTS releases). Dropping a version past its upstream end of life is not a breaking change.
 
+### Fixed
+
+- **MySQL 9.7 runs the migrations and the audit partition routines again.** MySQL 9.7 moved `MD5()` to an optional component that is not installed by default, so every migration run and every call of `jasil_audit_ensure_partitions` and `jasil_audit_drop_partitions` failed with `FUNCTION jasil.MD5 does not exist`. The `GET_LOCK` names built from the database name now hash it with `SHA2(..., 256)` truncated to MD5's 32 hex characters, which keeps every name inside the 64-character limit. Migration `rev0015` recreates the two audit procedures on existing databases with the new names; fresh installs get them from `rev0008` directly.
+
+### Upgrading
+
+- **Run migration `rev0015`.** On MySQL and MariaDB it recreates the two audit procedures so their lock names no longer call `MD5()`; on other databases it does nothing. After it runs, re-run `jasil.audit.grants_sql` for the maintenance role (dropping a procedure removes its `EXECUTE` grants). The retention floor of the installed procedure is kept. See [Audit trail → Upgrading](docs/audit.md#upgrading).
+- **On MySQL and MariaDB, run the migrations and audit maintenance with only one release's processes up.** The lock names change with this release, so processes of the previous release and of this one running side by side take different migration and procedure locks.
+
 ## [0.29.1] - 2026-12-17
 
 ### Changed

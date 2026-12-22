@@ -792,6 +792,23 @@ Existing rows start with none; each application's first sync claims the rows it 
   the column, and turns row-level security off, so a [reader that writes its own rows](#a-reader-that-writes-its-own-rows)
   can then write any catalog row: run `grants_sql` without `reader_app_name` afterwards.
 
+On MySQL and MariaDB, migration `rev0015` recreates the two audit procedures. MySQL 9.7 moved `MD5()` to an optional
+component that is not installed by default, and the procedures `rev0008` installed name their locks with it, so on
+that server every maintenance call failed with `FUNCTION ... MD5 does not exist`. The recreated procedures name
+their locks with `SHA2` instead; nothing else about them changes.
+
+- The retention floor of the installed procedure is kept, including one changed with `retention_floor_sql`. If the
+  floor cannot be read from the procedure, the revision stops before changing anything. If the drop procedure is
+  missing, for example after a run that failed while creating it, the floor comes from
+  `audit.retention_floor_days` and a warning says so.
+- Dropping a procedure removes its `EXECUTE` grants, so run `grants_sql` for the maintenance role again.
+- A database whose routines are not installed — a plain log table, an adopted schema — is left as it is.
+- It cannot be rendered as SQL (`--sql`) for MySQL or MariaDB: whether the routines are installed is something only
+  a live server can answer.
+- The procedure lock names change, so run audit maintenance with only one release's processes up during the rolling
+  deploy. Downgrading is a no-op: the previous release never named these locks from Python, and the recreated
+  procedures keep working under it.
+
 ## For the host's architecture tests
 
 If the host enforces that it imports only JASIL's public surface, treat `jasil.audit` (everything it exports except `reset`) as

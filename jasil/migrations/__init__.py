@@ -132,8 +132,9 @@ _RUN_LOCK_WAIT_SECONDS = 3600
 _PG_LOCK_RETRY_SECONDS = 0.5
 
 #: MySQL lock names are server-wide, so the database's name is part of the lock's: two databases on one server
-#: do not queue behind each other. Hashed to stay inside the 64-character limit.
-_MYSQL_LOCK_NAME = "CONCAT(:name, ':', MD5(COALESCE(DATABASE(), '')))"
+#: do not queue behind each other. Hashed to stay inside the 64-character limit, with SHA2 truncated to MD5's
+#: 32 hex characters because MySQL 9.7 moved MD5() itself to an optional component.
+_MYSQL_LOCK_NAME = "CONCAT(:name, ':', LEFT(SHA2(COALESCE(DATABASE(), ''), 256), 32))"
 
 
 @contextmanager
