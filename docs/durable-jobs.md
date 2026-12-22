@@ -541,6 +541,54 @@ Run several processes with the same queue to get competing consumers; PostgreSQL
 claims remain `FOR UPDATE SKIP LOCKED`, so each job is processed once per claim.
 Omit `queues` to consume all queues, and never pass an empty allowlist.
 
+#### Worker liveness
+
+To let an orchestrator restart a stuck worker, pass `on_tick`. The worker calls it
+on the loop's own thread, before each batch and before each job, so an idle worker
+ticks about every `poll_interval_seconds`. Record the time, and compare its age in
+your probe:
+
+```python
+import threading
+import time
+
+import jasil.jobs.service as jobs_service
+from jasil.settings import get_settings
+
+LIVENESS_MARGIN_SECONDS = 120
+
+stop = threading.Event()
+last_tick = time.monotonic()  # set before the worker starts, which writes to the database before its first tick
+
+
+def on_tick():
+    global last_tick
+    last_tick = time.monotonic()
+
+
+def is_live():
+    """Answer your probe, from another thread of this process."""
+    limit = get_settings().jobs.max_runtime_seconds + LIVENESS_MARGIN_SECONDS
+    return time.monotonic() - last_tick < limit
+
+
+jobs_service.run_job_worker(stop=stop, on_tick=on_tick)
+```
+
+- **No tick happens while a handler runs**, so the gap can be as long as one job.
+  Allow `max_runtime_seconds` plus a margin. The margin covers
+  `poll_interval_seconds` and the database calls around the handler, each of which
+  can wait for its connect or statement timeout during an outage.
+- **Ticks continue while the database is unreachable.** The loop is alive and
+  retrying, and a restart would not help. For the same reason, do not read the
+  database in the probe.
+- **Keep the callback fast, and never block in it:** the loop waits for it. If it
+  raises an `Exception`, the worker logs it, once per run of consecutive failures,
+  and carries on.
+
+JASIL ships no probe endpoint and no threshold; the host owns both. `on_tick` is not
+available on `start_job_worker()`.
+
 During a rolling upgrade, an old relay can still write the database-side
 `default` queue. A selective new worker also adopts those legacy rows when the
 subscriber is now registered to one of its selected queues. It does not adopt
@@ -756,7 +804,8 @@ twice. Three things bound that:
   worker's batch is released back to the queue (no attempt is spent on jobs that
   never started) instead of waiting behind a worker that is stuck. Python cannot
   kill a thread, so a truly hung handler still occupies its worker; the log is the
-  operator's signal.
+  operator's signal, and a standalone worker can also be restarted by a
+  [liveness probe](#worker-liveness).
 - **Self-fencing.** If renewals fail for almost a whole lease (the database is
   unreachable), the handler is signalled *before* another worker can have
   reclaimed the job. Only a renewal that *fails* counts: one that hangs holds the

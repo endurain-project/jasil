@@ -38,7 +38,7 @@ class _BlockingRunner:
         self.started = threading.Event()
         self.release = threading.Event()
 
-    def run_once(self, stop=None) -> int:
+    def run_once(self, stop=None, on_tick=None) -> int:
         self.started.set()
         assert self.release.wait(timeout=5)
         return 1
@@ -76,7 +76,7 @@ class IdleRunner:
     connection, which the main thread's ``dispose()`` cannot close.
     """
 
-    def run_once(self, stop=None) -> int:
+    def run_once(self, stop=None, on_tick=None) -> int:
         return 0
 
 
@@ -315,7 +315,7 @@ class TestStandaloneWorker:
         stop = threading.Event()
         captured = {}
 
-        def record_run(runner, *, poll_interval_seconds, stop, heartbeat):
+        def record_run(runner, *, poll_interval_seconds, stop, heartbeat, on_tick):
             captured.update(
                 runner=runner,
                 poll_interval_seconds=poll_interval_seconds,
@@ -344,6 +344,19 @@ class TestStandaloneWorker:
         assert heartbeat._leases is captured["runner"].leases
         assert heartbeat._interval_seconds == captured["runner"].heartbeat_interval_seconds
         assert captured["stop"] is stop
+
+    def test_on_tick_reaches_the_loop_and_is_optional(self, platform, session_factory, standalone, monkeypatch):
+        received = []
+        monkeypatch.setattr(jobs_service, "_ensure_job_topology", lambda *a, **k: None)
+        monkeypatch.setattr(jobs_worker, "run_worker", lambda _runner, **kwargs: received.append(kwargs["on_tick"]))
+
+        def on_tick():
+            pass
+
+        jobs_service.run_job_worker(on_tick=on_tick)
+        jobs_service.run_job_worker()
+
+        assert received == [on_tick, None]
 
 
 class TestScheduledRelay:

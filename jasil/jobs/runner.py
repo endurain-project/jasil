@@ -179,7 +179,7 @@ class JobRunner:
         """Normalized queue allowlist, or None when all queues are selected."""
         return self._queues
 
-    def run_once(self, stop: threading.Event | None = None) -> int:
+    def run_once(self, stop: threading.Event | None = None, on_tick: Callable[[], None] | None = None) -> int:
         """
         Claim and process one batch of due jobs.
 
@@ -187,6 +187,8 @@ class JobRunner:
             stop: When set between jobs, the jobs not yet started are released
                 back to the queue instead of being run, so a graceful shutdown
                 does not hold them for the rest of the batch.
+            on_tick: Called before each job. An exception it raises ends the
+                batch, so the worker loop passes one that logs its own failures.
 
         Returns:
             The number of jobs processed in this batch (0 when none were due).
@@ -218,6 +220,9 @@ class JobRunner:
         self._leases.hold({snapshot.id: snapshot.attempts for snapshot in snapshots})
         try:
             for index, snapshot in enumerate(snapshots):
+                # Before the stop check, so a stop set while it runs still keeps this job from starting.
+                if on_tick is not None:
+                    on_tick()
                 # A DB error finishing one job must not abort the rest of the batch;
                 # its lease simply expires and the reaper requeues it.
                 if stop is not None and stop.is_set():
