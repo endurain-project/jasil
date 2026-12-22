@@ -53,6 +53,8 @@ from jasil.event_log.schema import (
     EventTypeStats,
 )
 from jasil.jobs.schema import (
+    AttemptFilters,
+    AttemptPage,
     DeadLetterJob,
     DurationBuckets,
     EventJobs,
@@ -73,6 +75,8 @@ from jasil.jobs.schema import (
 from jasil.settings import get_settings
 
 __all__ = [
+    "AttemptFilters",
+    "AttemptPage",
     "DeadLetterJob",
     "DurationBuckets",
     "EventFilters",
@@ -102,6 +106,7 @@ __all__ = [
     "get_jobs_summary",
     "get_worker_attempts",
     "get_workers_summary",
+    "list_attempts",
     "list_events",
     "list_jobs",
     "replay_dead_letter_job",
@@ -276,6 +281,43 @@ def list_events(filters: EventFilters | None = None, cursor: str | None = None, 
     now = platform_runtime.get_active_platform().clock.now()
     with jasil_orm.get_sessionmaker()() as db:
         return event_log_crud.list_events(filters or EventFilters(), now=now, db=db, cursor=cursor, limit=limit)
+
+
+def list_attempts(filters: AttemptFilters | None = None, cursor: str | None = None, limit: int = 100) -> AttemptPage:
+    """List attempts across every job, newest first, one keyset page at a time.
+
+    A job that failed and then succeeded on a retry is found here by its failed attempt, and an attempt stays
+    listed after its job is pruned, until the next prune removes the attempt too.
+
+    Args:
+        filters: What to match; see :class:`~jasil.jobs.schema.AttemptFilters`. The time range is over
+            ``claimed_at``, defaults to the 24 hours before ``to_ts``, which defaults to now, and may cover at most
+            366 days.
+        cursor: The previous page's ``next_cursor``, or ``None`` for the first page.
+        limit: Attempts per page, from 1 through 500.
+
+    Returns:
+        The page and the cursor of the next one. ``attempts_recorded`` is ``False`` when this process does not
+        record attempts.
+
+    Raises:
+        ValueError: When ``limit`` is out of range, ``from_ts`` is after ``to_ts``, the range is longer than
+            366 days, or ``cursor`` is not one this function returned.
+        RuntimeError: When no platform has been published, or when
+            ``jasil.orm.configure_sessionmaker`` has not run.
+    """
+    import jasil.jobs._attempts as attempts
+
+    now = platform_runtime.get_active_platform().clock.now()
+    with jasil_orm.get_sessionmaker()() as db:
+        return attempts.list_attempts(
+            filters or AttemptFilters(),
+            now=now,
+            db=db,
+            cursor=cursor,
+            limit=limit,
+            record_attempts=get_settings().jobs.record_attempts,
+        )
 
 
 def get_job(job_id: str, *, attempt_limit: int = 50) -> JobDetail | None:

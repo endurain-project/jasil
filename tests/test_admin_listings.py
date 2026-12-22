@@ -1,4 +1,4 @@
-"""The paged operator listings: ``list_jobs`` and ``list_events``.
+"""The paged operator listings: ``list_jobs``, ``list_events`` and ``list_attempts``.
 
 The rows are inserted directly, so every filterable column is under the test's control; the state machine that
 writes them in production is covered by ``test_jobs``, ``test_event_log`` and ``test_job_attempts``.
@@ -12,10 +12,14 @@ from pydantic import ValidationError
 from sqlalchemy import event as sqlalchemy_event
 
 import jasil.admin as jasil_admin
+import jasil.jobs.crud as jobs_crud
+import jasil.settings as settings
 import jasil.testing as jasil_testing
 from jasil.event_log.models import EventLog
-from jasil.events import META_REQUEST_ID
-from jasil.jobs.models import ProcessingJob
+from jasil.events import META_REQUEST_ID, new_event
+from jasil.jobs.models import JobAttempt, ProcessingJob
+from jasil.jobs.registry import JobHandlerRegistry
+from jasil.jobs.runner import JobRunner
 
 T0 = datetime(2026, 1, 1, 12, tzinfo=UTC)
 
@@ -64,6 +68,23 @@ def _event(db, event_id, *, minutes_ago=0, **overrides) -> None:
     db.commit()
 
 
+def _attempt(db, attempt_id, *, minutes_ago=0, **overrides) -> None:
+    values = {
+        "id": attempt_id,
+        "job_id": f"job-{attempt_id}",
+        "event_id": f"event-{attempt_id}",
+        "event_type": "order.created",
+        "subscriber_id": "invoice",
+        "queue": "default",
+        "attempt": 1,
+        "worker_id": "worker-1",
+        "claimed_at": T0 - timedelta(minutes=minutes_ago),
+        "outcome": "completed",
+    }
+    db.add(JobAttempt(**values | overrides))
+    db.commit()
+
+
 def _jobs(**filters) -> list[str]:
     return [job.id for job in jasil_admin.list_jobs(jasil_admin.JobFilters(**filters)).jobs]
 
@@ -72,10 +93,15 @@ def _events(**filters) -> list[str]:
     return [event.id for event in jasil_admin.list_events(jasil_admin.EventFilters(**filters)).events]
 
 
+def _attempts(**filters) -> list[str]:
+    return [attempt.id for attempt in jasil_admin.list_attempts(jasil_admin.AttemptFilters(**filters)).attempts]
+
+
 #: (listing, its filter model, the page's row field, the row inserter)
 LISTINGS = [
     pytest.param(jasil_admin.list_jobs, jasil_admin.JobFilters, "jobs", _job, id="jobs"),
     pytest.param(jasil_admin.list_events, jasil_admin.EventFilters, "events", _event, id="events"),
+    pytest.param(jasil_admin.list_attempts, jasil_admin.AttemptFilters, "attempts", _attempt, id="attempts"),
 ]
 
 
@@ -302,3 +328,82 @@ class TestPayloadsStayInTheDatabase:
 
         assert "payload" not in page.model_dump_json()
         assert statements and not any("payload" in statement for statement in statements)
+
+
+class TestListAttempts:
+    @pytest.fixture
+    def rows(self, db):
+        _attempt(db, "a", minutes_ago=4, outcome="failed", worker_id="w1")
+        _attempt(db, "b", minutes_ago=3, outcome="completed", worker_id="w2", subscriber_id="mail", queue="mail")
+        _attempt(db, "c", minutes_ago=2, outcome="lease_expired", worker_id="w1", event_type="user.created")
+        _attempt(db, "open", minutes_ago=1, outcome=None, worker_id="w2")
+
+    @pytest.mark.parametrize(
+        ("filters", "expected"),
+        [
+            ({}, ["open", "c", "b", "a"]),
+            ({"outcomes": ["failed", "lease_expired"]}, ["c", "a"]),
+            ({"subscriber_ids": ["mail"]}, ["b"]),
+            ({"queues": ["default"]}, ["open", "c", "a"]),
+            ({"event_types": ["user.created"]}, ["c"]),
+            ({"worker_id": "w2"}, ["open", "b"]),
+            ({"worker_id": "w2", "outcomes": ["completed"]}, ["b"]),
+            ({"worker_id": "nope"}, []),
+            ({"outcomes": []}, []),
+            ({"subscriber_ids": []}, []),
+            ({"queues": []}, []),
+            ({"event_types": []}, []),
+        ],
+    )
+    def test_each_filter_narrows(self, rows, filters, expected):
+        assert _attempts(**filters) == expected
+
+    def test_a_job_that_failed_and_then_completed_is_found_by_its_failure(self, db, session_factory, clock):
+        registry = JobHandlerRegistry()
+        outcomes = iter([RuntimeError("boom"), None])
+
+        def handler(_event) -> None:
+            error = next(outcomes)
+            if error is not None:
+                raise error
+
+        registry.register("order.created", "invoice", handler)
+        job_id = jobs_crud.insert_job(
+            new_event("order.created", {}, source="test"), "invoice", max_attempts=3, now=T0, db=db
+        )
+        runner = JobRunner(
+            registry=registry,
+            clock=clock,
+            session_factory=session_factory,
+            worker_id="worker-1",
+            lease_seconds=60,
+            max_runtime_seconds=600,
+            heartbeat_interval_seconds=15,
+            batch_size=10,
+            backoff_base_seconds=1,
+            backoff_max_seconds=1,
+        )
+        runner.run_once()
+        clock.moment = T0 + timedelta(minutes=5)
+        runner.run_once()
+
+        page = jasil_admin.list_attempts(jasil_admin.AttemptFilters(outcomes=["failed"]))
+
+        assert jasil_admin.get_job(job_id).status == "completed"
+        assert [(attempt.job_id, attempt.error) for attempt in page.attempts] == [(job_id, "RuntimeError: boom")]
+
+    def test_an_attempt_whose_job_was_pruned_is_still_listed(self, db):
+        _job(db, "kept")
+        _attempt(db, "a", minutes_ago=2, job_id="kept")
+        _attempt(db, "b", minutes_ago=1, job_id="pruned")
+
+        assert _attempts() == ["b", "a"]
+
+    def test_it_says_whether_attempts_are_recorded(self, db, tmp_path, clock):
+        assert jasil_admin.list_attempts().attempts_recorded is True
+
+        jasil_testing.install_test_platform(
+            tmp_path, clock=clock, settings=settings.JasilSettings(jobs=settings.JobSettings(record_attempts=False))
+        )
+
+        assert jasil_admin.list_attempts().attempts_recorded is False

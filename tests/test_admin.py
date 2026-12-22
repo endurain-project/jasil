@@ -685,6 +685,8 @@ class TestSchemasAreReExported:
     @pytest.mark.parametrize(
         "name",
         [
+            "AttemptFilters",
+            "AttemptPage",
             "DeadLetterJob",
             "EventFilters",
             "EventInfo",

@@ -13,11 +13,13 @@ from typing import Any
 from sqlalchemy import and_, case, delete, exists, func, select
 from sqlalchemy.orm import Session
 
-from jasil._core.limits import check_limit
-from jasil._core.listing import fetch_page
+from jasil._core.limits import MAX_DASHBOARD_LIST_LIMIT, check_limit
+from jasil._core.listing import MAX_ADMIN_WINDOW, fetch_page, match_any, time_range
 from jasil._core.pruning import PRUNE_BATCH_SIZE, PRUNE_MAX_BATCHES
 from jasil.jobs.models import JobAttempt, ProcessingJob
 from jasil.jobs.schema import (
+    AttemptFilters,
+    AttemptPage,
     DurationBuckets,
     EventJobs,
     JobAttemptInfo,
@@ -219,6 +221,40 @@ def get_worker_attempts(
     )
     return WorkerAttempts(
         instance_id=instance_id,
+        attempts=[JobAttemptInfo.model_validate(row) for row in rows],
+        next_cursor=next_cursor,
+        attempts_recorded=record_attempts,
+    )
+
+
+def list_attempts(
+    filters: AttemptFilters,
+    *,
+    now: datetime,
+    db: Session,
+    cursor: str | None,
+    limit: int,
+    record_attempts: bool,
+) -> AttemptPage:
+    """Return one page of attempts across every job, newest first."""
+    check_limit(limit, maximum=MAX_DASHBOARD_LIST_LIMIT, name="limit")
+    from_ts, to_ts = time_range(filters.from_ts, filters.to_ts, now=now, maximum=MAX_ADMIN_WINDOW)
+    statement = select(JobAttempt).where(
+        JobAttempt.claimed_at >= from_ts,
+        JobAttempt.claimed_at <= to_ts,
+        *match_any(
+            (JobAttempt.outcome, filters.outcomes),
+            (JobAttempt.subscriber_id, filters.subscriber_ids),
+            (JobAttempt.queue, filters.queues),
+            (JobAttempt.event_type, filters.event_types),
+        ),
+    )
+    if filters.worker_id is not None:
+        statement = statement.where(JobAttempt.worker_id == filters.worker_id)
+    rows, next_cursor = fetch_page(
+        statement, JobAttempt.claimed_at, JobAttempt.id, db=db, cursor=cursor, limit=limit, name="attempts"
+    )
+    return AttemptPage(
         attempts=[JobAttemptInfo.model_validate(row) for row in rows],
         next_cursor=next_cursor,
         attempts_recorded=record_attempts,

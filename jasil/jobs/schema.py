@@ -328,6 +328,49 @@ class JobsReplayResult(BaseModel):
     replayed: int
 
 
+class AttemptFilters(BaseModel):
+    """
+    The filters :func:`jasil.admin.list_attempts` accepts. Every one narrows; none is required.
+
+    ``None`` is no filter and an empty list matches nothing. An unknown field is refused.
+
+    Attributes:
+        outcomes: Match any of these outcomes (see :class:`JobAttemptInfo`). An open attempt has none, so it is
+            listed only when this is not set.
+        subscriber_ids: Match any of these durable subscribers.
+        queues: Match any of these named queues.
+        event_types: Match any of these event channels.
+        worker_id: Match this worker instance.
+        from_ts: Earliest ``claimed_at``, inclusive; 24 hours before ``to_ts`` when omitted.
+        to_ts: Latest ``claimed_at``, inclusive; now when omitted.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcomes: list[str] | None = None
+    subscriber_ids: list[str] | None = None
+    queues: list[str] | None = None
+    event_types: list[str] | None = None
+    worker_id: str | None = None
+    from_ts: datetime | None = None
+    to_ts: datetime | None = None
+
+
+class AttemptPage(BaseModel):
+    """
+    One page of attempts across every job, newest first.
+
+    Attributes:
+        attempts: The attempts.
+        next_cursor: Passed back to read the next page; ``None`` after the last.
+        attempts_recorded: Whether this process records attempts.
+    """
+
+    attempts: list[JobAttemptInfo]
+    next_cursor: str | None = None
+    attempts_recorded: bool = True
+
+
 class EventJobs(BaseModel):
     """Every subscriber's job for one event, each with its attempts.
 
