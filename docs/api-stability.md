@@ -31,12 +31,12 @@ modules:
 | `jasil.runtime` | `set_active_platform`, `get_active_platform`, `is_platform_active`, `get_state`, `reset`. |
 | `jasil.lifecycle` | `shutdown`, and the order in which it releases what JASIL owns. |
 | `jasil.testing` | `FixedClock`, `MemoryMail` (`outbox`, `built`, `clear`), `InProcessRealtime` (`clear`), `capture_hints`, `capture_audit` with `AuditCapture` (`entries`, `matching`, `assert_audited`, `assert_not_audited`), `install_test_platform`, `memory_mail`, `reset_all`. Covered because a host's test suite depends on it as much as its production code does. |
-| `jasil.admin` | `get_jobs_summary`, `get_event_log_summary`, `get_workers_summary`, `get_job`, `get_event_jobs`, `get_worker_attempts`, `replay_dead_letter_job` (including its `db` contract: given the caller's session, it joins that transaction and never commits it), and the response schemas re-exported alongside them. |
+| `jasil.admin` | `get_jobs_summary`, `get_event_log_summary`, `get_workers_summary`, `get_worker`, `get_job`, `get_event_jobs`, `get_worker_attempts`, `list_jobs`, `list_events`, `list_attempts`, `replay_dead_letter_job` and `replay_dead_letter_jobs` (including their `db` contract: given the caller's session, they join that transaction and never commit it), and the filter and response schemas re-exported alongside them. A cursor is opaque: its contents may change in any release. |
 | `jasil.publisher` | `publish`, `publish_committing`, `publish_many_committing`, `publish_on_commit`, `publish_many_on_commit`. |
 | `jasil.subscribers` | `best_effort`. |
 | `jasil.deps` | `get_platform`, `get_state`, `get_storage`, `get_events`, `get_lock`, `get_clock`, `get_mail`, `get_realtime`, `get_geocoding`, and the order they resolve a platform in. |
 | `jasil.jobs.service` | `start_job_worker`, `run_job_worker`, `stop_job_worker`, `schedule_job_maintenance`, `build_runner`. |
-| `jasil.retention` | `prune_expired_records`, `schedule_retention_maintenance`. |
+| `jasil.retention` | `prune_expired_records`, `schedule_retention_maintenance`, `configure_retention_source`, `RecordRetention`. |
 | `jasil.local_pool` | `BoundedPool` (its constructor, `name`, `has_capacity`, `require_capacity`, `submit`, `submit_waiting`, `submit_if_running`, `shutdown`, the bound counting running and queued jobs together, the submitter's context with `prepare_context` applied, and an escaped exception logged rather than raised) and `PoolFullError`. |
 | `jasil.audit` | Every name in its `__all__` except `reset`: the catalog (`AuditAction`, `AuditCatalog`, `Category`, `Severity`, `Outcome`, `get_catalog`, the built-in actions and their details models), the context (`AuditContext`, `ActorType`, `Source`, `set_context`, `get_context`, `audit_context`, `configure_provider`, `reset_context`), the write paths (`stage`, `stage_many`, `record_detached`, `AuditRecord`, `get_audit_health`, `ensure_instance_id`), the query surface (`list_entries`, `get_entry`, `summary`, `list_catalog`, `verify_checkpoints` and the schemas they return), maintenance (`ensure_partitions`, `run_audit_maintenance`, `schedule_audit_maintenance`, `sync_catalog`, `configure_retention_source`, `AuditRetention`) and the SQL helpers (`grants_sql`, `retention_floor_sql`). The underscore modules (`jasil.audit._postgres`) are private. A host's architecture test should treat `jasil.audit` as public surface. |
 | `jasil.jobs` | `lease_lost`, `DeferJob`, `ContinueJob`. |
@@ -183,7 +183,7 @@ Functions in `jasil.jobs.crud` and `jasil.event_log.crud`. They are importable
 once `jasil.orm.map_models` has run (see
 [Configuration](configuration.md#host-integration)), but they exist to serve the layers
 above and their signatures follow those needs.
-Use `jasil.admin` for the dashboard aggregates and dead-letter replay.
+Use `jasil.admin` for the dashboard aggregates, the listings and dead-letter replay.
 
 ### The capability report
 

@@ -614,6 +614,48 @@ with session_factory() as db:
     db.commit()
 ```
 
+### Replaying many dead letters
+
+`replay_dead_letter_jobs` replays every dead letter that matches a `JobFilters`, the same filters
+[`list_jobs`](observability.md#listing-jobs-events-and-attempts) takes, so an operator can look at a selection and then
+replay it. Set `from_ts` and `to_ts`: they default to the last 24 hours by `created_at`, which misses older dead
+letters and moves between the two calls.
+
+It replays the oldest first, at most `limit` jobs per call (100 by default, 500 at most), so repeat the call for more.
+Only jobs in `dead_letter` are touched, and `statuses` may only be left unset or set to `["dead_letter"]`. Each job is
+reset exactly as a single replay resets it.
+
+As with one job, pass your session as `db` to audit the replay. One audit row then records the whole batch, in the
+transaction that makes it durable:
+
+```python
+import jasil.admin as jasil_admin
+import jasil.audit as jasil_audit
+
+filters = jasil_admin.JobFilters(subscriber_ids=["invoice.render"], from_ts=from_ts, to_ts=to_ts)
+
+with session_factory() as db:
+    result = jasil_admin.replay_dead_letter_jobs(filters, limit=500, db=db, now=clock.now())
+    if result.replayed:
+        jasil_audit.stage(
+            db,
+            JOBS_REPLAY,  # an action your application registered
+            target_type="processing_job",
+            details=JobsReplayDetails(subscriber_ids=filters.subscriber_ids, replayed=result.replayed),
+        )
+    db.commit()
+```
+
+`replayed` is the number of jobs this call requeued. Two calls at once never requeue or count a job twice; when they
+select the same jobs, one of them counts fewer, possibly 0, although more dead letters match.
+
+!!! note "MariaDB 11.8 and newer can refuse the write"
+    When another transaction changes a selected job first, the server refuses the write with error 1020 and rolls the
+    whole transaction back. On its own session the replay starts over once. With `db` it does not, because your own
+    work was rolled back too: the `sqlalchemy.exc.OperationalError` reaches you, and you repeat the whole transaction.
+
+### Inspecting jobs and workers
+
 `jasil_admin.get_jobs_summary()` gives counts by status and queue, recent
 throughput, backlog age, handler durations, and the dead-letter list (each with
 the worker that ran its last attempt) for an operations dashboard.
@@ -629,7 +671,7 @@ the next call. See [Observability](observability.md#worker-registry).
     before `map_models` has run) and every function commits the session it is
     given. `jasil.admin` is importable from anywhere and its reads take no
     session, so an admin route cannot accidentally hand JASIL its own open
-    transaction; the replay takes one only to leave its write uncommitted in it.
+    transaction; the replays take one only to leave their write uncommitted in it.
 
 ## Sending mail
 

@@ -63,7 +63,8 @@ durable jobs are switched on.
 `jasil.admin.get_event_log_summary()` gives counts by type and status,
 recent failures, and throughput over a window. It is the counterpart of
 `jasil.admin.get_jobs_summary()`, and like it takes no session — see
-[durable jobs](durable-jobs.md#dead-letters).
+[durable jobs](durable-jobs.md#dead-letters). To list or filter single events, see
+[Listing jobs, events and attempts](#listing-jobs-events-and-attempts).
 
 ## Worker registry
 
@@ -93,7 +94,11 @@ import jasil.admin as jasil_admin
 workers = jasil_admin.get_workers_summary(limit=100)
 next_page = jasil_admin.get_workers_summary(limit=100, cursor=workers.next_cursor)
 queues = jasil_admin.get_jobs_summary().by_queue
+worker = jasil_admin.get_worker(instance_id)  # one worker, or None when it is unknown
 ```
+
+`get_worker` returns exactly what `get_workers_summary` lists for that worker, with the same defaults, and skips
+the fleet totals.
 
 Queue counts use the requested summary window. Backlog age considers every
 currently pending or claimed job, so a queue with only older unfinished work
@@ -195,6 +200,53 @@ from before the switch.
 anywhere, so a host maps them into its own metrics system (for example
 `superseded` and `claimed_by_stale_workers` as alerts) from a scheduled job or a
 metrics route.
+
+## Listing jobs, events and attempts
+
+The summaries count; three listings return the rows behind the counts, newest first:
+
+| Function | Filters | Time column |
+|---|---|---|
+| `list_jobs` | `statuses`, `subscriber_ids`, `queues`, `event_types` | `created_at` |
+| `list_events` | `statuses`, `event_types`, `request_id` | `created_at` |
+| `list_attempts` | `outcomes`, `subscriber_ids`, `queues`, `event_types`, `worker_id` | `claimed_at` |
+
+```python
+from datetime import timedelta
+
+import jasil.admin as jasil_admin
+
+# Every event one request published, over the last week.
+events = jasil_admin.list_events(
+    jasil_admin.EventFilters(request_id=request_id, from_ts=now - timedelta(days=7), to_ts=now)
+)
+
+# Jobs that failed at least once, including those a retry then completed.
+filters = jasil_admin.AttemptFilters(outcomes=["failed"], from_ts=now - timedelta(days=1), to_ts=now)
+page = jasil_admin.list_attempts(filters)
+while page.next_cursor is not None:
+    page = jasil_admin.list_attempts(filters, cursor=page.next_cursor)
+```
+
+All three work the same way:
+
+- **Every filter narrows.** `None` is no filter, an empty list matches nothing, and an unknown filter name is refused.
+- **The time range is always bounded.** `from_ts` and `to_ts` are inclusive. `to_ts` defaults to now and `from_ts` to
+  24 hours before `to_ts`, so set them to look further back, a `request_id` search included. A range longer than
+  366 days raises `ValueError`.
+- **Pages are 100 rows by default and 500 at most.** Pass `next_cursor` back with the same filters; it is `None` after
+  the last page. A row never moves between pages, because its time column never changes after the insert. The
+  *default* range does move with the clock, so set both ends to walk one fixed selection. There is no total count.
+- **Payloads are not returned**, nor read from the database. Error messages and `event_metadata` are, so protect the
+  listings as you do the summaries (see [the admin surface](security/integration-checklist.md#the-admin-surface)).
+
+A durable event's final status in `list_events` is `queued`; its outcome is in `get_event_jobs(event_id)`.
+An open attempt has no outcome, so `list_attempts` returns it only when `outcomes` is not set. An attempt stays listed
+after its job is pruned, until retention removes it too, and `attempts_recorded` is `False` when this process does not
+record attempts.
+
+To replay the dead letters a `JobFilters` selects, see
+[Replaying many dead letters](durable-jobs.md#replaying-many-dead-letters).
 
 ## Migrations
 
@@ -410,6 +462,34 @@ separate calls because retention also prunes the `jasil_event_log`, so it applie
 deployment that never enabled durable jobs.
 
 The two windows are independent, and `<= 0` disables either.
+
+### Changing retention at run time
+
+The settings are fixed at startup. A host that lets an administrator change retention while the system runs installs a
+source that supplies both windows instead:
+
+```python
+import jasil.retention as jasil_retention
+
+
+def current_retention() -> jasil_retention.RecordRetention:
+    return jasil_retention.RecordRetention(event_log_days=load_event_log_days(), jobs_days=load_jobs_days())
+
+
+jasil_retention.configure_retention_source(current_retention)  # None reads the settings again
+```
+
+`load_event_log_days` and `load_jobs_days` stand for the host's own lookups. While a source is installed,
+`event_log.retention_days` and `jobs.retention_days` are ignored. `prune_expired_records` calls the source once per
+run, under the prune lock (a replica that does not hold the lock never calls it), and uses that one value for the whole
+run, so a change applies from the next run. Install it in every process that prunes. Keep it cheap; it may raise.
+
+`<= 0` disables that window and a value above 36500 is refused, as in the settings. When the source raises or returns a
+refused value, nothing is deleted: the run never falls back to the settings, which may be shorter than what the
+administrator chose. `prune_expired_records` raises; the scheduled pass logs the failure and tries again on its next
+run.
+
+The audit trail has its own source, [`jasil.audit.configure_retention_source`](audit.md#retention).
 
 ### What is deleted, and what never is
 
