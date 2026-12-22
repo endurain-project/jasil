@@ -145,13 +145,16 @@ through.
 ## The admin surface
 
 - [ ] Put authentication and authorization in front of every `jasil.admin` route.
-      It exposes operational data and `replay_dead_letter_job` changes state.
+      It exposes operational data, and `replay_dead_letter_job` and `replay_dead_letter_jobs` change state.
       JASIL has no notion of who is calling.
 - [ ] Audit a replay in its own transaction: pass the session you `stage()` the
       audit row on as `replay_dead_letter_job(job_id, db=db)`, so the replay and
-      its row commit or roll back together.
-- [ ] Do not reflect the summaries to end users. `recent_failures` carries error
-      messages and `event_metadata`.
+      its row commit or roll back together. Audit a bulk replay the same way, with
+      `replay_dead_letter_jobs(filters, db=db)` and one row that records the filters
+      and the count.
+- [ ] Do not reflect the summaries or the listings to end users. `recent_failures`,
+      `list_jobs`, `list_events` and `list_attempts` carry error messages, and
+      `recent_failures` and `list_events` carry `event_metadata`.
 - [ ] Expose worker and queue summaries through host-owned authenticated routes.
       JASIL supplies typed reads, not FastAPI routes or UI.
 - [ ] Treat running/stale/stopped as operator telemetry. Decide alert and

@@ -27,14 +27,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, and_, func, insert, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import ColumnElement, CursorResult, and_, func, insert, or_, select, update
+from sqlalchemy.orm import Session, load_only
 
 import jasil._core.pruning as pruning
 import jasil.jobs.backoff as jobs_backoff
 import jasil.jobs.schema as jobs_schema
 from jasil._core.dialects import insert_ignoring_conflict, supports_skip_locked
-from jasil._core.limits import MAX_STORED_ERROR_LENGTH, fit_length
+from jasil._core.limits import MAX_DASHBOARD_LIST_LIMIT, MAX_STORED_ERROR_LENGTH, check_limit, fit_length
+from jasil._core.listing import MAX_ADMIN_WINDOW, fetch_page, match_any, time_range
 from jasil._core.sessions import commit_or_flush
 from jasil._core.timestamps import age_seconds, as_utc
 from jasil.events import Event
@@ -1276,6 +1277,75 @@ def _attempt_fields(stats: Any, record_attempts: bool) -> dict[str, Any]:
     }
 
 
+def _matching_jobs(filters: jobs_schema.JobFilters, *, now: datetime) -> list[ColumnElement[bool]]:
+    """The conditions selecting the jobs ``filters`` describes, for the listing and the bulk replay alike."""
+    from_ts, to_ts = time_range(filters.from_ts, filters.to_ts, now=now, maximum=MAX_ADMIN_WINDOW)
+    return [
+        ProcessingJob.created_at >= from_ts,
+        ProcessingJob.created_at <= to_ts,
+        *match_any(
+            (ProcessingJob.status, filters.statuses),
+            (ProcessingJob.subscriber_id, filters.subscriber_ids),
+            (ProcessingJob.queue, filters.queues),
+            (ProcessingJob.event_type, filters.event_types),
+        ),
+    ]
+
+
+def list_jobs(
+    filters: jobs_schema.JobFilters, *, now: datetime, db: Session, cursor: str | None, limit: int
+) -> jobs_schema.JobPage:
+    """
+    Return one page of jobs, newest first.
+
+    Args:
+        filters: What to match.
+        now: The current instant, the end of the default time range.
+        db: Active database session.
+        cursor: The previous page's ``next_cursor``, or ``None`` for the first page.
+        limit: Rows per page.
+
+    Returns:
+        The page. The payload column is not selected.
+    """
+    check_limit(limit, maximum=MAX_DASHBOARD_LIST_LIMIT, name="limit")
+    columns = [getattr(ProcessingJob, name) for name in jobs_schema.JobInfo.model_fields]
+    rows, next_cursor = fetch_page(
+        select(ProcessingJob).options(load_only(*columns, raiseload=True)).where(*_matching_jobs(filters, now=now)),
+        ProcessingJob.created_at,
+        ProcessingJob.id,
+        db=db,
+        cursor=cursor,
+        limit=limit,
+        name="jobs",
+    )
+    return jobs_schema.JobPage(jobs=[jobs_schema.JobInfo.model_validate(row) for row in rows], next_cursor=next_cursor)
+
+
+def _replayed(now: datetime) -> dict[str, Any]:
+    """The column values that turn a dead letter back into a job that has never run."""
+    return {
+        "status": STATUS_PENDING,
+        "attempts": 0,
+        "deferrals": 0,
+        "continuations": 0,
+        "budget_offset": 0,
+        "outage_deferrals": 0,
+        "outage_since": None,
+        "available_at": now,
+        "updated_at": now,
+        "last_error": None,
+        "locked_by": None,
+        "locked_at": None,
+        "lease_expires_at": None,
+        "completed_at": None,
+        "dead_letter_notified_at": None,
+        "dead_letter_notify_after": None,
+        "dead_letter_attempts": 0,
+        "dead_letter_callback_error": None,
+    }
+
+
 def replay_dead_letter_job(
     job_id: str, *, now: datetime, db: Session, commit: bool = True
 ) -> jobs_schema.JobReplayResult:
@@ -1301,30 +1371,7 @@ def replay_dead_letter_job(
         and event type.
     """
     dead_lettered = (ProcessingJob.id == job_id, ProcessingJob.status == STATUS_DEAD_LETTER)
-    requeue = (
-        update(ProcessingJob)
-        .where(*dead_lettered)
-        .values(
-            status=STATUS_PENDING,
-            attempts=0,
-            deferrals=0,
-            continuations=0,
-            budget_offset=0,
-            outage_deferrals=0,
-            outage_since=None,
-            available_at=now,
-            updated_at=now,
-            last_error=None,
-            locked_by=None,
-            locked_at=None,
-            lease_expires_at=None,
-            completed_at=None,
-            dead_letter_notified_at=None,
-            dead_letter_notify_after=None,
-            dead_letter_attempts=0,
-            dead_letter_callback_error=None,
-        )
-    )
+    requeue = update(ProcessingJob).where(*dead_lettered).values(**_replayed(now))
     columns = (ProcessingJob.subscriber_id, ProcessingJob.event_type)
     if db.get_bind(ProcessingJob).dialect.update_returning:
         row = db.execute(requeue.returning(*columns)).first()
@@ -1336,6 +1383,65 @@ def replay_dead_letter_job(
     if row is None:
         return jobs_schema.JobReplayResult(replayed=False)
     return jobs_schema.JobReplayResult(replayed=True, subscriber_id=row.subscriber_id, event_type=row.event_type)
+
+
+def _same_dead_letter(job_id: str, dead_at: datetime | None) -> ColumnElement[bool]:
+    """Match the job while it is still the dead letter it became at ``dead_at`` (its ``completed_at``).
+
+    The status alone is not enough: a job replayed and dead-lettered again is a new dead letter.
+    """
+    return and_(
+        ProcessingJob.id == job_id,
+        ProcessingJob.status == STATUS_DEAD_LETTER,
+        ProcessingJob.completed_at.is_(None) if dead_at is None else ProcessingJob.completed_at == dead_at,
+    )
+
+
+def replay_dead_letter_jobs(
+    filters: jobs_schema.JobFilters, *, now: datetime, db: Session, limit: int, commit: bool = True
+) -> jobs_schema.JobsReplayResult:
+    """
+    Requeue the oldest dead letters matching ``filters``, as :func:`replay_dead_letter_job` requeues one.
+
+    The jobs are selected without locking them. A locking read would hold every row MySQL and MariaDB scan to
+    find them, jobs that do not match included, until the transaction ends, which with ``commit=False`` is the
+    caller's to decide. The ``UPDATE`` therefore asserts that each is still the dead letter selected: a job
+    another transaction requeued in between, even one that has failed again since, is neither changed nor counted.
+
+    Args:
+        filters: Which dead letters; ``statuses`` may only be omitted or ``["dead_letter"]``.
+        now: Current instant: the new availability time, and the end of the default time range.
+        db: Active database session.
+        limit: Most jobs to requeue.
+        commit: True to commit; False to flush only, so the replay commits or
+            rolls back with the caller's transaction.
+
+    Returns:
+        How many jobs were requeued.
+    """
+    check_limit(limit, maximum=MAX_DASHBOARD_LIST_LIMIT, name="limit")
+    if filters.statuses is not None and filters.statuses != [STATUS_DEAD_LETTER]:
+        raise ValueError(f"only {STATUS_DEAD_LETTER} jobs can be replayed; leave statuses unset")
+    selected = db.execute(
+        select(ProcessingJob.id, ProcessingJob.completed_at)
+        .where(*_matching_jobs(filters, now=now), ProcessingJob.status == STATUS_DEAD_LETTER)
+        .order_by(ProcessingJob.created_at, ProcessingJob.id)
+        .limit(limit)
+    ).all()
+    replayed = 0
+    if selected:
+        requeue = (
+            update(ProcessingJob)
+            .where(
+                # Implied by the condition below; it lets the database find the rows by primary key.
+                ProcessingJob.id.in_([row.id for row in selected]),
+                or_(*(_same_dead_letter(row.id, row.completed_at) for row in selected)),
+            )
+            .values(**_replayed(now))
+        )
+        replayed = cast(CursorResult[Any], db.execute(requeue)).rowcount
+    commit_or_flush(db, commit)
+    return jobs_schema.JobsReplayResult(replayed=replayed)
 
 
 @dataclass(frozen=True)
@@ -1526,19 +1632,14 @@ def release_dead_letter_claim(claim: DeadLetterJob, *, db: Session) -> bool:
 
 def _update_dead_letter(claim: DeadLetterJob, *, db: Session, **values: Any) -> bool:
     """Write to a dead letter only while ``claim`` is still the live claim of the same dead letter."""
-    same_dead_letter = (
-        ProcessingJob.completed_at.is_(None) if claim.dead_at is None else ProcessingJob.completed_at == claim.dead_at
-    )
     updated = cast(
         CursorResult[Any],
         db.execute(
             update(ProcessingJob)
             .where(
-                ProcessingJob.id == claim.id,
-                ProcessingJob.status == STATUS_DEAD_LETTER,
+                _same_dead_letter(claim.id, claim.dead_at),
                 ProcessingJob.dead_letter_notified_at.is_(None),
                 ProcessingJob.dead_letter_attempts == claim.delivery_attempt,
-                same_dead_letter,
             )
             .values(**values)
         ),

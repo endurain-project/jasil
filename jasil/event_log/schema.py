@@ -82,6 +82,81 @@ class EventLogFailure(BaseModel):
     completed_at: datetime | None
 
 
+class EventInfo(BaseModel):
+    """
+    One event's row in the event log, without its payload.
+
+    Attributes:
+        id: The event_id.
+        event_type: The domain-event channel.
+        event_source: Where the event originated.
+        status: ``published``, ``queued``, ``processing``, ``completed``, ``failed`` or ``dead_letter``.
+            ``queued`` is the final status of a durable event: its outcome is the state of its jobs
+            (:func:`jasil.admin.get_event_jobs`).
+        handler_name: The subscriber(s) that processed the event.
+        worker_id: The process/consumer that handled the event.
+        error_message: The failure reason.
+        retry_count: Processing attempts so far.
+        processing_time_ms: Handler execution time in milliseconds.
+        event_metadata: Correlation context (request_id, plus any host-defined keys).
+        created_at: When the event was published.
+        processed_at: When a consumer picked the event up.
+        completed_at: When processing finished.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    event_type: str
+    event_source: str
+    status: str
+    handler_name: str | None
+    worker_id: str | None
+    error_message: str | None
+    retry_count: int
+    processing_time_ms: int | None
+    event_metadata: dict[str, Any] | None
+    created_at: datetime
+    processed_at: datetime | None
+    completed_at: datetime | None
+
+
+class EventFilters(BaseModel):
+    """
+    The filters :func:`jasil.admin.list_events` accepts. Every one narrows; none is required.
+
+    ``None`` is no filter and an empty list matches nothing. An unknown field is refused.
+
+    Attributes:
+        statuses: Match any of these statuses (see :class:`EventInfo`).
+        event_types: Match any of these event channels.
+        request_id: Match the events published under this request id.
+        from_ts: Earliest ``created_at``, inclusive; 24 hours before ``to_ts`` when omitted.
+        to_ts: Latest ``created_at``, inclusive; now when omitted.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    statuses: list[str] | None = None
+    event_types: list[str] | None = None
+    request_id: str | None = None
+    from_ts: datetime | None = None
+    to_ts: datetime | None = None
+
+
+class EventPage(BaseModel):
+    """
+    One page of events, newest first.
+
+    Attributes:
+        events: The events.
+        next_cursor: Passed back to read the next page; ``None`` after the last.
+    """
+
+    events: list[EventInfo]
+    next_cursor: str | None = None
+
+
 class EventLogSummary(BaseModel):
     """
     The full admin-dashboard payload, aggregated from event_log.

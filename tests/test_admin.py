@@ -10,10 +10,14 @@ leaves its write in the caller's transaction.
 import base64
 import inspect
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event as sqlalchemy_event
+from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
 
 import jasil.admin as jasil_admin
 import jasil.audit as jasil_audit
@@ -25,7 +29,7 @@ import jasil.settings as settings
 import jasil.testing as jasil_testing
 from jasil.audit.models import AuditLog
 from jasil.events import new_event
-from jasil.jobs.models import JobWorker, ProcessingJob
+from jasil.jobs.models import JobAttempt, JobWorker, ProcessingJob
 
 SUBSCRIBER = "invoice.render"
 
@@ -239,6 +243,96 @@ class TestWorkersSummary:
             jasil_admin.get_workers_summary(cursor=cursor)
 
 
+class TestGetWorker:
+    """One worker reads exactly as the summary lists it."""
+
+    @pytest.fixture(autouse=True)
+    def clock(self, tmp_path, session_factory):
+        clock = jasil_testing.FixedClock()
+        jasil_testing.install_test_platform(tmp_path, clock=clock)
+        return clock
+
+    @pytest.fixture
+    def workers(self, db, clock):
+        now = clock.now()
+        for name, beat_age, stopped in (("running", 5, False), ("stale", 3600, False), ("stopped", 3600, True)):
+            at = now - timedelta(seconds=beat_age)
+            db.add(
+                JobWorker(
+                    instance_id=name,
+                    started_at=now - timedelta(hours=3),
+                    last_heartbeat_at=at,
+                    stopped_at=at if stopped else None,
+                    queues=["mail"],
+                    role="mailer",
+                    label=f"{name}-1",
+                    worker_metadata={"zone": "a"},
+                )
+            )
+            for index, (outcome, hours_ago) in enumerate((("completed", 1), ("failed", 2), ("completed", 30))):
+                finished_at = now - timedelta(hours=hours_ago)
+                db.add(
+                    JobAttempt(
+                        id=f"{name}-{index}",
+                        job_id=f"job-{name}-{index}",
+                        event_id="event-1",
+                        event_type="order.created",
+                        subscriber_id=SUBSCRIBER,
+                        queue="mail",
+                        attempt=1,
+                        worker_id=name,
+                        claimed_at=finished_at,
+                        finished_at=finished_at,
+                        outcome=outcome,
+                    )
+                )
+            event = new_event("order.created", {}, source="test", now=now)
+            jobs_crud.insert_job(event, SUBSCRIBER, max_attempts=1, now=now, db=db)
+            jobs_crud.claim_jobs(worker_id=name, limit=1, lease_seconds=60, now=now, db=db, record_attempts=False)
+        db.commit()
+
+    @pytest.mark.parametrize("name", ["running", "stale", "stopped"])
+    @pytest.mark.parametrize("arguments", [{}, {"hours": 48}, {"stale_after_seconds": 1}])
+    def test_it_equals_the_workers_entry_in_the_summary(self, workers, name, arguments):
+        listed = {worker.instance_id: worker for worker in jasil_admin.get_workers_summary(**arguments).workers}
+
+        assert jasil_admin.get_worker(name, **arguments) == listed[name]
+
+    def test_it_reports_the_status_claims_and_windowed_counts(self, workers):
+        found = {name: jasil_admin.get_worker(name) for name in ("running", "stale", "stopped")}
+
+        assert {name: worker.status for name, worker in found.items()} == {
+            "running": "running",
+            "stale": "stale",
+            "stopped": "stopped",
+        }
+        assert {(worker.active_claimed_jobs, worker.completed, worker.failed) for worker in found.values()} == {
+            (1, 1, 1)
+        }
+
+    def test_an_unknown_worker_is_none(self, workers):
+        assert jasil_admin.get_worker("nope") is None
+
+    def test_the_counts_are_none_when_attempts_are_not_recorded(self, workers, tmp_path, clock):
+        jasil_testing.install_test_platform(
+            tmp_path, clock=clock, settings=settings.JasilSettings(jobs=settings.JobSettings(record_attempts=False))
+        )
+
+        worker = jasil_admin.get_worker("running")
+
+        assert (worker.completed, worker.failed, worker.last_finished_at) == (None, None, None)
+
+    @pytest.mark.parametrize("stale_after_seconds", [0, -1, float("nan"), float("inf")])
+    def test_an_unusable_stale_threshold_is_refused(self, stale_after_seconds):
+        with pytest.raises(ValueError, match="stale_after_seconds"):
+            jasil_admin.get_worker("nope", stale_after_seconds=stale_after_seconds)
+
+    @pytest.mark.parametrize("hours", [0, 8785])
+    def test_a_window_out_of_range_is_refused(self, hours):
+        with pytest.raises(ValueError, match="hours"):
+            jasil_admin.get_worker("nope", hours=hours)
+
+
 class TestTheWindowEndsAtThePlatformClock:
     """A platform clock two days ahead puts what was written just now outside a one-day window."""
 
@@ -395,6 +489,279 @@ class TestReplayInTheCallersSession:
         assert jasil_admin.replay_dead_letter_job(job_id, db=db, now=self.T0).replayed is True
 
 
+class TestBulkReplay:
+    T0 = datetime(2026, 3, 1, 12, tzinfo=UTC)
+    DEAD = jasil_admin.JobFilters()
+
+    @pytest.fixture(autouse=True)
+    def clock(self, tmp_path, session_factory):
+        clock = jasil_testing.FixedClock(moment=self.T0)
+        jasil_testing.install_test_platform(tmp_path, clock=clock)
+        return clock
+
+    def _job(self, db, job_id, *, minutes_ago=1, status=jobs_crud.STATUS_DEAD_LETTER, **overrides) -> None:
+        at = self.T0 - timedelta(minutes=minutes_ago)
+        values = {
+            "id": job_id,
+            "event_id": job_id,
+            "event_type": "order.created",
+            "subscriber_id": SUBSCRIBER,
+            "queue": "default",
+            "source": "test",
+            "payload": {},
+            "status": status,
+            "attempts": 3,
+            "max_attempts": 3,
+            "available_at": at,
+            "created_at": at,
+            "updated_at": at,
+        }
+        db.add(ProcessingJob(**values | overrides))
+        db.commit()
+
+    def _pending(self, session_factory) -> set[str]:
+        with session_factory() as other:
+            return set(other.scalars(select(ProcessingJob.id).where(ProcessingJob.status == jobs_crud.STATUS_PENDING)))
+
+    @pytest.mark.parametrize(
+        ("filters", "expected"),
+        [
+            ({}, {"a", "b", "c"}),
+            ({"statuses": ["dead_letter"]}, {"a", "b", "c"}),
+            ({"subscriber_ids": ["mail"]}, {"b"}),
+            ({"queues": ["bulk"]}, {"b", "c"}),
+            ({"event_types": ["user.created"]}, {"c"}),
+            ({"queues": ["bulk"], "event_types": ["order.created"]}, {"b"}),
+            ({"queues": []}, set()),
+            ({"from_ts": T0 - timedelta(minutes=2), "to_ts": T0 - timedelta(minutes=2)}, {"b"}),
+            ({"from_ts": T0 - timedelta(days=3)}, {"a", "b", "c", "old"}),
+        ],
+    )
+    def test_it_requeues_what_the_listing_shows_and_nothing_else(self, db, session_factory, filters, expected):
+        self._job(db, "a", minutes_ago=3)
+        self._job(db, "b", minutes_ago=2, subscriber_id="mail", queue="bulk")
+        self._job(db, "c", minutes_ago=1, event_type="user.created", queue="bulk")
+        self._job(db, "old", minutes_ago=2 * 24 * 60)
+        listed = {job.id for job in jasil_admin.list_jobs(jasil_admin.JobFilters(**filters)).jobs}
+
+        result = jasil_admin.replay_dead_letter_jobs(jasil_admin.JobFilters(**filters))
+
+        assert listed == expected
+        assert self._pending(session_factory) == expected
+        assert result.replayed == len(expected)
+
+    def test_jobs_in_any_other_status_are_untouched(self, db, session_factory):
+        for status in ("pending", "claimed", "completed"):
+            self._job(db, status, status=status)
+
+        assert jasil_admin.replay_dead_letter_jobs(self.DEAD).replayed == 0
+
+        with session_factory() as other:
+            rows = other.execute(select(ProcessingJob.id, ProcessingJob.status, ProcessingJob.attempts)).all()
+        assert {tuple(row) for row in rows} == {(status, status, 3) for status in ("pending", "claimed", "completed")}
+
+    def test_it_takes_the_oldest_first_up_to_the_limit(self, db, session_factory):
+        for minutes in (1, 4, 2, 3):
+            self._job(db, f"m{minutes}", minutes_ago=minutes)
+
+        assert jasil_admin.replay_dead_letter_jobs(self.DEAD, limit=3).replayed == 3
+        assert self._pending(session_factory) == {"m4", "m3", "m2"}
+        assert jasil_admin.replay_dead_letter_jobs(self.DEAD, limit=3).replayed == 1
+        assert jasil_admin.replay_dead_letter_jobs(self.DEAD, limit=3).replayed == 0
+
+    @pytest.mark.parametrize("statuses", [[], ["pending"], ["dead_letter", "pending"], ["completed"]])
+    def test_any_other_status_is_refused(self, db, session_factory, statuses):
+        self._job(db, "a")
+
+        with pytest.raises(ValueError, match="dead_letter"):
+            jasil_admin.replay_dead_letter_jobs(jasil_admin.JobFilters(statuses=statuses))
+
+        assert self._pending(session_factory) == set()
+
+    @pytest.mark.parametrize("limit", [0, 501, True])
+    def test_a_limit_out_of_range_is_refused(self, limit):
+        with pytest.raises(ValueError, match="limit"):
+            jasil_admin.replay_dead_letter_jobs(self.DEAD, limit=limit)
+
+    def test_the_filters_are_required(self):
+        with pytest.raises(TypeError):
+            jasil_admin.replay_dead_letter_jobs()
+
+    def test_every_column_ends_as_a_single_replay_leaves_it(self, db, session_factory):
+        used = {
+            "deferrals": 1,
+            "continuations": 1,
+            "budget_offset": 1,
+            "outage_deferrals": 1,
+            "outage_since": self.T0,
+            "last_error": "boom",
+            "locked_by": "w",
+            "locked_at": self.T0,
+            "lease_expires_at": self.T0,
+            "completed_at": self.T0,
+            "dead_letter_notified_at": self.T0,
+            "dead_letter_notify_after": self.T0,
+            "dead_letter_attempts": 2,
+            "dead_letter_callback_error": "boom",
+        }
+        self._job(db, "single", **used)
+        jasil_admin.replay_dead_letter_job("single")
+        self._job(db, "bulk", **used)
+
+        assert jasil_admin.replay_dead_letter_jobs(self.DEAD).replayed == 1
+
+        with session_factory() as other:
+            single, bulk = (
+                {
+                    column.key: getattr(other.get(ProcessingJob, name), column.key)
+                    for column in ProcessingJob.__table__.columns
+                    if column.key not in ("id", "event_id")
+                }
+                for name in ("single", "bulk")
+            )
+        assert bulk == single
+        assert (bulk["status"], bulk["attempts"], bulk["last_error"]) == ("pending", 0, None)
+
+    def test_with_a_session_a_rollback_undoes_every_replay(self, db, session_factory):
+        self._job(db, "a")
+        self._job(db, "b")
+
+        assert jasil_admin.replay_dead_letter_jobs(self.DEAD, db=db).replayed == 2
+
+        db.rollback()
+        assert self._pending(session_factory) == set()
+
+    def test_with_a_session_one_commit_keeps_the_replay_and_its_audit_row(self, audit_env, db, session_factory):
+        action = jasil_audit.get_catalog().register(
+            jasil_audit.AuditAction(
+                id="ops.jobs.replay",
+                category=jasil_audit.Category.ADMIN,
+                severity=jasil_audit.Severity.MEDIUM,
+                description_key="audit.ops.jobs.replay",
+                description_default="Dead-lettered jobs were replayed",
+            )
+        )
+        self._job(db, "a")
+        self._job(db, "b")
+
+        assert jasil_admin.replay_dead_letter_jobs(self.DEAD, db=db, now=self.T0).replayed == 2
+        jasil_audit.stage(db, action, target_type="processing_job")
+        db.commit()
+
+        assert self._pending(session_factory) == {"a", "b"}
+        with session_factory() as other:
+            assert other.scalars(select(AuditLog)).one().action_id == "ops.jobs.replay"
+
+    def test_now_sets_the_availability_and_the_default_range_without_a_platform(self, db):
+        self._job(db, "a")
+        platform_runtime.reset()
+
+        assert jasil_admin.replay_dead_letter_jobs(self.DEAD, db=db, now=self.T0 + timedelta(days=2)).replayed == 0
+        assert jasil_admin.replay_dead_letter_jobs(self.DEAD, db=db, now=self.T0).replayed == 1
+        assert db.get(ProcessingJob, "a").available_at.replace(tzinfo=UTC) == self.T0
+
+    @pytest.mark.parametrize("dead_at", [T0 - timedelta(minutes=1), None])
+    def test_a_job_dead_lettered_again_after_it_was_selected_is_left_alone(
+        self, db, db_engine, session_factory, dead_at
+    ):
+        """Another replay and another failure in between make it a new dead letter, which nobody selected."""
+        self._job(db, "again", completed_at=dead_at)
+        self._job(db, "same", completed_at=dead_at)
+        jobs = ProcessingJob.__table__
+        done = []
+
+        def fail_it_again_before_the_replay(connection, _cursor, statement, *_rest) -> None:
+            if statement.startswith("UPDATE") and not done:
+                done.append(True)
+                connection.execute(update(jobs).where(jobs.c.id == "again").values(completed_at=self.T0))
+
+        sqlalchemy_event.listen(db_engine, "before_cursor_execute", fail_it_again_before_the_replay)
+        try:
+            result = jasil_admin.replay_dead_letter_jobs(self.DEAD)
+        finally:
+            sqlalchemy_event.remove(db_engine, "before_cursor_execute", fail_it_again_before_the_replay)
+
+        assert done
+        assert result.replayed == 1
+        assert self._pending(session_factory) == {"same"}
+
+    def test_two_calls_at_once_count_each_job_once(self, db, db_engine, session_factory):
+        """Both select the same batch before either writes; the ``UPDATE`` decides who requeued each job."""
+        if db_engine.dialect.name == "sqlite":
+            pytest.skip("SQLite has a single writer; needs a real PostgreSQL, MySQL or MariaDB")
+        for index in range(8):
+            self._job(db, f"job-{index}", minutes_ago=index)
+        both_selected = threading.Barrier(2, timeout=30)
+        waited = threading.local()
+
+        def wait_before_the_first_update(_connection, _cursor, statement, *_rest) -> None:
+            if statement.startswith("UPDATE") and not hasattr(waited, "done"):
+                waited.done = True
+                both_selected.wait()
+
+        sqlalchemy_event.listen(db_engine, "before_cursor_execute", wait_before_the_first_update)
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                calls = [executor.submit(jasil_admin.replay_dead_letter_jobs, self.DEAD, limit=5) for _ in range(2)]
+                counts = [call.result(timeout=60).replayed for call in calls]
+        finally:
+            sqlalchemy_event.remove(db_engine, "before_cursor_execute", wait_before_the_first_update)
+
+        assert max(counts) == 5
+        assert sum(counts) == len(self._pending(session_factory))
+
+
+class TestBulkReplayWriteConflict:
+    """MariaDB 11.8+ refuses a write to a row changed since it was read, and rolls the transaction back."""
+
+    @pytest.fixture
+    def refuse(self, tmp_path, session_factory, monkeypatch):
+        """Make the first ``times`` replays fail with a MySQL server error, and count the attempts."""
+        jasil_testing.install_test_platform(tmp_path)
+        real = jobs_crud.replay_dead_letter_jobs
+        attempts = []
+
+        def install(times, *, code=1020):
+            def replay(*args, **kwargs):
+                attempts.append(kwargs["db"])
+                if len(attempts) <= times:
+                    raise OperationalError("UPDATE", {}, Exception(code, "refused"))
+                return real(*args, **kwargs)
+
+            monkeypatch.setattr(jobs_crud, "replay_dead_letter_jobs", replay)
+            return attempts
+
+        return install
+
+    def test_on_its_own_session_it_starts_over_once_on_a_new_one(self, refuse, db):
+        attempts = refuse(1)
+
+        assert jasil_admin.replay_dead_letter_jobs(jasil_admin.JobFilters()).replayed == 0
+        assert len(attempts) == 2
+        assert attempts[0] is not attempts[1]
+
+    def test_a_second_conflict_is_raised(self, refuse, db):
+        attempts = refuse(2)
+
+        with pytest.raises(OperationalError):
+            jasil_admin.replay_dead_letter_jobs(jasil_admin.JobFilters())
+        assert len(attempts) == 2
+
+    def test_any_other_database_error_is_raised_at_once(self, refuse, db):
+        attempts = refuse(1, code=1205)
+
+        with pytest.raises(OperationalError):
+            jasil_admin.replay_dead_letter_jobs(jasil_admin.JobFilters())
+        assert len(attempts) == 1
+
+    def test_in_the_callers_transaction_it_is_never_repeated(self, refuse, db):
+        attempts = refuse(1)
+
+        with pytest.raises(OperationalError):
+            jasil_admin.replay_dead_letter_jobs(jasil_admin.JobFilters(), db=db)
+        assert len(attempts) == 1
+
+
 class TestItOwnsItsSessions:
     """The reason this facade exists rather than a re-export of the CRUD modules.
 
@@ -402,8 +769,8 @@ class TestItOwnsItsSessions:
     takes a session and commits it. A host wiring an admin route would naturally
     pass the one its request already holds, and so have JASIL commit work it
     never meant to commit. No read accepts a session, so that mistake is not
-    available to make; the replay accepts one only to leave its write uncommitted
-    in it (:class:`TestReplayInTheCallersSession`).
+    available to make; the replays accept one only to leave their write uncommitted
+    in it (:class:`TestReplayInTheCallersSession`, :class:`TestBulkReplay`).
     """
 
     @pytest.mark.parametrize(
@@ -412,6 +779,7 @@ class TestItOwnsItsSessions:
             jasil_admin.get_jobs_summary,
             jasil_admin.get_event_log_summary,
             jasil_admin.get_workers_summary,
+            jasil_admin.get_worker,
         ],
     )
     def test_no_read_accepts_a_session(self, function):
@@ -433,14 +801,23 @@ class TestSchemasAreReExported:
     @pytest.mark.parametrize(
         "name",
         [
+            "AttemptFilters",
+            "AttemptPage",
             "DeadLetterJob",
+            "EventFilters",
+            "EventInfo",
             "EventLogFailure",
             "EventLogPending",
             "EventLogSummary",
+            "EventPage",
             "EventTypeStats",
+            "JobFilters",
+            "JobInfo",
+            "JobPage",
             "JobReplayResult",
             "JobQueueStats",
             "JobSubscriberStats",
+            "JobsReplayResult",
             "JobsSummary",
             "WorkerInfo",
             "WorkersSummary",

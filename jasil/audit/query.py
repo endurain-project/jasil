@@ -14,12 +14,12 @@ sessions.
 
 from datetime import datetime, timedelta
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.engine import ScalarResult
 from sqlalchemy.sql.elements import ColumnElement, SQLColumnExpression
 
 import jasil.orm as jasil_orm
-from jasil._core.cursors import decode_cursor, encode_cursor
+from jasil._core.listing import fetch_page, match_any, time_range
 from jasil._core.timestamps import as_utc
 from jasil.audit import service
 from jasil.audit.checkpoints import verify_checkpoints
@@ -34,7 +34,6 @@ from jasil.audit.schema import (
 
 __all__ = ["get_entry", "list_catalog", "list_entries", "summary", "verify_checkpoints"]
 
-DEFAULT_WINDOW = timedelta(hours=24)
 #: The longest time range one listing or summary may cover.
 MAX_WINDOW = timedelta(days=31)
 DEFAULT_PAGE_SIZE = 100
@@ -67,23 +66,19 @@ def list_entries(
     if not 1 <= limit <= MAX_PAGE_SIZE:
         raise ValueError(f"limit must be between 1 and {MAX_PAGE_SIZE}, not {limit}")
     filters = filters or AuditFilters()
-    to_ts = as_utc(filters.to_ts) if filters.to_ts is not None else service.now()
-    from_ts = as_utc(filters.from_ts) if filters.from_ts is not None else to_ts - DEFAULT_WINDOW
-    if from_ts > to_ts:
-        raise ValueError(f"from_ts ({from_ts.isoformat()}) is after to_ts ({to_ts.isoformat()})")
-    if to_ts - from_ts > MAX_WINDOW:
-        raise ValueError(f"the time range may cover at most {MAX_WINDOW.days} days; page through longer ones")
+    from_ts, to_ts = time_range(filters.from_ts, filters.to_ts, now=service.now(), maximum=MAX_WINDOW)
 
-    conditions: list[ColumnElement[bool]] = [AuditLog.occurred_at >= from_ts, AuditLog.occurred_at <= to_ts]
-    for column, values in (
-        (AuditLog.action_id, filters.action_ids),
-        (AuditLog.category, filters.categories),
-        (AuditLog.severity, filters.severities),
-        (AuditLog.outcome, filters.outcomes),
-        (AuditLog.app_name, filters.app_names),
-    ):
-        if values is not None:
-            conditions.append(column.in_(values))
+    conditions: list[ColumnElement[bool]] = [
+        AuditLog.occurred_at >= from_ts,
+        AuditLog.occurred_at <= to_ts,
+        *match_any(
+            (AuditLog.action_id, filters.action_ids),
+            (AuditLog.category, filters.categories),
+            (AuditLog.severity, filters.severities),
+            (AuditLog.outcome, filters.outcomes),
+            (AuditLog.app_name, filters.app_names),
+        ),
+    ]
     for column, value in (
         (AuditLog.actor_id, filters.actor_id),
         (AuditLog.actor_type, filters.actor_type),
@@ -97,23 +92,17 @@ def list_entries(
     ):
         if value is not None:
             conditions.append(column == value)
-    if cursor is not None:
-        moment, identifier = decode_cursor(cursor, name="audit")
-        conditions.append(
-            or_(
-                AuditLog.occurred_at < moment,
-                and_(AuditLog.occurred_at == moment, AuditLog.id < identifier),
-            )
-        )
-
-    statement = (
-        select(AuditLog).where(*conditions).order_by(AuditLog.occurred_at.desc(), AuditLog.id.desc()).limit(limit + 1)
-    )
     with jasil_orm.get_sessionmaker()() as db:
-        rows: list[AuditLog] = list(db.scalars(statement))
-    entries = [AuditEntry.model_validate(row) for row in rows[:limit]]
-    next_cursor = encode_cursor(entries[-1].occurred_at, entries[-1].id) if len(rows) > limit else None
-    return AuditPage(entries=entries, next_cursor=next_cursor)
+        rows, next_cursor = fetch_page(
+            select(AuditLog).where(*conditions),
+            AuditLog.occurred_at,
+            AuditLog.id,
+            db=db,
+            cursor=cursor,
+            limit=limit,
+            name="audit",
+        )
+        return AuditPage(entries=[AuditEntry.model_validate(row) for row in rows], next_cursor=next_cursor)
 
 
 def get_entry(entry_id: str, occurred_at: datetime) -> AuditEntry | None:

@@ -17,9 +17,14 @@ In-flight and human-actionable rows are never touched: unrelayed outbox rows
 ``dead_letter`` jobs (kept for operator review). It runs single-runner across
 replicas via the platform ``LockProvider`` and is inert when both windows are
 ``<= 0`` (retention disabled — keep every row forever).
+
+The windows come from the settings, or, for a host that lets an administrator change them while the system runs,
+from the callable installed with :func:`configure_retention_source`.
 """
 
 import logging
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -44,23 +49,79 @@ _PRUNE_INTERVAL_HOURS = 24
 _PRUNE_JOB_ID = "jasil_retention_prune"
 
 
+@dataclass(frozen=True)
+class RecordRetention:
+    """The retention windows a runtime source returns, in days.
+
+    Attributes:
+        event_log_days: Replaces ``event_log.retention_days``; the same rules apply, so ``<= 0`` disables it.
+        jobs_days: Replaces ``jobs.retention_days``; the same rules apply, so ``<= 0`` disables it.
+    """
+
+    event_log_days: int
+    jobs_days: int
+
+
+_source: Callable[[], RecordRetention] | None = None
+
+
+def configure_retention_source(source: Callable[[], RecordRetention] | None) -> None:
+    """Install the callable that supplies both retention windows at run time.
+
+    It is called once per :func:`prune_expired_records` run, under the prune lock and outside any transaction, so a
+    replica that does not hold the lock never calls it. It may raise: that run then deletes nothing, and never falls
+    back to the settings, whose windows may be shorter than the ones the source would have returned. Making it cheap
+    is the host's job.
+
+    Args:
+        source: Returns the current windows; ``None`` reads ``event_log.retention_days`` and ``jobs.retention_days``
+            from the settings again.
+    """
+    global _source
+    _source = source
+
+
+def _retention_from(source: Callable[[], RecordRetention] | None) -> RecordRetention:
+    """Return the windows ``source`` supplies, or the settings' when there is none.
+
+    Raises:
+        ValueError: When the source returns a window the settings would refuse.
+        Exception: Whatever the source raises.
+    """
+    settings = get_settings()
+    if source is None:
+        return RecordRetention(event_log_days=settings.event_log.retention_days, jobs_days=settings.jobs.retention_days)
+    retention = source()
+    # Rebuilding the settings runs their validation, so a source cannot ask for what a setting could not.
+    replace(settings.event_log, retention_days=retention.event_log_days)
+    replace(settings.jobs, retention_days=retention.jobs_days)
+    return retention
+
+
+def _is_disabled(retention: RecordRetention) -> bool:
+    return retention.event_log_days <= 0 and retention.jobs_days <= 0
+
+
 def prune_expired_records() -> None:
     """Prune substrate bookkeeping rows older than their retention windows.
 
     Call it yourself, or register it with
     :func:`schedule_retention_maintenance`. Each window is applied
     independently: ``JasilSettings.event_log.retention_days`` gates the event_log
-    trail and ``JasilSettings.jobs.retention_days`` gates the durable-job tables.
+    trail and ``JasilSettings.jobs.retention_days`` gates the durable-job tables,
+    unless :func:`configure_retention_source` installed a source for both.
     No-ops when both are disabled (``<= 0``) or when another replica already
     holds the prune lock.
 
     Returns:
         None.
+
+    Raises:
+        ValueError: When the runtime source returns a window the settings would refuse; nothing is deleted.
+        Exception: Whatever the runtime source raises, with nothing deleted, or the first failure of a delete.
     """
-    settings = get_settings()
-    event_log_days = settings.event_log.retention_days
-    jobs_days = settings.jobs.retention_days
-    if event_log_days <= 0 and jobs_days <= 0:
+    source = _source  # read once, so one installed while this run starts is not called before the lock
+    if source is None and _is_disabled(_retention_from(source)):
         return
 
     platform = platform_runtime.get_active_platform()
@@ -68,7 +129,10 @@ def prune_expired_records() -> None:
         if not acquired:
             logger.debug("Retention prune: another replica holds the lock; skipping")
             return
-        _run_prune(platform.clock.now(), event_log_days, jobs_days)
+        retention = _retention_from(source)
+        if _is_disabled(retention):
+            return
+        _run_prune(platform.clock.now(), retention.event_log_days, retention.jobs_days)
 
 
 def _run_prune(now: datetime, event_log_days: int, jobs_days: int) -> None:

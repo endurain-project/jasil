@@ -20,7 +20,7 @@ The row's primary key is the event id, which a producer may reuse. A reused id k
 ``event_type`` that is not ``queued``, so a bus event never rewrites another event's row or a durable event's
 terminal ``queued`` row.
 
-The ``get_event_log_summary`` helper powers the admin dashboard. Every query here is
+The ``get_event_log_summary`` and ``list_events`` reads power the admin dashboard. Every query here is
 portable SQL so the same code runs on PostgreSQL, MySQL and SQLite.
 """
 
@@ -29,21 +29,24 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 
 from sqlalchemy import ColumnElement, func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 import jasil._core.pruning as pruning
 import jasil.event_log.schema as event_log_schema
-from jasil._core.dialects import insert_ignoring_conflict
+from jasil._core.dialects import insert_ignoring_conflict, json_string_equals
 from jasil._core.limits import (
+    MAX_DASHBOARD_LIST_LIMIT,
     MAX_HANDLER_NAME_LENGTH,
     MAX_STORED_ERROR_LENGTH,
     MAX_WORKER_ID_LENGTH,
+    check_limit,
     fit_length,
 )
+from jasil._core.listing import MAX_ADMIN_WINDOW, fetch_page, match_any, time_range
 from jasil._core.sessions import commit_or_flush
 from jasil._core.timestamps import age_seconds
 from jasil.event_log.models import EventLog
-from jasil.events import Event
+from jasil.events import META_REQUEST_ID, Event
 
 _STATUS_PUBLISHED = "published"
 _STATUS_QUEUED = "queued"
@@ -369,3 +372,43 @@ def delete_events_before(cutoff: datetime, *, db: Session, batch_size: int = pru
         The total number of rows deleted.
     """
     return pruning.bounded_delete(EventLog, EventLog.created_at < cutoff, db=db, batch_size=batch_size)
+
+
+def list_events(
+    filters: event_log_schema.EventFilters, *, now: datetime, db: Session, cursor: str | None, limit: int
+) -> event_log_schema.EventPage:
+    """
+    Return one page of events, newest first.
+
+    Args:
+        filters: What to match.
+        now: The current instant, the end of the default time range.
+        db: Active database session.
+        cursor: The previous page's ``next_cursor``, or ``None`` for the first page.
+        limit: Rows per page.
+
+    Returns:
+        The page. The payload column is not selected.
+    """
+    check_limit(limit, maximum=MAX_DASHBOARD_LIST_LIMIT, name="limit")
+    from_ts, to_ts = time_range(filters.from_ts, filters.to_ts, now=now, maximum=MAX_ADMIN_WINDOW)
+    columns = [getattr(EventLog, name) for name in event_log_schema.EventInfo.model_fields]
+    statement = (
+        select(EventLog)
+        .options(load_only(*columns, raiseload=True))
+        .where(
+            EventLog.created_at >= from_ts,
+            EventLog.created_at <= to_ts,
+            *match_any((EventLog.status, filters.statuses), (EventLog.event_type, filters.event_types)),
+        )
+    )
+    if filters.request_id is not None:
+        statement = statement.where(
+            json_string_equals(EventLog.event_metadata, META_REQUEST_ID, filters.request_id, bind=db.get_bind(EventLog))
+        )
+    rows, next_cursor = fetch_page(
+        statement, EventLog.created_at, EventLog.id, db=db, cursor=cursor, limit=limit, name="events"
+    )
+    return event_log_schema.EventPage(
+        events=[event_log_schema.EventInfo.model_validate(row) for row in rows], next_cursor=next_cursor
+    )

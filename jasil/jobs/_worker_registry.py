@@ -1,14 +1,14 @@
 """Internal persistence for durable-worker lifecycle telemetry."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, and_, case, delete, func, or_, select
 from sqlalchemy.orm import Session
 
-from jasil._core.cursors import decode_cursor, encode_cursor
 from jasil._core.limits import MAX_JOB_SECONDS, check_limit
+from jasil._core.listing import fetch_page
 from jasil._core.pruning import PRUNE_BATCH_SIZE, PRUNE_MAX_BATCHES
 from jasil._core.timestamps import age_seconds
 from jasil.jobs._worker_metadata import normalize_worker_metadata
@@ -103,9 +103,7 @@ def get_workers_summary(
     ``hours`` windows the per-worker attempt counts (attempts that *ended* in it).
     With ``record_attempts`` false those counts are ``None``, not ``0``.
     """
-    # Written so that NaN, for which every comparison is false, is refused too.
-    if not 0 < stale_after_seconds <= MAX_JOB_SECONDS:
-        raise ValueError(f"stale_after_seconds must be greater than zero and at most {MAX_JOB_SECONDS}")
+    _check_stale_after(stale_after_seconds)
     check_limit(limit, maximum=MAX_WORKER_PAGE_SIZE, name="limit")
     stale_before = now - timedelta(seconds=stale_after_seconds)
     total_workers, stopped, stale, running = db.execute(
@@ -147,22 +145,76 @@ def get_workers_summary(
             )
         ).scalar_one()
     )
-    statement = select(JobWorker)
-    if cursor is not None:
-        cursor_started_at, cursor_instance_id = _decode_cursor(cursor)
-        statement = statement.where(
-            or_(
-                JobWorker.started_at < cursor_started_at,
-                and_(JobWorker.started_at == cursor_started_at, JobWorker.instance_id < cursor_instance_id),
-            )
-        )
-    rows: list[JobWorker] = list(
-        db.execute(statement.order_by(JobWorker.started_at.desc(), JobWorker.instance_id.desc()).limit(limit + 1))
-        .scalars()
-        .all()
+    rows, next_cursor = fetch_page(
+        select(JobWorker),
+        JobWorker.started_at,
+        JobWorker.instance_id,
+        db=db,
+        cursor=cursor,
+        limit=limit,
+        name="worker summary",
     )
-    has_more = len(rows) > limit
-    rows = rows[:limit]
+    return WorkersSummary(
+        stale_after_seconds=stale_after_seconds,
+        window_hours=hours,
+        claimed_by_stale_workers=claimed_by_stale,
+        total_workers=int(total_workers),
+        running=int(running),
+        stale=int(stale),
+        stopped=int(stopped),
+        workers=_worker_infos(
+            rows,
+            now=now,
+            stale_after_seconds=stale_after_seconds,
+            db=db,
+            hours=hours,
+            record_attempts=record_attempts,
+        ),
+        next_cursor=next_cursor,
+    )
+
+
+def get_worker(
+    instance_id: str,
+    *,
+    now: datetime,
+    stale_after_seconds: float,
+    db: Session,
+    hours: int = 24,
+    record_attempts: bool = True,
+) -> WorkerInfo | None:
+    """Return one worker as :func:`get_workers_summary` lists it; ``None`` when it is unknown."""
+    _check_stale_after(stale_after_seconds)
+    worker = db.get(JobWorker, instance_id)
+    if worker is None:
+        return None
+    [info] = _worker_infos(
+        [worker],
+        now=now,
+        stale_after_seconds=stale_after_seconds,
+        db=db,
+        hours=hours,
+        record_attempts=record_attempts,
+    )
+    return info
+
+
+def _check_stale_after(stale_after_seconds: float) -> None:
+    # Written so that NaN, for which every comparison is false, is refused too.
+    if not 0 < stale_after_seconds <= MAX_JOB_SECONDS:
+        raise ValueError(f"stale_after_seconds must be greater than zero and at most {MAX_JOB_SECONDS}")
+
+
+def _worker_infos(
+    rows: Sequence[JobWorker],
+    *,
+    now: datetime,
+    stale_after_seconds: float,
+    db: Session,
+    hours: int,
+    record_attempts: bool,
+) -> list[WorkerInfo]:
+    """Derive the telemetry of ``rows``, in order: status, active claims, and the outcome counts of the window."""
     instance_ids = [row.instance_id for row in rows]
     claim_rows = (
         db.execute(
@@ -217,17 +269,7 @@ def get_workers_summary(
                 last_finished_at=last_finished.get(row.instance_id),
             )
         )
-    return WorkersSummary(
-        stale_after_seconds=stale_after_seconds,
-        window_hours=hours,
-        claimed_by_stale_workers=claimed_by_stale,
-        total_workers=int(total_workers),
-        running=int(running),
-        stale=int(stale),
-        stopped=int(stopped),
-        workers=workers,
-        next_cursor=_encode_cursor(rows[-1]) if has_more else None,
-    )
+    return workers
 
 
 def _outcome_counts(counts: dict[str, int], record_attempts: bool) -> dict[str, int | None]:
@@ -246,14 +288,6 @@ def _outcome_counts(counts: dict[str, int], record_attempts: bool) -> dict[str, 
         "released": counts.get("released", 0),
         "abandoned": counts.get("abandoned", 0),
     }
-
-
-def _encode_cursor(worker: JobWorker) -> str:
-    return encode_cursor(worker.started_at, worker.instance_id)
-
-
-def _decode_cursor(cursor: str) -> tuple[datetime, str]:
-    return decode_cursor(cursor, name="worker summary")
 
 
 def prune_worker_records_before(cutoff: datetime, *, db: Session, batch_size: int = PRUNE_BATCH_SIZE) -> int:

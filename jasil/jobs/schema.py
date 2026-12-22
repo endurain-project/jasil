@@ -214,9 +214,9 @@ class JobAttemptInfo(BaseModel):
     error: str | None
 
 
-class JobDetail(BaseModel):
+class JobInfo(BaseModel):
     """
-    One job and its attempt history, newest attempt first.
+    One job's current state, without its payload.
 
     Attributes:
         id: The job id.
@@ -239,10 +239,6 @@ class JobDetail(BaseModel):
         created_at: When it was enqueued.
         updated_at: When it last changed state.
         completed_at: When it reached a terminal state.
-        history: Its attempts, newest first, bounded by the caller's limit.
-        attempts_recorded: Whether this process records attempts. ``False`` means
-            ``history`` may be empty because nothing was written, not because
-            nothing ran.
     """
 
     model_config = ConfigDict(from_attributes=True)
@@ -265,7 +261,113 @@ class JobDetail(BaseModel):
     created_at: datetime
     updated_at: datetime
     completed_at: datetime | None
+
+
+class JobDetail(JobInfo):
+    """
+    One job and its attempt history, newest attempt first.
+
+    Attributes:
+        history: Its attempts, newest first, bounded by the caller's limit.
+        attempts_recorded: Whether this process records attempts. ``False`` means
+            ``history`` may be empty because nothing was written, not because
+            nothing ran.
+    """
+
     history: list[JobAttemptInfo] = Field(default_factory=list)
+    attempts_recorded: bool = True
+
+
+class JobFilters(BaseModel):
+    """
+    The filters that select jobs to list or to replay. Every one narrows; none is required.
+
+    ``None`` is no filter and an empty list matches nothing. An unknown field is refused, so a misspelled filter
+    cannot widen a bulk replay to every dead letter.
+
+    Attributes:
+        statuses: Match any of these statuses (``pending``, ``claimed``, ``completed``, ``dead_letter``).
+        subscriber_ids: Match any of these durable subscribers.
+        queues: Match any of these named queues.
+        event_types: Match any of these event channels.
+        from_ts: Earliest ``created_at``, inclusive; 24 hours before ``to_ts`` when omitted.
+        to_ts: Latest ``created_at``, inclusive; now when omitted.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    statuses: list[str] | None = None
+    subscriber_ids: list[str] | None = None
+    queues: list[str] | None = None
+    event_types: list[str] | None = None
+    from_ts: datetime | None = None
+    to_ts: datetime | None = None
+
+
+class JobPage(BaseModel):
+    """
+    One page of jobs, newest first.
+
+    Attributes:
+        jobs: The jobs.
+        next_cursor: Passed back to read the next page; ``None`` after the last.
+    """
+
+    jobs: list[JobInfo]
+    next_cursor: str | None = None
+
+
+class JobsReplayResult(BaseModel):
+    """
+    The result of a bulk dead-letter replay.
+
+    Attributes:
+        replayed: How many jobs this call requeued.
+    """
+
+    replayed: int
+
+
+class AttemptFilters(BaseModel):
+    """
+    The filters :func:`jasil.admin.list_attempts` accepts. Every one narrows; none is required.
+
+    ``None`` is no filter and an empty list matches nothing. An unknown field is refused.
+
+    Attributes:
+        outcomes: Match any of these outcomes (see :class:`JobAttemptInfo`). An open attempt has none, so it is
+            listed only when this is not set.
+        subscriber_ids: Match any of these durable subscribers.
+        queues: Match any of these named queues.
+        event_types: Match any of these event channels.
+        worker_id: Match this worker instance.
+        from_ts: Earliest ``claimed_at``, inclusive; 24 hours before ``to_ts`` when omitted.
+        to_ts: Latest ``claimed_at``, inclusive; now when omitted.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcomes: list[str] | None = None
+    subscriber_ids: list[str] | None = None
+    queues: list[str] | None = None
+    event_types: list[str] | None = None
+    worker_id: str | None = None
+    from_ts: datetime | None = None
+    to_ts: datetime | None = None
+
+
+class AttemptPage(BaseModel):
+    """
+    One page of attempts across every job, newest first.
+
+    Attributes:
+        attempts: The attempts.
+        next_cursor: Passed back to read the next page; ``None`` after the last.
+        attempts_recorded: Whether this process records attempts.
+    """
+
+    attempts: list[JobAttemptInfo]
+    next_cursor: str | None = None
     attempts_recorded: bool = True
 
 
