@@ -8,8 +8,13 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-22
+
+This release raises the oldest database servers JASIL supports to versions their upstream projects still maintain, and makes it work on the newest ones: MySQL 9.7 can run the migrations and audit maintenance, and `sync_catalog()` handles the write conflicts MariaDB 11.8 and newer report. Check your database version before upgrading, and run migration `rev0015` (see **Upgrading**).
+
 ### Changed
 
+- **The audit trail on PostgreSQL needs PostgreSQL 15 or newer**, up from 13. PostgreSQL 13 and 14 are past their upstream end of life. CI now runs the suite against PostgreSQL 15, 16, 17, 18 and 19.
 - **On MySQL and MariaDB, JASIL needs MySQL 8.4 or newer or MariaDB 10.11 or newer**, up from MySQL 8.0.1 and MariaDB 10.6, which are past their upstream (community) end of life. This applies to the jobs database and to the audit trail (migration `rev0008`). CI now runs the suite against MySQL 8.4 and 9.7 and MariaDB 10.11, 11.4, 11.8 and 12.3.
 - **[API stability](docs/api-stability.md#database-versions) now states which database server versions are supported**: those their upstream project still supports (for MySQL and MariaDB, the LTS releases). Dropping a version past its upstream end of life is not a breaking change.
 - **Higher minimum dependency versions for four extras**: `redis>=8.2.1` (`redis`), `boto3>=1.45.0` (`s3`), `fastapi>=0.168.1` (`fastapi`) and `urllib3>=2.8.1` (`geocoding`); `all` follows.
@@ -23,12 +28,6 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 - **Run migration `rev0015`.** On MySQL and MariaDB it recreates the two audit procedures so their lock names no longer call `MD5()`; on other databases it does nothing. After it runs, re-run `jasil.audit.grants_sql` for the maintenance role (dropping a procedure removes its `EXECUTE` grants). The retention floor of the installed procedure is kept. See [Audit trail → Upgrading](docs/audit.md#upgrading).
 - **On MySQL and MariaDB, run the migrations and audit maintenance with only one release's processes up.** The lock names change with this release, so processes of the previous release and of this one running side by side take different migration and procedure locks.
-
-## [0.29.1] - 2026-12-17
-
-### Changed
-
-- **The audit trail on PostgreSQL needs PostgreSQL 15 or newer**, up from 13. PostgreSQL 13 and 14 are past their upstream end of life. CI now runs the suite against PostgreSQL 15, 16, 17, 18 and 19.
 
 ## [0.29.0] - 2026-12-15
 
