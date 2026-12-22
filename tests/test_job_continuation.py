@@ -327,6 +327,7 @@ class TestContinuationAccounting:
         registry.register("activity.created", "s", _continue_in(0))
         job_id = _enqueue(db).id
         _runner(registry, clock, session_factory).run_once()
+        db.rollback()  # see the runner's commits under REPEATABLE READ before writing
         db.execute(update(ProcessingJob).where(ProcessingJob.id == job_id).values(status="dead_letter"))
         db.commit()
 

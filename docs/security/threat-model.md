@@ -366,13 +366,15 @@ inside the procedures, which then fail rather than drop anything; `grants_sql` g
 **Yours, too: stalling maintenance.** PostgreSQL advisory locks are open to every role that can connect,
 the observability product's reader role included. Holding the key of JASIL's maintenance lock makes every
 replica skip audit maintenance; holding the partition functions' lock makes them fail after their 10-second
-`lock_timeout`. On PostgreSQL 13 and 14, where `PUBLIC` may still create tables in the `public` schema,
-anyone can also create a table under a future partition's name, which `jasil_audit_ensure_partitions` then
-refuses. MySQL and MariaDB named locks (`GET_LOCK`) are open to every account in the same way. Either way maintenance
-makes no new partitions (`ensure_partitions()` does not take the maintenance lock, but it does take the functions'
-lock, and raises), and once `partition_days_ahead` days pass, audited writes
-fail. Revoke `CREATE` on the audit schema from `PUBLIC` (the default from PostgreSQL 15), keep database
-logins to the roles that need them, and alert on `get_audit_health()`: a `furthest_partition_date` closer
+`lock_timeout`. Where `PUBLIC` may still create tables in the audit schema, as it may in the `public` schema of a
+database upgraded from PostgreSQL 14 or older, or created from such a cluster's upgraded `template1`, anyone can
+also create a table under a future partition's name, which `jasil_audit_ensure_partitions` then refuses. MySQL
+and MariaDB named locks (`GET_LOCK`) are open to every account in the same way. Either way maintenance makes no
+new partitions (`ensure_partitions()` does not take the maintenance lock, but it does take the functions' lock,
+and raises), and once `partition_days_ahead` days pass, audited writes fail. Check the audit schema's privileges
+(`\dn+` in `psql`) rather than inferring them from the server version, revoke `CREATE` on it from `PUBLIC`, keep
+database logins to the roles that need them, and alert on `get_audit_health()`: a `furthest_partition_date`
+closer
 than `partition_days_ahead`, or a `last_checkpoint_at` falling behind, is the symptom.
 
 ## Out of scope

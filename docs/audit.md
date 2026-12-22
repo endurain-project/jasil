@@ -299,7 +299,7 @@ string or an audit row could not store, and `publish()` logs the refusal and ret
 
 ### On PostgreSQL
 
-The migration (`rev0006`, PostgreSQL 13 or newer) builds the log differently from SQLite:
+The migration (`rev0006`, PostgreSQL 15 or newer) builds the log differently from SQLite:
 
 - It is **range-partitioned by `occurred_at`, one partition per UTC day**.
 - A `BEFORE UPDATE OR DELETE` row trigger and a `BEFORE TRUNCATE` statement trigger raise an exception. Statement
@@ -322,7 +322,7 @@ margin calls `ensure_partitions()` when it starts; see [Startup order](#startup-
 
 ### On MySQL and MariaDB
 
-Migration `rev0008` (MySQL 8.0.1+, MariaDB 10.6+) gives the log the same guarantees:
+Migration `rev0008` (MySQL 8.4+, MariaDB 10.11+) gives the log the same guarantees:
 
 - It is **`RANGE COLUMNS` partitioned by `occurred_at`, one partition per UTC day**, named `p<YYYYMMDD>`. There is
   no catch-all partition, so **a row whose day has no partition is rejected**, as on PostgreSQL, and
@@ -733,7 +733,7 @@ On MySQL and MariaDB, migration `rev0008` then partitions the log and adds the t
 
 - It gives every day that already has rows its own partition, so retention drops them day by day as on a new
   install. Partitioning rebuilds the table, which **blocks writes to the audit log** while its rows are copied.
-- Run it as the account that should own the procedures. With binary logging on (the MySQL 8 default), creating a
+- Run it as the account that should own the procedures. With binary logging on (the MySQL default), creating a
   trigger needs `SUPER` or the server variable `log_bin_trust_function_creators=1`; without either the revision fails
   before it rebuilds the table and records nothing. DDL is not transactional there, so a revision that failed
   part-way can be run again: it replaces what the failed run created.
@@ -791,6 +791,23 @@ Existing rows start with none; each application's first sync claims the rows it 
 - Downgrading drops the column. On PostgreSQL it first drops the catalog's row-level security policies, which read
   the column, and turns row-level security off, so a [reader that writes its own rows](#a-reader-that-writes-its-own-rows)
   can then write any catalog row: run `grants_sql` without `reader_app_name` afterwards.
+
+On MySQL and MariaDB, migration `rev0015` recreates the two audit procedures. MySQL 9.7 moved `MD5()` to an optional
+component that is not installed by default, and the procedures `rev0008` installed name their locks with it, so on
+that server every maintenance call failed with `FUNCTION ... MD5 does not exist`. The recreated procedures name
+their locks with `SHA2` instead; nothing else about them changes.
+
+- The retention floor of the installed procedure is kept, including one changed with `retention_floor_sql`. If the
+  floor cannot be read, or the drop procedure is missing (for example after a run that failed while creating it),
+  the revision stops before changing anything: recreate the procedure with the floor you want using
+  `retention_floor_sql`, then upgrade again.
+- Dropping a procedure removes its `EXECUTE` grants, so run `grants_sql` for the maintenance role again.
+- A database whose routines are not installed — a plain log table, an adopted schema — is left as it is.
+- It cannot be rendered as SQL (`--sql`) for MySQL or MariaDB: whether the routines are installed is something only
+  a live server can answer.
+- The procedure lock names change, so run audit maintenance with only one release's processes up during the rolling
+  deploy. Downgrading is a no-op: the previous release never named these locks from Python, and the recreated
+  procedures keep working under it.
 
 ## For the host's architecture tests
 

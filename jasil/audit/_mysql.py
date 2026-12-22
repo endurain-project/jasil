@@ -1,7 +1,7 @@
 """MySQL and MariaDB DDL for the audit log: partition management, append-only triggers, the retention guard.
 
 Used by migration ``rev0008`` and by :func:`jasil.audit.retention_floor_sql` with ``dialect="mysql"``. It
-needs MySQL 8.0.1+ or MariaDB 10.6+; nothing here is applied on another dialect.
+needs MySQL 8.4+ or MariaDB 10.11+; nothing here is applied on another dialect.
 
 The log is ``RANGE COLUMNS`` partitioned by ``occurred_at``, one partition per UTC day named
 ``p<YYYYMMDD>`` that holds the rows before the end of that day. ``BEFORE UPDATE`` and ``BEFORE DELETE``
@@ -27,10 +27,13 @@ from datetime import date, timedelta
 from jasil._core.limits import MAX_AUDIT_RETENTION_DAYS, MAX_PARTITION_DAYS_AHEAD
 
 __all__ = [
+    "DROP_BODY_SQL",
+    "declared_floor_days",
     "drop_partitions_procedure",
     "ensure_partitions_procedure",
     "install_statements",
     "partition_clause",
+    "procedures_ddl",
     "quote_ident",
     "trigger_ddl",
     "uninstall_statements",
@@ -50,6 +53,12 @@ INSTALLED_SQL = (
     "AND ROUTINE_NAME IN ('jasil_audit_ensure_partitions', 'jasil_audit_drop_partitions') "
     "AND ROUTINE_TYPE = 'PROCEDURE' LIMIT 1"
 )
+#: The body of the drop procedure, which declares the retention floor it was created with.
+DROP_BODY_SQL = (
+    "SELECT ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE() "
+    "AND ROUTINE_NAME = 'jasil_audit_drop_partitions' AND ROUTINE_TYPE = 'PROCEDURE'"
+)
+_FLOOR_DECLARATION = re.compile(r"DECLARE floor_days INT DEFAULT (\d+);")
 ENSURE_CALL = f"CALL {ENSURE_PROCEDURE}(:days)"
 DROP_CALL = f"CALL {DROP_PROCEDURE}(:cutoff, :prune_at)"
 NOW_SQL = "SELECT UTC_TIMESTAMP(6)"
@@ -88,7 +97,7 @@ SQL SECURITY DEFINER
 MODIFIES SQL DATA
 BEGIN
     DECLARE saved_wait BIGINT DEFAULT @@SESSION.lock_wait_timeout;
-    DECLARE lock_name VARCHAR(64) DEFAULT CONCAT('@ENSURE@:', MD5(DATABASE()));
+    DECLARE lock_name VARCHAR(64) DEFAULT CONCAT('@ENSURE@:', LEFT(SHA2(DATABASE(), 256), 32));
     DECLARE today DATE DEFAULT UTC_DATE();
     DECLARE last_day DATE;
     DECLARE next_day DATE;
@@ -133,7 +142,7 @@ MODIFIES SQL DATA
 BEGIN
     DECLARE floor_days INT DEFAULT @FLOOR_DAYS@;
     DECLARE saved_wait BIGINT DEFAULT @@SESSION.lock_wait_timeout;
-    DECLARE lock_name VARCHAR(64) DEFAULT CONCAT('@DROP@:', MD5(DATABASE()));
+    DECLARE lock_name VARCHAR(64) DEFAULT CONCAT('@DROP@:', LEFT(SHA2(DATABASE(), 256), 32));
     DECLARE refusal VARCHAR(128);
     DECLARE dropped INT DEFAULT 0;
     DECLARE done INT DEFAULT 0;
@@ -246,6 +255,47 @@ def partition_clause(days: Sequence[date]) -> str:
         f"PARTITION p{day:%Y%m%d} VALUES LESS THAN ('{day + timedelta(days=1):%Y-%m-%d} 00:00:00')" for day in days
     )
     return f"PARTITION BY RANGE COLUMNS(occurred_at) ({partitions})"
+
+
+def declared_floor_days(body: str | None) -> int:
+    """Return the retention floor a drop procedure was created with, read from its body (:data:`DROP_BODY_SQL`).
+
+    Args:
+        body: The procedure's ``ROUTINE_DEFINITION``; None when the account may not read it.
+
+    Raises:
+        RuntimeError: When the body does not declare a floor.
+    """
+    declared = _FLOOR_DECLARATION.search(body or "")
+    if declared is None:
+        raise RuntimeError(
+            f"cannot read the retention floor from {DROP_PROCEDURE}: run this as the account that owns it, or "
+            "recreate it with jasil.audit.retention_floor_sql first"
+        )
+    return int(declared.group(1))
+
+
+def procedures_ddl(schema: str, floor_days: int) -> list[str]:
+    """Return the statements that recreate the two partition procedures, one at a time.
+
+    MySQL has no ``CREATE OR REPLACE PROCEDURE``, so this is DROP then CREATE; dropping a procedure removes
+    the ``EXECUTE`` grants on it, so run :func:`jasil.audit.grants_sql` for the maintenance role again
+    afterwards. Migration ``rev0015`` uses this to replace the procedures whose lock names called MD5().
+
+    Each procedure is dropped and recreated before the other is touched: DDL commits statement by statement,
+    so a run that fails still leaves one of them, by which the next run knows the routines are installed. The
+    drop procedure comes last, so its floor is still there to read if the ensure procedure fails.
+
+    Args:
+        schema: Database holding the audit tables.
+        floor_days: The retention floor to bake into ``jasil_audit_drop_partitions``.
+    """
+    return [
+        f"DROP PROCEDURE IF EXISTS {_qualified(schema, ENSURE_PROCEDURE)}",
+        ensure_partitions_procedure(schema),
+        f"DROP PROCEDURE IF EXISTS {_qualified(schema, DROP_PROCEDURE)}",
+        drop_partitions_procedure(schema, floor_days),
+    ]
 
 
 def install_statements(schema: str, floor_days: int, days_ahead: int, days: Sequence[date]) -> list[str]:

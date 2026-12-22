@@ -9,6 +9,7 @@ import contextlib
 import logging
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 
 import pytest
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -210,6 +211,33 @@ def _claimed_meanwhile(session_factory, action_id: str, *owners: str | None):
     finally:
         event.remove(Session, "do_orm_execute", race)
     assert not pending, "the sync did not write as often as the race expected"
+
+
+class _PyMySQLStyleError(Exception):
+    """The shape of a PyMySQL or mysqlclient error: the MySQL error number first, and no SQLSTATE."""
+
+
+def _mysql_error(errno: int) -> OperationalError:
+    return OperationalError("UPDATE jasil_audit_actions", {}, _PyMySQLStyleError(errno, "mysql error"))
+
+
+class TestWriteIfOwned:
+    """The ownership check behind every catalog write, whatever the server does with a stale snapshot."""
+
+    def test_a_write_conflict_is_reported_as_a_changed_catalog(self):
+        """MariaDB 11.8+ refuses the write with error 1020 where older servers let the predicate match nothing."""
+        db = Mock()
+        db.execute.side_effect = _mysql_error(1020)
+
+        with pytest.raises(maintenance._CatalogChangedError, match="changed"):
+            maintenance._write_if_owned(db, ["shop.order.place"], None, last_seen_at=T0)
+
+    def test_another_operational_error_propagates_unchanged(self):
+        db = Mock()
+        db.execute.side_effect = _mysql_error(1213)
+
+        with pytest.raises(OperationalError):
+            maintenance._write_if_owned(db, ["shop.order.place"], None, last_seen_at=T0)
 
 
 class TestCatalogOwnership:

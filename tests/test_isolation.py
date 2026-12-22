@@ -202,10 +202,15 @@ def _send_part_of_a_frame(sender, *_) -> None:
 
 
 def _wait_for_reaping() -> None:
-    """Wait for the threads that reap abandoned and lingering children in the background."""
-    for thread in threading.enumerate():
-        if thread.name.startswith("jasil-isolation-"):
+    """Wait for the threads that reap abandoned and lingering children in the background.
+
+    One of them may start another before it ends (the helper hands a child still exiting to its own reaper), so this
+    looks again until none is left.
+    """
+    while threads := [thread for thread in threading.enumerate() if thread.name.startswith("jasil-isolation-")]:
+        for thread in threads:
             thread.join(timeout=30)
+            assert not thread.is_alive(), f"{thread.name} did not finish"
 
 
 def _gone(pid: int) -> bool:

@@ -161,6 +161,7 @@ class TestAttemptCounts:
         registry.register("a.b", "s", lambda event: (seen.append(event.attempt), _boom(event)))
         job = enqueue(db, max_attempts=1)
         runner.run_once()
+        db.rollback()  # see the runner's commits under REPEATABLE READ before writing
         jobs_crud.replay_dead_letter_job(job.id, now=clock.now(), db=db)
 
         runner.run_once()
@@ -552,6 +553,7 @@ class TestReplay:
         sweep(runner)
         assert len(calls) == 1
 
+        db.rollback()  # see the runner's and the sweep's commits under REPEATABLE READ before writing
         assert jobs_crud.replay_dead_letter_job(job.id, now=clock.now(), db=db).replayed
         replayed = stored_job(db)
         assert replayed.dead_letter_notified_at is None
