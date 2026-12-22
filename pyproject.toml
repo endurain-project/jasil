@@ -41,11 +41,11 @@ Security = "https://github.com/endurain-project/jasil/blob/main/SECURITY.md"
 [project.optional-dependencies]
 # Distributed state store, Redis-Streams event bus and Pub/Sub realtime hints.
 redis = [
-    "redis>=8.2.0",
+    "redis>=8.2.1",
 ]
 # S3-compatible object storage backend.
 s3 = [
-    "boto3>=1.44.20",
+    "boto3>=1.45.0",
 ]
 # PostgreSQL advisory locks. JASIL never creates the engine (the host owns it);
 # this extra exists so a host can pull a driver from the same declaration.
@@ -60,14 +60,14 @@ jobs = [
 ]
 # FastAPI `Depends` helpers exposing the platform providers to routes.
 fastapi = [
-    "fastapi>=0.165.2",
+    "fastapi>=0.168.1",
 ]
 # HTTP reverse-geocoding backend (nominatim / photon / geocode.maps.co).
 # urllib3 >= 2.6.0 decompresses a streamed body chunk by chunk (CVE-2025-66471), which the 1 MiB
 # response cap relies on; requests alone accepts older releases.
 geocoding = [
     "requests>=2.34.2",
-    "urllib3>=2.8.0",
+    "urllib3>=2.8.1",
 ]
 # Alembic migrations for JASIL's companion tables (jasil.migrations).
 migrations = [
@@ -80,13 +80,13 @@ audit = [
 ]
 # Convenience: every optional backend at once.
 all = [
-    "redis>=8.2.0",
-    "boto3>=1.44.20",
+    "redis>=8.2.1",
+    "boto3>=1.45.0",
     "psycopg[binary]>=3.3.10",
     "apscheduler>=3.11.3",
-    "fastapi>=0.165.2",
+    "fastapi>=0.168.1",
     "requests>=2.34.2",
-    "urllib3>=2.8.0",
+    "urllib3>=2.8.1",
     "alembic>=1.20.1",
     "cryptography>=51.0.1",
 ]
@@ -94,17 +94,17 @@ all = [
 [dependency-groups]
 typecheck = [
     "mypy>=2.4.1",
-    "ty>=1.3.0",
+    "ty>=1.4.0",
     "types-requests>=2.33.0.20261030",
-    "boto3-stubs[s3]>=1.44.20",
+    "boto3-stubs[s3]>=1.44.23",
 ]
 lint = [
-    "ruff>=0.17.6",
+    "ruff>=0.17.7",
     "import-linter>=2.17",
 ]
 test = [
     "faker>=40.69.0",
-    "hypothesis>=6.170.33",
+    "hypothesis>=6.174.1",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
@@ -112,12 +112,12 @@ test = [
     # The [lua] extra is required: the tiered-lockout path runs a Lua script, and
     # Earlier fakeredis releases do not implement XREADGROUP well enough for
     # the Redis Streams bus suite.
-    "redis>=8.2.0",
+    "redis>=8.2.1",
     "fakeredis[lua]>=2.41.0",
     # The remaining backends and integrations are all exercised by the suite.
-    "boto3>=1.44.20",
+    "boto3>=1.45.0",
     "apscheduler>=3.11.3",
-    "fastapi>=0.165.2",
+    "fastapi>=0.168.1",
     "requests>=2.34.2",
     "responses>=0.26.3",
     # The database-outage tests wrap real psycopg errors, and refuse connections through its dialect.
@@ -156,11 +156,11 @@ docs = [
 # ``tool_version_not_supported`` when ``required-version`` excludes it. Raising
 # this floor above the uv that Dependabot bundles silently stops all dependency
 # updates, security ones included. Check what it supports before raising it.
-required-version = ">=0.13.7,<0.14"
+required-version = ">=0.13.7,<0.15"
 # The locked `uv` is a transitive dependency of hatch, separate from the uv that
-# runs the build. Keep it on the same 0.13 series as `required-version` so the
+# runs the build. Keep it within the series `required-version` allows, so the
 # lock never jumps a minor series on an unrelated upgrade.
-constraint-dependencies = ["uv<0.14"]
+constraint-dependencies = ["uv<0.15"]
 # Supply-chain cooldown: refuse dependency versions published in the last 7
 # days, so a compromised release has time to be caught before it can enter a
 # build.
