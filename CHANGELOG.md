@@ -8,6 +8,14 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-22
+
+This release lets a host detect a standalone worker whose loop is stuck, so an orchestrator can restart it. It is additive, and there is no migration to run.
+
+### Added
+
+- **`jasil.jobs.service.run_job_worker(..., on_tick=None)`**, a callback for a liveness probe. The worker calls it on the loop's own thread before each batch and before each job, also while the database is unreachable, and never while a handler runs. The heartbeat cannot show a stuck loop, because it runs on its own thread. An `Exception` the callback raises is logged once per run of consecutive failures, and the worker carries on. See [Worker liveness](docs/durable-jobs.md#worker-liveness).
+
 ## [0.31.0] - 2026-12-22
 
 This release lets an operator tool list and filter jobs, events and attempts, read one worker, and replay many dead letters at once. Event log and job retention can now change while the system runs. Everything is additive, and there is no migration to run.
