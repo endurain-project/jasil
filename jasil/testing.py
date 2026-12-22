@@ -31,6 +31,7 @@ import jasil.audit.service as audit_service
 import jasil.capabilities as capabilities
 import jasil.correlation as correlation
 import jasil.jobs.registry as jobs_registry
+import jasil.retention as jasil_retention
 import jasil.runtime as platform_runtime
 import jasil.settings as jasil_settings
 from jasil._reloading import ReloadingMail
@@ -355,8 +356,8 @@ def capture_audit() -> Generator[AuditCapture]:
 def reset_all() -> None:
     """Clear every process-wide slot JASIL installs, except the ORM mapping.
 
-    Covers the settings, the correlation provider, the audit catalog and context, the published platform (and
-    the realtime handlers registered on it), the durable subscriber registry, and
+    Covers the settings, the correlation provider, the audit catalog and context, the runtime retention sources,
+    the published platform (and the realtime handlers registered on it), the durable subscriber registry, and
     the memoized Redis clients. Call it in
     fixture teardown; leaving any one of them set is how a passing test starts
     depending on the one before it.
@@ -382,6 +383,7 @@ def reset_all() -> None:
     jasil_settings.reset()
     correlation.reset()
     jasil_audit.reset()
+    jasil_retention.configure_retention_source(None)
     platform_runtime.reset()
     jobs_registry.registry.clear()
     redis_clients.reset_shared_clients()

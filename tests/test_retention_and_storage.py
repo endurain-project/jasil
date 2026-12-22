@@ -230,6 +230,136 @@ class TestRetention:
         assert record.getMessage() == "Retention prune of the event_log failed: RuntimeError"
 
 
+class TestRetentionSource:
+    """A host that lets an administrator change both windows at run time supplies them through a callable."""
+
+    @pytest.fixture(autouse=True)
+    def _rows(self, platform, session_factory, db):
+        """One prunable row per window, and settings that would delete both."""
+        _configure_retention(event_log_days=30, jobs_days=30)
+        _old_event_log_row(db)
+        outbox_id = jobs_outbox.add_to_outbox(new_event("a.b", {}, source="t"), now=OLD, db=db)
+        jobs_outbox.mark_relayed(outbox_id, now=OLD, db=db)
+
+    def _left(self, db) -> tuple[int, int]:
+        db.rollback()
+        return db.query(EventLog).count(), db.query(EventOutbox).count()
+
+    @pytest.mark.parametrize(
+        ("windows", "left"),
+        [((30, 30), (0, 0)), ((0, 30), (1, 0)), ((30, 0), (0, 1)), ((0, 0), (1, 1)), ((-1, 36_500), (1, 1))],
+    )
+    def test_its_windows_replace_the_settings(self, db, windows, left):
+        retention.configure_retention_source(lambda: retention.RecordRetention(*windows))
+
+        retention.prune_expired_records()
+
+        assert self._left(db) == left
+
+    def test_it_applies_when_the_settings_disable_both_windows(self, db):
+        _configure_retention(event_log_days=0, jobs_days=0)
+        retention.configure_retention_source(lambda: retention.RecordRetention(event_log_days=30, jobs_days=30))
+
+        retention.prune_expired_records()
+
+        assert self._left(db) == (0, 0)
+
+    def test_a_changed_value_applies_on_the_next_run(self, db):
+        windows = {"event_log_days": 0, "jobs_days": 0}
+        retention.configure_retention_source(lambda: retention.RecordRetention(**windows))
+        retention.prune_expired_records()
+        assert self._left(db) == (1, 1)
+
+        windows["event_log_days"] = 30
+        retention.prune_expired_records()
+
+        assert self._left(db) == (0, 1)
+
+    def test_it_is_called_once_per_run_under_the_lock(self, monkeypatch):
+        events = []
+
+        class Lock:
+            @contextlib.contextmanager
+            def try_acquire(self, name):
+                events.append("acquired")
+                yield True
+                events.append("released")
+
+        def source():
+            events.append("source")
+            return retention.RecordRetention(event_log_days=30, jobs_days=30)
+
+        monkeypatch.setattr(runtime, "_active_platform", FakePlatform(lock=Lock()))
+        retention.configure_retention_source(source)
+
+        retention.prune_expired_records()
+
+        assert events == ["acquired", "source", "released"]
+
+    def test_a_replica_without_the_lock_never_calls_it(self, monkeypatch, db):
+        calls = []
+        monkeypatch.setattr(runtime, "_active_platform", FakePlatform(lock=UnavailableLock()))
+        retention.configure_retention_source(lambda: calls.append(1) or retention.RecordRetention(30, 30))
+
+        retention.prune_expired_records()
+
+        assert calls == []
+        assert self._left(db) == (1, 1)
+
+    @pytest.mark.parametrize("windows", [(36_501, 30), (30, 36_501), (float("inf"), 30)])
+    def test_a_window_the_settings_would_refuse_deletes_nothing(self, db, windows):
+        retention.configure_retention_source(lambda: retention.RecordRetention(*windows))
+
+        with pytest.raises(ValueError, match="retention_days must be at most 36500"):
+            retention.prune_expired_records()
+
+        assert self._left(db) == (1, 1)
+
+    def test_a_source_that_raises_deletes_nothing(self, db):
+        def source():
+            raise RuntimeError("settings table unreachable")
+
+        retention.configure_retention_source(source)
+
+        with pytest.raises(RuntimeError, match="settings table unreachable"):
+            retention.prune_expired_records()
+
+        assert self._left(db) == (1, 1)
+
+    def test_the_scheduled_pass_logs_its_failure_and_the_next_one_tries_again(self, db, caplog):
+        answers = iter([RuntimeError("settings table unreachable"), retention.RecordRetention(30, 30)])
+
+        def source():
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        retention.configure_retention_source(source)
+
+        with caplog.at_level("INFO", logger="jasil"):
+            retention._prune_scheduled()
+        assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+            ("ERROR", "Scheduled retention prune failed")
+        ]
+        assert self._left(db) == (1, 1)
+
+        retention._prune_scheduled()
+        assert self._left(db) == (0, 0)
+
+    @pytest.mark.parametrize("remove", [lambda: retention.configure_retention_source(None), jasil_testing.reset_all])
+    def test_removing_it_restores_the_settings(self, monkeypatch, db, remove):
+        retention.configure_retention_source(lambda: retention.RecordRetention(0, 0))
+        runtime.reset()  # the fake platform has nothing for reset_all to clear
+
+        remove()
+        monkeypatch.setattr(runtime, "_active_platform", FakePlatform())
+        _configure_retention(event_log_days=30, jobs_days=0)
+        retention.prune_expired_records()
+
+        assert self._left(db) == (0, 1)
+
+
 class TestScheduledRetentionPrune:
     """APScheduler logs whatever a job raises at ERROR with a traceback, so the scheduled prune never raises."""
 
