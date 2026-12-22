@@ -44,7 +44,7 @@ def time_range(
             not a representable date.
     """
     try:
-        end = as_utc(to_ts) if to_ts is not None else now
+        end = as_utc(to_ts if to_ts is not None else now)
         start = as_utc(from_ts) if from_ts is not None else end - DEFAULT_WINDOW
     except OverflowError as error:
         raise ValueError("from_ts and to_ts must be representable dates in UTC") from error

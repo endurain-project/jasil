@@ -30,6 +30,11 @@ class TestTimeRange:
         assert resolved == (start, NOW)
         assert all(moment.tzinfo is UTC for moment in resolved)
 
+    def test_a_naive_now_is_taken_as_utc_like_a_naive_end(self):
+        start = NOW - timedelta(hours=2)
+
+        assert time_range(start, None, now=NOW.replace(tzinfo=None), maximum=MAXIMUM) == (start, NOW)
+
     def test_an_inverted_range_is_refused(self):
         with pytest.raises(ValueError, match="is after to_ts"):
             time_range(NOW, NOW - timedelta(seconds=1), now=NOW, maximum=MAXIMUM)
