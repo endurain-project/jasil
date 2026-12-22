@@ -641,7 +641,12 @@ with session_factory() as db:
             db,
             JOBS_REPLAY,  # an action your application registered
             target_type="processing_job",
-            details=JobsReplayDetails(subscriber_ids=filters.subscriber_ids, replayed=result.replayed),
+            details=JobsReplayDetails(
+                subscriber_ids=filters.subscriber_ids,
+                from_ts=filters.from_ts,
+                to_ts=filters.to_ts,
+                replayed=result.replayed,
+            ),
         )
     db.commit()
 ```
