@@ -713,6 +713,7 @@ class TestJobRunner:
         def _handler(name, other):
             def _run(_event):
                 ran.append(name)
+                db.rollback()  # fresh snapshot: the write below simulates another worker
                 # The reaper requeued the other job and another worker took it.
                 db.execute(
                     update(ProcessingJob).where(ProcessingJob.subscriber_id == other).values(locked_by="other-worker")
@@ -736,6 +737,7 @@ class TestJobRunner:
         def _handler(name, other):
             def _run(_event):
                 ran.append(name)
+                db.rollback()  # fresh snapshot: the write below simulates another worker
                 # Requeued and claimed again by this same worker: still held by it,
                 # but a later attempt than the snapshot this batch holds.
                 db.execute(
@@ -760,6 +762,7 @@ class TestJobRunner:
     def test_a_job_that_outran_its_lease_is_left_to_its_new_holder(self, runner, registry, db, caplog, fails):
         def _handler(_event):
             # The lease expired mid-run; the reaper requeued it and another worker took it.
+            db.rollback()  # fresh snapshot: the write below simulates another worker
             db.execute(update(ProcessingJob).values(locked_by="other-worker"))
             db.commit()
             if fails:
@@ -784,6 +787,7 @@ class TestJobRunner:
         def _handler(_event):
             # Requeued and claimed again by this same worker: the row still looks
             # held by it, but it is a later attempt.
+            db.rollback()  # fresh snapshot: the write below simulates another worker
             db.execute(update(ProcessingJob).values(attempts=ProcessingJob.attempts + 1))
             db.commit()
             if fails:

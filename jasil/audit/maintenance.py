@@ -26,13 +26,14 @@ from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import CursorResult, select, text, update
 from sqlalchemy.engine import ScalarResult
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 import jasil.orm as jasil_orm
 import jasil.runtime as platform_runtime
 from jasil._core.pruning import bounded_delete
 from jasil._core.timestamps import as_utc
+from jasil._core.write_conflict import is_write_conflict
 from jasil.audit import _mysql as audit_mysql
 from jasil.audit import _postgres as audit_pg
 from jasil.audit import checkpoints, retention, service
@@ -216,7 +217,15 @@ def _write_if_owned(db: Session, action_ids: list[str], read_owner: str | None, 
         .values(**values)
         .execution_options(synchronize_session=False)
     )
-    if cast(CursorResult[Any], db.execute(statement)).rowcount != len(action_ids):
+    try:
+        rowcount = cast(CursorResult[Any], db.execute(statement)).rowcount
+    except OperationalError as error:
+        if not is_write_conflict(error):
+            raise
+        # MariaDB 11.8+ (innodb_snapshot_isolation) refuses the write outright where older servers let the
+        # ownership predicate match nothing; both say the rows changed since this sync read them.
+        rowcount = -1
+    if rowcount != len(action_ids):
         raise _CatalogChangedError(
             "audit catalog sync gave up: other syncs changed the owner of the rows it read on two attempts in a row"
         )

@@ -16,6 +16,7 @@ What counts as a breaking change — and what does not — is defined in [API st
 ### Fixed
 
 - **MySQL 9.7 runs the migrations and the audit partition routines again.** MySQL 9.7 moved `MD5()` to an optional component that is not installed by default, so every migration run and every call of `jasil_audit_ensure_partitions` and `jasil_audit_drop_partitions` failed with `FUNCTION jasil.MD5 does not exist`. The `GET_LOCK` names built from the database name now hash it with `SHA2(..., 256)` truncated to MD5's 32 hex characters, which keeps every name inside the 64-character limit. Migration `rev0015` recreates the two audit procedures on existing databases with the new names; fresh installs get them from `rev0008` directly.
+- **On MariaDB 11.8 and 12.3, `sync_catalog()` no longer fails when another sync writes the rows it read.** MariaDB 11.8 enables `innodb_snapshot_isolation` by default and then refuses a write to a row another transaction committed since this one read it — error 1020, rolling back the whole transaction — where older servers let the write through and the ownership predicate simply matches nothing. The sync already treated a write that matched nothing as the rows having changed under it and starts over once; the refusal is now treated as the same condition, so it retries on a fresh snapshot and still raises `RuntimeError` with nothing written when the rows change under it twice.
 
 ### Upgrading
 

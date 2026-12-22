@@ -289,6 +289,7 @@ class TestAHandlerThatOutlivesItsLease:
     def test_the_late_finish_is_recorded_as_superseded(self, runner, registry, clock, db, fails):
         def handle(_event):
             clock.advance(150)  # far past the lease, with no heartbeat to renew it
+            db.rollback()  # fresh snapshot: the calls below simulate the reaper and another worker
             jobs_crud.reclaim_expired_leases(now=clock.now(), db=db)
             jobs_crud.claim_jobs(worker_id="other", limit=10, lease_seconds=LEASE, now=clock.now(), db=db)
             if fails:
@@ -312,6 +313,7 @@ class TestAHandlerThatOutlivesItsLease:
 
         def handle(_event):
             clock.advance(150)
+            db.rollback()  # fresh snapshot: the call below simulates the reaper
             jobs_crud.reclaim_expired_leases(now=clock.now(), db=db)
 
         registry.register("activity.created", "s", handle)
@@ -447,6 +449,7 @@ class TestTheRunnerRecordsTheRun:
         def handler_for(name):
             def handle(_event):
                 ran.append(name)
+                db.rollback()  # fresh snapshot: the write below simulates another worker
                 db.execute(update(ProcessingJob).where(ProcessingJob.subscriber_id == name).values(locked_by="other"))
                 db.commit()
                 runner.leases.renew()
@@ -485,6 +488,7 @@ class TestTheRunnerRecordsTheRun:
         def handle(_event):
             clock.advance(601)
             runner.leases.renew()  # past the cap: abandoned, no longer renewed
+            db.rollback()  # fresh snapshot: the calls below simulate the reaper and another worker
             jobs_crud.reclaim_expired_leases(now=clock.now(), db=db)
             jobs_crud.claim_jobs(worker_id="other", limit=10, lease_seconds=LEASE, now=clock.now(), db=db)
 
