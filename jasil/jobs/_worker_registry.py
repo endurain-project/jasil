@@ -1,6 +1,6 @@
 """Internal persistence for durable-worker lifecycle telemetry."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
 from typing import Any, cast
 
@@ -103,9 +103,7 @@ def get_workers_summary(
     ``hours`` windows the per-worker attempt counts (attempts that *ended* in it).
     With ``record_attempts`` false those counts are ``None``, not ``0``.
     """
-    # Written so that NaN, for which every comparison is false, is refused too.
-    if not 0 < stale_after_seconds <= MAX_JOB_SECONDS:
-        raise ValueError(f"stale_after_seconds must be greater than zero and at most {MAX_JOB_SECONDS}")
+    _check_stale_after(stale_after_seconds)
     check_limit(limit, maximum=MAX_WORKER_PAGE_SIZE, name="limit")
     stale_before = now - timedelta(seconds=stale_after_seconds)
     total_workers, stopped, stale, running = db.execute(
@@ -156,6 +154,67 @@ def get_workers_summary(
         limit=limit,
         name="worker summary",
     )
+    return WorkersSummary(
+        stale_after_seconds=stale_after_seconds,
+        window_hours=hours,
+        claimed_by_stale_workers=claimed_by_stale,
+        total_workers=int(total_workers),
+        running=int(running),
+        stale=int(stale),
+        stopped=int(stopped),
+        workers=_worker_infos(
+            rows,
+            now=now,
+            stale_after_seconds=stale_after_seconds,
+            db=db,
+            hours=hours,
+            record_attempts=record_attempts,
+        ),
+        next_cursor=next_cursor,
+    )
+
+
+def get_worker(
+    instance_id: str,
+    *,
+    now: datetime,
+    stale_after_seconds: float,
+    db: Session,
+    hours: int = 24,
+    record_attempts: bool = True,
+) -> WorkerInfo | None:
+    """Return one worker as :func:`get_workers_summary` lists it; ``None`` when it is unknown."""
+    _check_stale_after(stale_after_seconds)
+    worker = db.get(JobWorker, instance_id)
+    if worker is None:
+        return None
+    [info] = _worker_infos(
+        [worker],
+        now=now,
+        stale_after_seconds=stale_after_seconds,
+        db=db,
+        hours=hours,
+        record_attempts=record_attempts,
+    )
+    return info
+
+
+def _check_stale_after(stale_after_seconds: float) -> None:
+    # Written so that NaN, for which every comparison is false, is refused too.
+    if not 0 < stale_after_seconds <= MAX_JOB_SECONDS:
+        raise ValueError(f"stale_after_seconds must be greater than zero and at most {MAX_JOB_SECONDS}")
+
+
+def _worker_infos(
+    rows: Sequence[JobWorker],
+    *,
+    now: datetime,
+    stale_after_seconds: float,
+    db: Session,
+    hours: int,
+    record_attempts: bool,
+) -> list[WorkerInfo]:
+    """Derive the telemetry of ``rows``, in order: status, active claims, and the outcome counts of the window."""
     instance_ids = [row.instance_id for row in rows]
     claim_rows = (
         db.execute(
@@ -210,17 +269,7 @@ def get_workers_summary(
                 last_finished_at=last_finished.get(row.instance_id),
             )
         )
-    return WorkersSummary(
-        stale_after_seconds=stale_after_seconds,
-        window_hours=hours,
-        claimed_by_stale_workers=claimed_by_stale,
-        total_workers=int(total_workers),
-        running=int(running),
-        stale=int(stale),
-        stopped=int(stopped),
-        workers=workers,
-        next_cursor=next_cursor,
-    )
+    return workers
 
 
 def _outcome_counts(counts: dict[str, int], record_attempts: bool) -> dict[str, int | None]:

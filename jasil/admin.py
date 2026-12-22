@@ -104,6 +104,7 @@ __all__ = [
     "get_event_log_summary",
     "get_job",
     "get_jobs_summary",
+    "get_worker",
     "get_worker_attempts",
     "get_workers_summary",
     "list_attempts",
@@ -116,6 +117,12 @@ __all__ = [
 
 def _check_window(hours: int) -> None:
     check_limit(hours, maximum=MAX_DASHBOARD_WINDOW_HOURS, name="hours")
+
+
+def _stale_after(stale_after_seconds: float | None) -> float:
+    if stale_after_seconds is not None:
+        return stale_after_seconds
+    return get_settings().jobs.heartbeat_interval_seconds * 3
 
 
 def get_jobs_summary(*, hours: int = 24, dead_letter_limit: int = 50) -> JobsSummary:
@@ -210,17 +217,49 @@ def get_workers_summary(
     import jasil.jobs._worker_registry as worker_registry
 
     _check_window(hours)
-    effective_stale_after = (
-        stale_after_seconds if stale_after_seconds is not None else get_settings().jobs.heartbeat_interval_seconds * 3
-    )
     now = platform_runtime.get_active_platform().clock.now()
     with jasil_orm.get_sessionmaker()() as db:
         return worker_registry.get_workers_summary(
             now=now,
-            stale_after_seconds=effective_stale_after,
+            stale_after_seconds=_stale_after(stale_after_seconds),
             db=db,
             limit=limit,
             cursor=cursor,
+            hours=hours,
+            record_attempts=get_settings().jobs.record_attempts,
+        )
+
+
+def get_worker(instance_id: str, *, stale_after_seconds: float | None = None, hours: int = 24) -> WorkerInfo | None:
+    """Return one worker with the same values :func:`get_workers_summary` gives for it.
+
+    The fleet totals are not computed, so this is the cheap way to watch a single worker.
+
+    Args:
+        instance_id: The worker instance id (``WorkerInfo.instance_id``).
+        stale_after_seconds: Maximum heartbeat age still considered running.
+            Defaults to three configured heartbeat intervals.
+        hours: Look-back window for the attempt counts and ``last_finished_at``, from 1 to 8784 (366 days).
+
+    Returns:
+        The worker, or ``None`` when it is unknown. The attempt counts are ``None`` when this process does not
+        record attempts.
+
+    Raises:
+        ValueError: When ``hours`` or ``stale_after_seconds`` is out of range.
+        RuntimeError: When no platform has been published, or when
+            ``jasil.orm.configure_sessionmaker`` has not run.
+    """
+    import jasil.jobs._worker_registry as worker_registry
+
+    _check_window(hours)
+    now = platform_runtime.get_active_platform().clock.now()
+    with jasil_orm.get_sessionmaker()() as db:
+        return worker_registry.get_worker(
+            instance_id,
+            now=now,
+            stale_after_seconds=_stale_after(stale_after_seconds),
+            db=db,
             hours=hours,
             record_attempts=get_settings().jobs.record_attempts,
         )

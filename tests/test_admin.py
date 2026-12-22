@@ -29,7 +29,7 @@ import jasil.settings as settings
 import jasil.testing as jasil_testing
 from jasil.audit.models import AuditLog
 from jasil.events import new_event
-from jasil.jobs.models import JobWorker, ProcessingJob
+from jasil.jobs.models import JobAttempt, JobWorker, ProcessingJob
 
 SUBSCRIBER = "invoice.render"
 
@@ -241,6 +241,96 @@ class TestWorkersSummary:
     def test_an_invalid_worker_cursor_is_refused(self, platform, cursor):
         with pytest.raises(ValueError, match="cursor"):
             jasil_admin.get_workers_summary(cursor=cursor)
+
+
+class TestGetWorker:
+    """One worker reads exactly as the summary lists it."""
+
+    @pytest.fixture(autouse=True)
+    def clock(self, tmp_path, session_factory):
+        clock = jasil_testing.FixedClock()
+        jasil_testing.install_test_platform(tmp_path, clock=clock)
+        return clock
+
+    @pytest.fixture
+    def workers(self, db, clock):
+        now = clock.now()
+        for name, beat_age, stopped in (("running", 5, False), ("stale", 3600, False), ("stopped", 3600, True)):
+            at = now - timedelta(seconds=beat_age)
+            db.add(
+                JobWorker(
+                    instance_id=name,
+                    started_at=now - timedelta(hours=3),
+                    last_heartbeat_at=at,
+                    stopped_at=at if stopped else None,
+                    queues=["mail"],
+                    role="mailer",
+                    label=f"{name}-1",
+                    worker_metadata={"zone": "a"},
+                )
+            )
+            for index, (outcome, hours_ago) in enumerate((("completed", 1), ("failed", 2), ("completed", 30))):
+                finished_at = now - timedelta(hours=hours_ago)
+                db.add(
+                    JobAttempt(
+                        id=f"{name}-{index}",
+                        job_id=f"job-{name}-{index}",
+                        event_id="event-1",
+                        event_type="order.created",
+                        subscriber_id=SUBSCRIBER,
+                        queue="mail",
+                        attempt=1,
+                        worker_id=name,
+                        claimed_at=finished_at,
+                        finished_at=finished_at,
+                        outcome=outcome,
+                    )
+                )
+            event = new_event("order.created", {}, source="test", now=now)
+            jobs_crud.insert_job(event, SUBSCRIBER, max_attempts=1, now=now, db=db)
+            jobs_crud.claim_jobs(worker_id=name, limit=1, lease_seconds=60, now=now, db=db, record_attempts=False)
+        db.commit()
+
+    @pytest.mark.parametrize("name", ["running", "stale", "stopped"])
+    @pytest.mark.parametrize("arguments", [{}, {"hours": 48}, {"stale_after_seconds": 1}])
+    def test_it_equals_the_workers_entry_in_the_summary(self, workers, name, arguments):
+        listed = {worker.instance_id: worker for worker in jasil_admin.get_workers_summary(**arguments).workers}
+
+        assert jasil_admin.get_worker(name, **arguments) == listed[name]
+
+    def test_it_reports_the_status_claims_and_windowed_counts(self, workers):
+        found = {name: jasil_admin.get_worker(name) for name in ("running", "stale", "stopped")}
+
+        assert {name: worker.status for name, worker in found.items()} == {
+            "running": "running",
+            "stale": "stale",
+            "stopped": "stopped",
+        }
+        assert {(worker.active_claimed_jobs, worker.completed, worker.failed) for worker in found.values()} == {
+            (1, 1, 1)
+        }
+
+    def test_an_unknown_worker_is_none(self, workers):
+        assert jasil_admin.get_worker("nope") is None
+
+    def test_the_counts_are_none_when_attempts_are_not_recorded(self, workers, tmp_path, clock):
+        jasil_testing.install_test_platform(
+            tmp_path, clock=clock, settings=settings.JasilSettings(jobs=settings.JobSettings(record_attempts=False))
+        )
+
+        worker = jasil_admin.get_worker("running")
+
+        assert (worker.completed, worker.failed, worker.last_finished_at) == (None, None, None)
+
+    @pytest.mark.parametrize("stale_after_seconds", [0, -1, float("nan"), float("inf")])
+    def test_an_unusable_stale_threshold_is_refused(self, stale_after_seconds):
+        with pytest.raises(ValueError, match="stale_after_seconds"):
+            jasil_admin.get_worker("nope", stale_after_seconds=stale_after_seconds)
+
+    @pytest.mark.parametrize("hours", [0, 8785])
+    def test_a_window_out_of_range_is_refused(self, hours):
+        with pytest.raises(ValueError, match="hours"):
+            jasil_admin.get_worker("nope", hours=hours)
 
 
 class TestTheWindowEndsAtThePlatformClock:
@@ -664,6 +754,7 @@ class TestItOwnsItsSessions:
             jasil_admin.get_jobs_summary,
             jasil_admin.get_event_log_summary,
             jasil_admin.get_workers_summary,
+            jasil_admin.get_worker,
         ],
     )
     def test_no_read_accepts_a_session(self, function):
