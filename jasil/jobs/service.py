@@ -17,7 +17,7 @@ jobs (and have migrated the tables); otherwise they poll for work that never com
 import logging
 import threading
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any
 
 import jasil.jobs.registry as jobs_registry
@@ -145,6 +145,7 @@ def run_job_worker(
     label: str | None = None,
     metadata: dict[str, Any] | None = None,
     stop: threading.Event | None = None,
+    on_tick: Callable[[], None] | None = None,
 ) -> None:
     """Run a blocking standalone durable-job worker.
 
@@ -164,6 +165,12 @@ def run_job_worker(
         label: Optional host-supplied operator label.
         metadata: Optional host-supplied neutral metadata.
         stop: Event ending the loop; a new unset event is used when omitted.
+        on_tick: Liveness callback, called on the loop's own thread before each
+            batch and before each job in it, also while the database is
+            unreachable. It is not called while a handler runs. It must be fast
+            and must not block, for example by storing ``time.monotonic()``:
+            the loop waits for it. An ``Exception`` it raises is logged, once
+            per run of consecutive failures, and the worker carries on.
 
     Raises:
         RuntimeError: When ``job_worker_mode`` is not ``standalone``, or when the
@@ -182,6 +189,7 @@ def run_job_worker(
         poll_interval_seconds=jobs.poll_interval_seconds,
         stop=stop or threading.Event(),
         heartbeat=heartbeat,
+        on_tick=on_tick,
     )
 
 

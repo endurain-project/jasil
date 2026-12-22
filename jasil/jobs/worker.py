@@ -184,12 +184,38 @@ class WorkerHeartbeat:
             self.beat()
 
 
+class _TickGuard:
+    """Calls the host's ``on_tick`` and logs its failures, once per run of consecutive ones.
+
+    One guard serves the batch and the job ticks of a worker, so a callback that
+    always fails is one record rather than one per poll.
+    """
+
+    def __init__(self, on_tick: Callable[[], None]) -> None:
+        self._on_tick = on_tick
+        self._failing = False
+
+    def __call__(self) -> None:
+        """Run one tick. Only a ``BaseException`` that is not an ``Exception`` propagates."""
+        try:
+            self._on_tick()
+        except Exception as error:
+            if not self._failing:
+                self._failing = True
+                logger.error("Durable job worker on_tick callback failed; the worker carries on", exc_info=error)
+        else:
+            if self._failing:
+                self._failing = False
+                logger.info("Durable job worker on_tick callback succeeded again")
+
+
 def run_worker(
     runner: JobRunner,
     *,
     poll_interval_seconds: float,
     stop: threading.Event,
     heartbeat: WorkerHeartbeat | None = None,
+    on_tick: Callable[[], None] | None = None,
 ) -> None:
     """
     Claim and process jobs until ``stop`` is set.
@@ -208,6 +234,10 @@ def run_worker(
         stop: Event that ends the loop when set.
         heartbeat: The worker's heartbeat, started before the loop and
             stopped after it. Omit it only for a runner that holds no leases.
+        on_tick: Called on this thread before each batch and before each job,
+            and never by the heartbeat, so a stuck loop stops ticking. An
+            ``Exception`` it raises is logged once per run of consecutive
+            failures, and the loop continues.
 
     Returns:
         None.
@@ -216,10 +246,13 @@ def run_worker(
     if heartbeat is not None:
         heartbeat.start()
     database_unreachable = False
+    tick = None if on_tick is None else _TickGuard(on_tick)
     try:
         while not stop.is_set():
             try:
-                processed = runner.run_once(stop)
+                if tick is not None:
+                    tick()
+                processed = runner.run_once(stop, tick)
             except Exception as error:
                 processed = 0
                 if not is_database_unavailable(error):

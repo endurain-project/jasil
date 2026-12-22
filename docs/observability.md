@@ -116,6 +116,11 @@ Status is derived when read:
 | `stale` | No graceful stop and heartbeat age exceeds the threshold. |
 | `stopped` | The worker recorded a graceful stop. |
 
+`running` proves that the process and its leases are alive, not that the worker loop
+is progressing: the heartbeat has its own thread and keeps beating while a handler
+is stuck. To detect a stuck loop, use the `on_tick` callback of `run_job_worker`; see
+[Worker liveness](durable-jobs.md#worker-liveness).
+
 The default stale threshold is three configured heartbeat intervals; an
 operator can pass `stale_after_seconds=` explicitly. Status totals cover every
 retained worker, while `workers` is a cursor-paginated page of 100 by default and

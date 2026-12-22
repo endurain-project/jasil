@@ -23,7 +23,7 @@ from jasil._core.threads import STOP_JOIN_TIMEOUT_SECONDS, signal_and_join
 from jasil._core.timestamps import as_utc
 from jasil.events import new_event
 from jasil.jobs._worker_metadata import MAX_WORKER_METADATA_BYTES
-from jasil.jobs.models import JobWorker
+from jasil.jobs.models import JobWorker, ProcessingJob
 from jasil.jobs.registry import JobHandlerRegistry
 from jasil.jobs.runner import JobRunner
 from jasil.jobs.worker import BackgroundWorker, WorkerHeartbeat, WorkerTelemetry, run_worker
@@ -58,7 +58,7 @@ class ScriptedRunner:
         self._stop = stop
         self.calls = 0
 
-    def run_once(self, stop=None) -> int:
+    def run_once(self, stop=None, on_tick=None) -> int:
         self.calls += 1
         if not self._script:
             self._stop.set()
@@ -209,10 +209,10 @@ def _outage_records(caplog) -> list[logging.LogRecord]:
     ]
 
 
-def _job_runner(session_factory) -> JobRunner:
+def _job_runner(session_factory, *, handler=lambda _event: None, batch_size=1) -> JobRunner:
     """A real runner with one subscriber: a worker with no handler claims nothing and never reaches the database."""
     registry = JobHandlerRegistry()
-    registry.register("work.created", "handler", lambda _event: None)
+    registry.register("work.created", "handler", handler)
     return JobRunner(
         registry=registry,
         clock=StepClock(),
@@ -221,7 +221,7 @@ def _job_runner(session_factory) -> JobRunner:
         lease_seconds=60,
         max_runtime_seconds=600,
         heartbeat_interval_seconds=15,
-        batch_size=1,
+        batch_size=batch_size,
         backoff_base_seconds=1,
         backoff_max_seconds=2,
     )
@@ -252,13 +252,216 @@ class OutageRunner:
         self._stop = stop
         self._down = list(down)
 
-    def run_once(self, stop=None) -> int:
+    def run_once(self, stop=None, on_tick=None) -> int:
         self._database.is_down = self._down.pop(0)
         try:
-            return self._runner.run_once(stop)
+            return self._runner.run_once(stop, on_tick)
         finally:
             if not self._down:
                 self._stop.set()
+
+
+class BeatSignal:
+    """Telemetry that reports the first heartbeat begun after ``armed`` is set."""
+
+    def __init__(self, armed: threading.Event) -> None:
+        self._armed = armed
+        self.beaten = threading.Event()
+
+    def record_start(self) -> None:
+        pass
+
+    def record_heartbeat(self) -> None:
+        if self._armed.is_set():
+            self.beaten.set()
+
+    def record_stop(self) -> None:
+        pass
+
+
+class TestOnTick:
+    def _enqueue(self, session_factory, count: int) -> None:
+        with session_factory() as db:
+            for _ in range(count):
+                jobs_crud.insert_job(
+                    new_event("work.created", {}, source="test"), "handler", max_attempts=3, now=T0, db=db
+                )
+
+    def _jobs(self, session_factory) -> list[tuple[str, int]]:
+        """Every job's status and attempts, sorted."""
+        with session_factory() as db:
+            return sorted((job.status, job.attempts) for job in db.query(ProcessingJob))
+
+    def _tick_records(self, caplog) -> list[logging.LogRecord]:
+        return [record for record in _outage_records(caplog) if "on_tick" in record.getMessage()]
+
+    def test_an_idle_worker_ticks_before_every_poll(self):
+        stop = RecordingEvent()
+        runner = ScriptedRunner([0, 0], stop)
+        polls_before_tick = []
+
+        run_worker(runner, poll_interval_seconds=0, stop=stop, on_tick=lambda: polls_before_tick.append(runner.calls))
+
+        assert polls_before_tick == [0, 1, 2]
+        assert stop.waits == [0, 0, 0]
+
+    def test_a_batch_ticks_before_each_job(self, session_factory):
+        stop = threading.Event()
+        calls = []
+
+        def handle(_event):
+            calls.append("job")
+            if calls.count("job") == 3:
+                stop.set()
+
+        self._enqueue(session_factory, 3)
+        runner = _job_runner(session_factory, handler=handle, batch_size=3)
+
+        run_worker(runner, poll_interval_seconds=NEVER, stop=stop, on_tick=lambda: calls.append("tick"))
+
+        assert calls == ["tick", "tick", "job", "tick", "job", "tick", "job"]
+
+    def test_a_blocked_handler_silences_the_ticks_but_not_the_heartbeat(self, threaded_session_factory):
+        """The heartbeat proves the process alive; only the loop's own thread can prove the loop is moving."""
+        handler_started, release_handler, ticked_again = threading.Event(), threading.Event(), threading.Event()
+        stop = threading.Event()
+        tick_threads = []
+
+        def handle(_event):
+            handler_started.set()
+            assert release_handler.wait(timeout=WAIT_TIMEOUT)
+
+        def on_tick():
+            tick_threads.append(threading.current_thread())
+            if release_handler.is_set():
+                ticked_again.set()
+
+        self._enqueue(threaded_session_factory, 1)
+        runner = _job_runner(threaded_session_factory, handler=handle)
+        telemetry = BeatSignal(armed=handler_started)
+        thread = threading.Thread(
+            target=run_worker,
+            args=(runner,),
+            kwargs={
+                "poll_interval_seconds": NEVER,
+                "stop": stop,
+                "heartbeat": WorkerHeartbeat(leases=runner.leases, interval_seconds=0.01, telemetry=telemetry),
+                "on_tick": on_tick,
+            },
+        )
+        thread.start()
+        try:
+            assert handler_started.wait(timeout=WAIT_TIMEOUT)
+            assert telemetry.beaten.wait(timeout=WAIT_TIMEOUT)
+            ticks_while_blocked = len(tick_threads)
+            release_handler.set()
+            assert ticked_again.wait(timeout=WAIT_TIMEOUT)
+        finally:
+            stop.set()
+            release_handler.set()
+            thread.join(timeout=WAIT_TIMEOUT)
+
+        assert not thread.is_alive()
+        assert ticks_while_blocked == 2  # before the batch and before the job, both ahead of the handler
+        assert set(tick_threads) == {thread}
+
+    def test_ticks_continue_while_the_database_is_unreachable(self, session_factory, unreachable_session_factory):
+        """The loop is alive and retrying, so a restart would not help."""
+        database = SwitchableDatabase(up=session_factory, down=unreachable_session_factory)
+        stop = threading.Event()
+        runner = OutageRunner(_job_runner(database), database, stop, down=[True, True, True])
+        ticks = []
+
+        run_worker(runner, poll_interval_seconds=0, stop=stop, on_tick=lambda: ticks.append(None))
+
+        assert len(ticks) == 3
+
+    def test_a_raising_callback_is_logged_once_and_the_jobs_complete(self, session_factory, caplog):
+        stop = threading.Event()
+        handled = []
+        broken = RuntimeError("probe file is read-only")
+
+        def handle(_event):
+            handled.append(None)
+            if len(handled) == 3:
+                stop.set()
+
+        def on_tick():
+            raise broken
+
+        self._enqueue(session_factory, 3)
+        runner = _job_runner(session_factory, handler=handle, batch_size=3)
+
+        with caplog.at_level("DEBUG", logger="jasil"):
+            run_worker(runner, poll_interval_seconds=NEVER, stop=stop, on_tick=on_tick)
+
+        assert self._jobs(session_factory) == [(jobs_crud.STATUS_COMPLETED, 1)] * 3
+        [record] = [record for record in caplog.records if record.levelno >= logging.WARNING]
+        assert record.levelname == "ERROR"
+        assert record.exc_info[1] is broken
+
+    def test_each_run_of_callback_failures_is_logged_once_with_its_recovery(self, caplog):
+        stop = threading.Event()
+        outcomes = [RuntimeError("a"), RuntimeError("b"), None, None, RuntimeError("c")]
+
+        def on_tick():
+            if (error := outcomes.pop(0)) is not None:
+                raise error
+
+        with caplog.at_level("DEBUG", logger="jasil"):
+            run_worker(ScriptedRunner([0] * 4, stop), poll_interval_seconds=0, stop=stop, on_tick=on_tick)
+
+        assert outcomes == []
+        assert [record.levelname for record in self._tick_records(caplog)] == ["ERROR", "INFO", "ERROR"]
+
+    def test_an_exit_from_the_callback_ends_the_worker_and_releases_its_jobs(self, session_factory, caplog):
+        ticks = []
+
+        def on_tick():
+            ticks.append(None)
+            if len(ticks) == 3:  # before the batch, before the first job, before the second
+                raise SystemExit(3)
+
+        self._enqueue(session_factory, 3)
+        runner = _job_runner(session_factory, batch_size=3)
+
+        with caplog.at_level("ERROR"), pytest.raises(SystemExit):
+            run_worker(runner, poll_interval_seconds=NEVER, stop=threading.Event(), on_tick=on_tick)
+
+        assert "Durable job worker stopped by SystemExit" in caplog.text
+        assert self._jobs(session_factory) == [
+            (jobs_crud.STATUS_COMPLETED, 1),
+            (jobs_crud.STATUS_PENDING, 0),
+            (jobs_crud.STATUS_PENDING, 0),
+        ]
+
+    def test_a_stop_during_a_batch_releases_the_jobs_not_started(self, session_factory):
+        stop = threading.Event()
+        self._enqueue(session_factory, 3)
+        runner = _job_runner(session_factory, handler=lambda _event: stop.set(), batch_size=3)
+
+        run_worker(runner, poll_interval_seconds=NEVER, stop=stop, on_tick=lambda: None)
+
+        assert self._jobs(session_factory) == [
+            (jobs_crud.STATUS_COMPLETED, 1),
+            (jobs_crud.STATUS_PENDING, 0),
+            (jobs_crud.STATUS_PENDING, 0),
+        ]
+
+    def test_a_stop_set_during_a_tick_keeps_the_job_it_precedes_from_starting(self, session_factory):
+        stop = threading.Event()
+        ticks = []
+
+        def on_tick():
+            ticks.append(None)
+            if len(ticks) == 2:  # before the batch, then before the first job
+                stop.set()
+
+        self._enqueue(session_factory, 2)
+
+        run_worker(_job_runner(session_factory, batch_size=2), poll_interval_seconds=NEVER, stop=stop, on_tick=on_tick)
+
+        assert self._jobs(session_factory) == [(jobs_crud.STATUS_PENDING, 0)] * 2
 
 
 class SignallingRunner:
@@ -268,7 +471,7 @@ class SignallingRunner:
         self.ran = threading.Event()
         self.thread_name: str | None = None
 
-    def run_once(self, stop=None) -> int:
+    def run_once(self, stop=None, on_tick=None) -> int:
         self.thread_name = threading.current_thread().name
         self.ran.set()
         return 0
@@ -281,7 +484,7 @@ class BlockingRunner:
         self.started = threading.Event()
         self.release = threading.Event()
 
-    def run_once(self, stop=None) -> int:
+    def run_once(self, stop=None, on_tick=None) -> int:
         self.started.set()
         assert self.release.wait(timeout=WAIT_TIMEOUT)
         return 1

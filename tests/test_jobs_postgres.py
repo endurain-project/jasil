@@ -7,6 +7,7 @@ or session is mocked here.
 
 import logging
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
@@ -397,10 +398,10 @@ class _Iterations:
         self._stop = stop
         self._remaining = count
 
-    def run_once(self, stop: threading.Event | None = None) -> int:
+    def run_once(self, stop: threading.Event | None = None, on_tick: Callable[[], None] | None = None) -> int:
         self._remaining -= 1
         try:
-            return self._runner.run_once(stop)
+            return self._runner.run_once(stop, on_tick)
         finally:
             if self._remaining == 0:
                 self._stop.set()
