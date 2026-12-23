@@ -94,10 +94,13 @@ class _S3UploadState:
 _S3_ERRORS = (Boto3Error, BotoCoreError, ClientError, ResponseParserError)
 
 
-#: Error codes asking the caller to slow down or try again, whatever HTTP status the store sent them with.
+#: Error codes asking the caller to slow down or try again, whatever HTTP status the store sent them with. The two
+#: conflicts are a 409, which S3 also answers for a refusal such as ``BucketNotEmpty``, so the status does not tell.
 _RETRY_LATER_CODES = frozenset(
     {
+        "ConditionalRequestConflict",
         "InternalError",
+        "OperationAborted",
         "RequestLimitExceeded",
         "RequestTimeout",
         "ServiceUnavailable",
@@ -119,9 +122,9 @@ def _is_transient(error: BaseException) -> bool:
     """Whether S3 failed in a way the same call survives once it recovers, rather than refusing the call.
 
     Transient: no connection, a timeout or a broken response stream, an answer of 5xx, 408 or 429, a throttling or
-    retry-later code, and a local ``OSError`` while staging a part. Everything else is a refusal: a 4xx such as
-    ``AccessDenied`` or ``NoSuchBucket``, missing credentials or region, a request botocore would not send, a
-    malformed 2xx body (not S3 answering) and an invalid upload manifest.
+    retry-later code (a conflict with a concurrent request included), and a local ``OSError`` while staging a part.
+    Everything else is a refusal: a 4xx such as ``AccessDenied`` or ``NoSuchBucket``, missing credentials or region,
+    a request botocore would not send, a malformed 2xx body (not S3 answering) and an invalid upload manifest.
     """
     if isinstance(error, ClientError):
         return _retry_later(_error_code(error), error.response.get("ResponseMetadata", {}).get("HTTPStatusCode"))

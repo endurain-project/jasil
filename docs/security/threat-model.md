@@ -218,7 +218,7 @@ authorization.
 ## SQL injection (CWE-89)
 
 **Not a surface.** Every query is SQLAlchemy Core or ORM with bound parameters.
-The raw SQL in the package (the advisory-lock and migration-lock statements, the
+The raw SQL in the package (the advisory-lock, named-lock and migration-lock statements, the
 audit maintenance calls) passes every value as a bound parameter. The audit DDL
 and `grants_sql` / `retention_floor_sql` render role, schema and application names into SQL,
 always as quoted identifiers or literals; a schema name holding `$` is refused,
@@ -273,9 +273,9 @@ a replay.
 **Mitigations.** `(event_id, subscriber_id)` uniqueness makes the fan-out
 idempotent; the claim is a compare-and-set so two workers cannot take the same
 row; a running worker's heartbeat renews its leases, so a slow healthy handler is
-not requeued and run a second time; and a handler whose lease is lost is
-signalled (`jasil.jobs.lease_lost`) and its result discarded by the claim's
-worker-id and attempt guard. What remains is a database partition, a handler
+not requeued and run a second time; a handler whose lease is lost is signalled
+(`jasil.jobs.raise_if_lease_lost`); and once another worker has taken the job, the
+claim's worker-id and attempt guard discards the first one's result. What remains is a database partition, a handler
 that ignores the signal mid-side-effect, and a handler abandoned past
 `jobs.max_runtime_seconds`.
 
@@ -375,7 +375,8 @@ replica skip audit maintenance; holding the partition functions' lock makes them
 `lock_timeout`. Where `PUBLIC` may still create tables in the audit schema, as it may in the `public` schema of a
 database upgraded from PostgreSQL 14 or older, or created from such a cluster's upgraded `template1`, anyone can
 also create a table under a future partition's name, which `jasil_audit_ensure_partitions` then refuses. MySQL
-and MariaDB named locks (`GET_LOCK`) are open to every account in the same way. Either way maintenance makes no
+and MariaDB named locks (`GET_LOCK`), the `mysql-named://` maintenance lock included, are open to every account
+of the server in the same way. Either way maintenance makes no
 new partitions (`ensure_partitions()` does not take the maintenance lock, but it does take the functions' lock,
 and raises), and once `partition_days_ahead` days pass, audited writes fail. Check the audit schema's privileges
 (`\dn+` in `psql`) rather than inferring them from the server version, revoke `CREATE` on it from `PUBLIC`, keep

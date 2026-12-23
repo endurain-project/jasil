@@ -28,11 +28,11 @@ def is_database_unavailable(error: BaseException) -> bool:
     True for an exhausted connection pool, for a connection SQLAlchemy invalidated as a disconnect, and for these
     driver errors:
 
-    - A driver that reports a SQLSTATE (psycopg, psycopg2): SQLSTATE class ``08``, ``57P01``, ``57P02``, ``57P03``
-      or ``53300``, or an ``OperationalError`` with no SQLSTATE at all. Every server error carries one, so a missing
-      SQLSTATE means the driver lost the connection or was refused it.
-    - A MySQL driver that reports only error numbers (PyMySQL, mysqlclient): an ``OperationalError`` with a client
-      error number (2000-2999). Server errors such as a deadlock are ``OperationalError`` too and stay False.
+    - A driver that reports a SQLSTATE (psycopg, psycopg2, PyMySQL): SQLSTATE class ``08``, ``57P01``, ``57P02``,
+      ``57P03`` or ``53300``, or an ``OperationalError`` with no SQLSTATE at all. Every server error carries one, so
+      a missing SQLSTATE means the driver lost the connection or was refused it.
+    - A MySQL driver that reports only error numbers (mysqlclient): an ``OperationalError`` with a client error
+      number (2000-2999). Server errors such as a deadlock are ``OperationalError`` too and stay False.
 
     Args:
         error: The exception a database call raised.

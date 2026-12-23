@@ -257,8 +257,8 @@ def get_engine() -> Any:
 
     That is the session factory's ``bind``, or, for a factory that routes engines
     with ``binds=``, the engine its rules give JASIL's models once
-    :func:`map_models` has mapped them. Needed by the Postgres advisory-lock
-    backend, which holds a dedicated connection for the lifetime of a lock and so
+    :func:`map_models` has mapped them. Needed by the database-lock
+    backends, which hold a dedicated connection for the lifetime of a lock and so
     cannot work through a session.
 
     Raises:
@@ -278,7 +278,7 @@ def get_engine() -> Any:
                 cause = "gives its tables no engine: pass bind= to sessionmaker(...), or a binds= rule for their base"
             raise RuntimeError(
                 f"JASIL's session factory {cause}, so capabilities needing a raw connection (the postgres-advisory "
-                "lock) can reach it."
+                "and mysql-named locks) can reach it."
             ) from None
     return bind.engine if isinstance(bind, Connection) else bind
 

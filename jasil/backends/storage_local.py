@@ -8,7 +8,7 @@ import math
 import os
 import shutil
 import stat
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -53,7 +53,12 @@ _OBJECT_KEY_FILE = "key"
 _UPLOADS_DIRECTORY = UPLOAD_STAGING_AREA
 _UPLOAD_MANIFEST = "session.json"
 _UPLOAD_PARTS_DIRECTORY = "parts"
-_PLAIN_TEMP_PREFIX = ".jasil-plain-write-"
+_WRITE_TEMP_PREFIX = ".jasil-plain-write-"
+#: What making or using a directory raises when another process prunes, removes or makes it at that moment; macOS also
+#: says ``EINVAL``.
+_RACE_ERRORS = frozenset({errno.ENOENT, errno.EEXIST, errno.ENOTEMPTY, errno.EINVAL})
+#: How often a step lost to such a race is taken. Losing it means another process got its own step done.
+_RACE_ATTEMPTS = 10
 _UPLOAD_MIN_PART_SIZE = 5 * 1024 * 1024
 _UPLOAD_MAX_PART_SIZE = 5 * 1024 * 1024 * 1024
 _UPLOAD_MAX_PARTS = 10_000
@@ -171,7 +176,7 @@ class LocalStorage:
     def _resolve_plain(self, area: str, key: str) -> Path:
         check_area(area)
         check_segment(key, "key")
-        if self._is_plain_temporary_name(key.rsplit("/", 1)[-1]):
+        if self._is_temporary_name(key.rsplit("/", 1)[-1]):
             raise ValueError("Storage key uses a reserved local staging name")
         try:
             base = self._base.resolve()
@@ -188,25 +193,29 @@ class LocalStorage:
         return candidate
 
     def _write_identity(self, path: Path, value: str) -> None:
+        """Make sure the identity file ``path`` holds ``value``; its directory must exist.
+
+        Raises:
+            StorageBackendUnavailableError: When the file is a symbolic link or holds another value.
+            OSError: When the file cannot be read or written.
+        """
+        if path.is_symlink():
+            raise StorageBackendUnavailableError("Local storage object identity path is unsafe", transient=False)
         try:
-            if path.is_symlink():
-                raise StorageBackendUnavailableError("Local storage object identity path is unsafe", transient=False)
             existing = path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            temporary_path = path.with_name(f".{path.name}.{uuid4().hex}")
+            temporary_path = self._temporary_path(path)
             try:
-                _make_directories(path.parent)
                 with temporary_path.open("x", encoding="utf-8") as handle:
                     handle.write(value)
                     _sync(handle)
-                self._install(temporary_path, path)
-            except OSError as error:
+                os.replace(temporary_path, path)
+            except OSError:
                 with suppress(OSError):
                     temporary_path.unlink(missing_ok=True)
-                raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
+                raise
+            _sync_directory(path.parent)
             return
-        except OSError as error:
-            raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
         if existing != value:
             raise StorageBackendUnavailableError(
                 "Local storage object identity does not match its address", transient=False
@@ -218,14 +227,17 @@ class LocalStorage:
             self._check_plain_key_conflicts(area, key, path)
             return path
         path = self._resolve(area, key)
-        self._write_object_identities(area, key, path)
-        return path
-
-    def _write_object_identities(self, area: str, key: str, path: Path) -> None:
-        """Make sure the area and key identity files beside an opaque object exist; idempotent."""
         area_file = self._resolve_area(area).parent / _OBJECT_AREA_FILE
-        self._write_identity(area_file, area)
-        self._write_identity(path.parent / _OBJECT_KEY_FILE, key)
+
+        def write_area_identity() -> None:
+            _make_directories(area_file.parent)
+            self._write_identity(area_file, area)
+
+        try:
+            _retry_races(write_area_identity)
+        except OSError as error:
+            raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
+        return path
 
     def _names_another_entry(self, area: str, key: str) -> bool:
         """Whether the flat-layout path of ``area``/``key`` reaches an existing entry whose name is spelled differently.
@@ -289,31 +301,30 @@ class LocalStorage:
         """Build the error for a key that cannot coexist with a path prefix."""
         return StorageKeyConflictError(f"Storage key has a file/directory conflict: {area}/{key}")
 
-    def _temporary_object_path(self, area: str, destination: Path) -> Path:
-        """Choose a same-filesystem temporary path outside plain listings."""
-        if area not in self._plain_areas:
-            return destination.with_name(f".{destination.name}.{uuid4().hex}")
+    def _temporary_path(self, destination: Path) -> Path:
+        """Choose where to write a file before it is moved to ``destination``, on the same filesystem.
+
+        That is the staging root, outside every listing, where :meth:`cleanup_uploads` finds what a crash left and
+        no concurrent delete prunes the directory. A destination on another filesystem is staged beside itself.
+        """
         try:
             staging_root = self._upload_root()
             staging_root.mkdir(parents=True, exist_ok=True)
-            destination_parent = destination.parent
-            while not destination_parent.exists():
-                destination_parent = destination_parent.parent
-            if staging_root.stat().st_dev == destination_parent.stat().st_dev:
-                return staging_root / f"{_PLAIN_TEMP_PREFIX}{uuid4().hex}.tmp"
+            if staging_root.stat().st_dev == _device_of_nearest(destination.parent):
+                return staging_root / f"{_WRITE_TEMP_PREFIX}{uuid4().hex}.tmp"
         except OSError as error:
             raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
         try:
             _make_directories(destination.parent)
         except OSError as error:
             raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
-        return destination.with_name(f"{_PLAIN_TEMP_PREFIX}{uuid4().hex}.tmp")
+        return destination.with_name(f"{_WRITE_TEMP_PREFIX}{uuid4().hex}.tmp")
 
     @staticmethod
-    def _is_plain_temporary_name(name: str) -> bool:
-        if not name.startswith(_PLAIN_TEMP_PREFIX) or not name.endswith(".tmp"):
+    def _is_temporary_name(name: str) -> bool:
+        if not name.startswith(_WRITE_TEMP_PREFIX) or not name.endswith(".tmp"):
             return False
-        token = name.removeprefix(_PLAIN_TEMP_PREFIX).removesuffix(".tmp")
+        token = name.removeprefix(_WRITE_TEMP_PREFIX).removesuffix(".tmp")
         if len(token) != 32:
             return False
         try:
@@ -321,24 +332,10 @@ class LocalStorage:
         except ValueError:
             return False
 
-    def _abandon_new_object(self, area: str, key: str, path: Path) -> None:
-        """After a failed write, remove what preparing it left of an object that was never committed.
-
-        The identity file of an opaque object is written before its payload, so a refused or failed write of a
-        new key would otherwise leave it, and the directories around it, for good. An existing object keeps its.
-        """
-        if area not in self._plain_areas:
-            with suppress(OSError, StorageBackendUnavailableError):
-                if not path.exists():
-                    self._remove_key_identity(key, path)
-        self._prune_empty_directories(path.parent)
-
     def _write_object_bytes(self, area: str, key: str, path: Path, data: bytes) -> None:
         """Write ``data`` to a temporary file and move it over ``path``, so a failed overwrite leaves the old bytes."""
-        temporary_path = self._temporary_object_path(area, path)
+        temporary_path = self._temporary_path(path)
         try:
-            if temporary_path.parent == path.parent:
-                _make_directories(path.parent)
             with temporary_path.open("xb") as destination:
                 destination.write(data)
                 _sync(destination)
@@ -346,82 +343,103 @@ class LocalStorage:
         except OSError as error:
             with suppress(OSError):
                 temporary_path.unlink(missing_ok=True)
-            self._abandon_new_object(area, key, path)
+            self._prune_empty_directories(path.parent)
             raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
 
     @staticmethod
     def _install(temporary_path: Path, destination: Path) -> None:
-        """Atomically move a synced temporary file over ``destination`` and make the new name durable.
+        """Atomically move a synced temporary file over ``destination`` and make the new name durable."""
 
-        Recreates a parent that a concurrent prune removed, once.
-        """
-        for attempt in range(2):
+        def install() -> None:
             _make_directories(destination.parent)
-            try:
-                os.replace(temporary_path, destination)
-                break
-            except FileNotFoundError:
-                if attempt:
-                    raise
+            os.replace(temporary_path, destination)
+
+        _retry_races(install)
         _sync_directory(destination.parent)
 
     def _install_object(self, area: str, key: str, temporary_path: Path, destination: Path) -> None:
         """Publish a synced temporary file as the object ``area``/``key`` and make the new name durable.
 
-        An opaque object is installed with :meth:`_install`. A plain area is published with a hard link, which
-        fails when the name exists under any spelling the filesystem folds together, so of two first writes of
-        keys that differ only in spelling exactly one wins; the other raises ``StorageKeyConflictError``. An
-        existing entry of the same spelling is replaced. Recreates a parent that a concurrent prune removed, once.
-
         Raises:
-            StorageKeyConflictError: When the key names an existing entry under another spelling.
-            OSError: When the filesystem refuses the write, including one without hard links.
+            StorageKeyConflictError: When a plain key names an existing entry under another spelling.
+            StorageBackendUnavailableError: When the identity of an existing opaque object is not this key's.
+            OSError: When the filesystem refuses the write, including one without hard links for a plain area.
         """
-        if area not in self._plain_areas:
-            self._install(temporary_path, destination)
-            return
-        for attempt in range(2):
-            _make_directories(destination.parent)
-            try:
-                if self._names_another_entry(area, key):
-                    raise self._spelling_conflict(area, key)
-                try:
-                    os.link(temporary_path, destination)
-                except FileExistsError:
-                    if self._names_another_entry(area, key):
-                        raise self._spelling_conflict(area, key) from None
-                    os.replace(temporary_path, destination)
-                else:
-                    temporary_path.unlink()
-                break
-            except FileNotFoundError:
-                if attempt:
-                    raise
-            except (StorageKeyConflictError, StorageBackendUnavailableError):
-                with suppress(OSError):
-                    temporary_path.unlink(missing_ok=True)
-                raise
+        try:
+            if area in self._plain_areas:
+                _retry_races(lambda: self._publish_plain(area, key, temporary_path, destination))
+            else:
+                _retry_races(lambda: self._publish_opaque(key, temporary_path, destination))
+        except (StorageKeyConflictError, StorageBackendUnavailableError):
+            with suppress(OSError):
+                temporary_path.unlink(missing_ok=True)
+            raise
         _sync_directory(destination.parent)
 
-    def _finish_commit(self, area: str, key: str) -> None:
-        """Settle a freshly committed object: keep its identity and remove the prior representation.
+    def _publish_plain(self, area: str, key: str, temporary_path: Path, destination: Path) -> None:
+        """Move a file into place in a plain area.
 
-        An opaque object's identity files are written before its payload, so a delete running in between
-        removes them and the payload would be published without any; writing them again, now that the payload
-        is in place, leaves a committed object that can always be read.
+        It is published with a hard link, which fails when the name exists under any spelling the filesystem folds
+        together, so of two first writes of keys that differ only in spelling exactly one wins; the other raises
+        ``StorageKeyConflictError``. An existing entry of the same spelling is replaced.
         """
+        _make_directories(destination.parent)
+        if self._names_another_entry(area, key):
+            raise self._spelling_conflict(area, key)
+        try:
+            os.link(temporary_path, destination)
+        except FileExistsError:
+            if self._names_another_entry(area, key):
+                raise self._spelling_conflict(area, key) from None
+            os.replace(temporary_path, destination)
+        else:
+            temporary_path.unlink()
+
+    def _publish_opaque(self, key: str, temporary_path: Path, path: Path) -> None:
+        """Move a file into place as the opaque payload ``path``, never visible without the key identity beside it.
+
+        The directory of a new object is filled in the staging root and renamed into place, and
+        :meth:`_remove_opaque_object` renames it away whole, so one that exists holds the identity. The payload
+        is back at ``temporary_path`` after an ``OSError``.
+        """
+        directory = path.parent
+        if directory.exists():
+            self._write_identity(directory / _OBJECT_KEY_FILE, key)
+            os.replace(temporary_path, path)
+            return
+        staged = self._temporary_path(directory)
+        staged.mkdir()
+        try:
+            self._write_identity(staged / _OBJECT_KEY_FILE, key)
+            os.replace(temporary_path, staged / _OBJECT_PAYLOAD_FILE)
+            try:
+                _sync_directory(staged)
+                _make_directories(directory.parent)
+                os.rename(staged, directory)
+            except OSError:
+                os.replace(staged / _OBJECT_PAYLOAD_FILE, temporary_path)
+                raise
+        except BaseException:
+            shutil.rmtree(staged, ignore_errors=True)
+            raise
+
+    def _finish_commit(self, area: str, key: str) -> None:
+        """Remove the opaque copy that a freshly committed plain object replaces."""
         if area in self._plain_areas:
             self._remove_opaque_object(area, key, best_effort=True)
-        else:
-            self._write_object_identities(area, key, self._resolve(area, key))
 
     def _remove_opaque_object(self, area: str, key: str, *, best_effort: bool) -> None:
         try:
             path = self._current_object_path(area, key)
             if path is None:
                 return
-            path.unlink()
-            self._remove_key_identity(key, path)
+            removed = self._temporary_path(path.parent)
+            try:
+                os.rename(path.parent, removed)
+            except FileNotFoundError:
+                return  # another delete was faster
+            with suppress(FileNotFoundError):  # cleanup_uploads may be removing it too
+                shutil.rmtree(removed)
             self._prune_empty_directories(path.parent)
         except (OSError, ValueError, StorageBackendUnavailableError) as error:
             if best_effort:
@@ -430,19 +448,6 @@ class LocalStorage:
             if isinstance(error, OSError):
                 raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
             raise
-
-    def _remove_key_identity(self, key: str, path: Path) -> None:
-        """Remove the key identity file beside the opaque payload ``path``, unless a save has committed meanwhile.
-
-        A save writes the identity, installs the payload, then writes the identity again, so one that commits
-        between the caller's payload check and this unlink would be left without an identity and unreadable.
-        When a payload is present after the unlink the identity is therefore written back; it holds the same
-        key, since the address is derived from it.
-        """
-        identity_path = path.parent / _OBJECT_KEY_FILE
-        identity_path.unlink(missing_ok=True)
-        if self._is_regular_file(path):
-            self._write_identity(identity_path, key)
 
     def _verify_object_identity(self, area: str, key: str, path: Path) -> None:
         area_file = self._resolve_area(area).parent / _OBJECT_AREA_FILE
@@ -475,10 +480,17 @@ class LocalStorage:
 
     def _current_object_path(self, area: str, key: str) -> Path | None:
         path = self._resolve(area, key)
-        if self._is_regular_file(path):
-            self._verify_object_identity(area, key, path)
-            return path
-        return None
+        for attempt in range(1, _RACE_ATTEMPTS + 1):
+            if not self._is_regular_file(path):
+                return None
+            try:
+                self._verify_object_identity(area, key, path)
+                break
+            except StorageBackendUnavailableError as error:
+                # Deleted since the look above, and perhaps saved again: only one that stays missing is a fault.
+                if attempt == _RACE_ATTEMPTS or not isinstance(error.__cause__, FileNotFoundError):
+                    raise
+        return path
 
     def _existing_object_path(self, area: str, key: str) -> Path | None:
         if area in self._plain_areas:
@@ -495,6 +507,8 @@ class LocalStorage:
         while directory != base and directory.is_relative_to(base):
             try:
                 directory.rmdir()
+            except FileNotFoundError:
+                pass  # never made, or already pruned; its parent may still be empty
             except OSError:
                 return
             directory = directory.parent
@@ -642,13 +656,11 @@ class LocalStorage:
         if max_bytes is not None and max_bytes < 0:
             raise ValueError("Storage stream max_bytes must not be negative")
         path = self._prepare_object(area, key)
-        temporary_path = self._temporary_object_path(area, path)
+        temporary_path = self._temporary_path(path)
         try:
-            if area not in self._plain_areas or temporary_path.parent == path.parent:
-                _make_directories(path.parent)
             destination = temporary_path.open("xb")
         except OSError as error:
-            self._abandon_new_object(area, key, path)
+            self._prune_empty_directories(path.parent)
             raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
 
         total = 0
@@ -679,7 +691,7 @@ class LocalStorage:
                     destination.close()
             with suppress(OSError):
                 temporary_path.unlink(missing_ok=True)
-            self._abandon_new_object(area, key, path)
+            self._prune_empty_directories(path.parent)
             raise
         self._finish_commit(area, key)
         return total
@@ -808,10 +820,8 @@ class LocalStorage:
                 raise StorageUploadSessionError(f"Upload part {part.part_number} size does not match")
 
         destination_path = self._prepare_object(session.area, session.key)
-        temporary_path = self._temporary_object_path(session.area, destination_path)
+        temporary_path = self._temporary_path(destination_path)
         try:
-            if session.area not in self._plain_areas or temporary_path.parent == destination_path.parent:
-                _make_directories(destination_path.parent)
             with temporary_path.open("xb") as destination:
                 for part in ordered:
                     part_path = uploaded[part.part_number][0]
@@ -835,12 +845,12 @@ class LocalStorage:
         except OSError as error:
             with suppress(OSError):
                 temporary_path.unlink(missing_ok=True)
-            self._abandon_new_object(session.area, session.key, destination_path)
+            self._prune_empty_directories(destination_path.parent)
             raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
         except BaseException:
             with suppress(OSError):
                 temporary_path.unlink(missing_ok=True)
-            self._abandon_new_object(session.area, session.key, destination_path)
+            self._prune_empty_directories(destination_path.parent)
             raise
         self._finish_commit(session.area, session.key)
         try:
@@ -887,9 +897,9 @@ class LocalStorage:
                 try:
                     if candidate.is_symlink():
                         continue
-                    if self._is_plain_temporary_name(candidate.name):
+                    if self._is_temporary_name(candidate.name):
                         if candidate.stat().st_mtime < older_than_epoch:
-                            candidate.unlink()
+                            shutil.rmtree(candidate) if candidate.is_dir() else candidate.unlink()
                         continue
                     if not candidate.is_dir():
                         continue
@@ -1007,17 +1017,7 @@ class LocalStorage:
             except OSError as error:
                 if not _is_absent(error):
                     raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
-            self._remove_opaque_object(area, key, best_effort=False)
-            return
-
-        current_path = self._current_object_path(area, key)
-        if current_path is not None:
-            try:
-                current_path.unlink()
-                self._remove_key_identity(key, current_path)
-                self._prune_empty_directories(current_path.parent)
-            except OSError as error:
-                raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
+        self._remove_opaque_object(area, key, best_effort=False)
 
     def delete_prefix(self, area: str, prefix: str) -> int:
         """Delete the object at ``prefix`` and every object under ``prefix/``, one at a time."""
@@ -1114,7 +1114,7 @@ class LocalStorage:
                 try:
                     if stat.S_ISDIR(plain_area.stat().st_mode):
                         for candidate in plain_area.rglob("*"):
-                            if self._is_plain_temporary_name(candidate.name) or candidate.is_symlink():
+                            if self._is_temporary_name(candidate.name) or candidate.is_symlink():
                                 continue
                             try:
                                 resolved = candidate.resolve()
@@ -1228,6 +1228,30 @@ def _sync(handle: IO[Any]) -> None:
     os.fsync(handle.fileno())
 
 
+def _retry_races(step: Callable[[], None]) -> None:
+    """Take ``step``, which makes directories and moves a file into them, again when another process interfered.
+
+    Raises:
+        OSError: What ``step`` raised, when it is no such race or keeps happening.
+    """
+    for attempt in range(1, _RACE_ATTEMPTS + 1):
+        try:
+            step()
+            return
+        except OSError as error:
+            if attempt == _RACE_ATTEMPTS or error.errno not in _RACE_ERRORS:
+                raise
+
+
+def _device_of_nearest(directory: Path) -> int:
+    """Return the device of ``directory``, or of its nearest ancestor that exists."""
+    while True:
+        try:
+            return directory.stat().st_dev
+        except (FileNotFoundError, NotADirectoryError):
+            directory = directory.parent
+
+
 def _make_directories(directory: Path) -> None:
     """Create ``directory`` and any missing parents, syncing the parent of each one made.
 
@@ -1247,11 +1271,15 @@ def _make_directories(directory: Path) -> None:
 def _sync_directory(directory: Path) -> None:
     """Make a new entry in ``directory`` durable: syncing a file does not sync the name pointing to it.
 
-    Windows cannot open a directory for syncing and journals the metadata itself, so there it is skipped.
+    Windows cannot open a directory for syncing and journals the metadata itself, so there it is skipped. A
+    directory that a concurrent delete has pruned holds no entry to make durable.
     """
     if os.name == "nt":
         return
-    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        descriptor = os.open(directory, os.O_RDONLY)
+    except FileNotFoundError:
+        return
     try:
         os.fsync(descriptor)
     finally:

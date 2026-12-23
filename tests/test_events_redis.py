@@ -280,7 +280,8 @@ class TestHandlerContext:
 
 
 class TestAckFailure:
-    def test_a_failed_ack_does_not_strand_the_rest_of_the_batch(self, bus, client, monkeypatch, caplog):
+    @pytest.mark.parametrize("error", [redis.exceptions.ConnectionError("blip"), OSError("not a Redis error")])
+    def test_a_failed_ack_does_not_strand_the_rest_of_the_batch(self, bus, client, monkeypatch, caplog, error):
         """The batch is read with ``>``, so an entry skipped here is never read again."""
         seen = []
         bus.subscribe("order.created", lambda event: seen.append(event.payload["id"]))
@@ -292,7 +293,7 @@ class TestAckFailure:
         def flaky_xack(stream, group, entry_id):
             acks.append(entry_id)
             if len(acks) == 1:
-                raise redis.exceptions.ConnectionError("blip")
+                raise error
             return real_xack(stream, group, entry_id)
 
         monkeypatch.setattr(client, "xack", flaky_xack)
@@ -440,6 +441,7 @@ class TestFailureIsolation:
             redis.exceptions.AuthenticationError("invalid password"),
             redis.exceptions.ResponseError("NOGROUP No such key or consumer group"),
             redis.RedisError("something else"),
+            UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),  # an entry the client cannot decode
         ],
     )
     def test_any_other_poll_failure_keeps_its_error_and_traceback(self, bus, monkeypatch, caplog, error):

@@ -373,8 +373,37 @@ class TestVerification:
         assert sealed.statuses(start=15) == ["ok", "ok"]
         assert sealed.statuses(start=0, end=15) == ["row_mismatch"]
 
-    def test_a_window_partly_outside_the_range_is_not_checked(self, sealed):
-        assert sealed.statuses(start=5, end=44) == ["ok"]
+    def test_a_window_partly_inside_the_range_is_checked_whole(self, sealed):
+        report = sealed.verify(start=5, end=44)
+
+        assert [(w.window_start, w.window_end, w.status.value) for w in report.windows] == [
+            (at(0), at(15), "ok"),
+            (at(15), at(30), "ok"),
+            (at(30), at(45), "ok"),
+        ]
+
+    @pytest.mark.parametrize("boundary", [31, 35, 44])
+    def test_consecutive_ranges_miss_no_window_wherever_they_meet(self, sealed, boundary):
+        sealed.execute(update(AuditLog).where(AuditLog.target_id == "c").values(outcome="failure"))
+
+        assert sealed.statuses(start=0, end=boundary) == ["ok", "ok", "row_mismatch"]
+        assert sealed.statuses(start=boundary, end=60) == ["row_mismatch"]
+
+    def test_a_range_inside_one_window_checks_that_window(self, sealed):
+        sealed.execute(update(AuditLog).where(AuditLog.target_id == "a").values(outcome="failure"))
+
+        assert sealed.statuses(start=5, end=10) == ["row_mismatch"]
+
+    def test_the_link_of_a_window_the_range_starts_in_is_checked(self, sealed):
+        sealed.reseal(30, prev_hash="f" * 64)
+
+        assert sealed.statuses(start=35, end=60) == ["broken_chain"]
+
+    @pytest.mark.parametrize("start", [30, 35])
+    def test_a_gap_right_before_the_first_window_checked_is_reported(self, sealed, start):
+        sealed.execute(delete(AuditCheckpoint).where(AuditCheckpoint.window_start == at(15)))
+
+        assert sealed.statuses(start=start, end=60) == ["missing_window", "broken_chain"]
 
     def test_an_empty_range_is_ok(self, sealed):
         report = sealed.verify(start=1000, end=2000)

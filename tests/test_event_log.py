@@ -131,6 +131,10 @@ class TestHandlerNameClamping:
     def test_no_name_stays_none(self):
         assert fit_length(None, MAX_HANDLER_NAME_LENGTH) is None
 
+    def test_characters_a_database_cannot_store_are_replaced(self):
+        """PostgreSQL refuses a NUL in text, and an unpaired surrogate cannot be encoded for any database."""
+        assert fit_length("a\x00b\udc80c é 🎉", 20) == "a\ufffdb\ufffdc é 🎉"
+
     def test_a_long_list_is_marked_as_truncated(self):
         """A reader must be able to tell the list was cut, not assume it is complete."""
         clamped = fit_length("subscriber," * 200, MAX_HANDLER_NAME_LENGTH)

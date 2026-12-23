@@ -134,8 +134,9 @@ through.
       `max_runtime_seconds` is abandoned and may be run again, and a stale worker
       cannot finalize over a replacement claim, but both may already have
       performed external side effects, so idempotency still matters.
-- [ ] In handlers that loop or perform several side effects, check
-      `jasil.jobs.lease_lost()` between units of work and return early.
+- [ ] In handlers that loop or perform several side effects, call
+      `jasil.jobs.raise_if_lease_lost()` between units of work. Do not return
+      early on `lease_lost()`: that can mark the job completed with work left.
 - [ ] Never pass request input (an `Idempotency-Key` header, a client-chosen id)
       as `event_id`. Derive it server-side, namespaced per tenant or user, for
       example with `uuid5` over tenant, event type and key.

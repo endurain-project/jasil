@@ -104,7 +104,8 @@ publish("order.created", {"order_id": 42}, source="api:create_order", db=db)
 `publish` returns the event's id, or `None` when it swallowed a failure. With
 `db=` and durable delivery it commits your session, so when it refuses the
 event (an invalid `event_id`, or an id already in the outbox with a different
-`event_type` or payload) it commits nothing and swallows the error: your pending
+`event_type` or payload), or the database does (a NUL character in the payload on
+PostgreSQL), it commits nothing and swallows the error: your pending
 changes stay uncommitted and the transaction stays open, so roll it back or
 commit it yourself.
 

@@ -339,8 +339,10 @@ class TestCreate:
     def test_a_conflicting_concurrent_write_is_a_backend_failure(self, storage, stub):
         stub.add_client_error("put_object", service_error_code="ConditionalRequestConflict", http_status_code=409)
 
-        with pytest.raises(StorageBackendUnavailableError):
+        with pytest.raises(StorageBackendUnavailableError) as excinfo:
             storage.create(AREA, KEY, b"bytes")
+
+        assert excinfo.value.transient is True
 
     def test_an_invalid_key_is_refused_before_any_request(self, storage, stub):
         with pytest.raises(ValueError):
@@ -1821,6 +1823,8 @@ class TestOutageClassification:
             ("RequestLimitExceeded", 400),
             ("TooManyRequests", 429),
             ("", 408),
+            ("ConditionalRequestConflict", 409),
+            ("OperationAborted", 409),
         ],
     )
     def test_an_overloaded_or_failing_service_is_an_outage(self, storage, stub, code, status):
@@ -1840,7 +1844,7 @@ class TestOutageClassification:
             ("InvalidAccessKeyId", 403),
             ("SignatureDoesNotMatch", 403),
             ("InvalidBucketName", 400),
-            ("ConditionalRequestConflict", 409),
+            ("BucketNotEmpty", 409),
         ],
     )
     def test_a_refused_request_is_not_an_outage(self, storage, stub, code, status):

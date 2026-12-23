@@ -12,7 +12,7 @@ import threading
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 import jasil.container as container
 import jasil.jobs._worker_registry as worker_registry
@@ -22,9 +22,10 @@ from jasil._core.limits import MAX_JOB_BATCH_SIZE
 from jasil.backends.clock_system import SystemClock
 from jasil.backends.mail_memory import MemoryMail
 from jasil.events import new_event
+from jasil.jobs import LeaseLostError, raise_if_lease_lost
 from jasil.jobs import lease_lost as public_lease_lost
 from jasil.jobs.heartbeat import LeaseKeeper
-from jasil.jobs.models import JobWorker, ProcessingJob
+from jasil.jobs.models import JobAttempt, JobWorker, ProcessingJob
 from jasil.jobs.registry import JobHandlerRegistry
 from jasil.jobs.runner import JobRunner
 from jasil.jobs.worker import WorkerHeartbeat, WorkerTelemetry, run_worker
@@ -845,6 +846,128 @@ class TestTheReaperDoesNotRequeueARenewedLease:
         assert db.get(ProcessingJob, job.id).status == jobs_crud.STATUS_PENDING
 
 
+class _RenewsAfterTheFirstRead:
+    """A session after whose first read the worker's heartbeat, on a session of its own, renews the lease.
+
+    The heartbeat waits for a row the outcome write has locked; here it skips one, so that the test cannot block.
+    """
+
+    def __init__(self, session, session_factory, job):
+        self._session, self._session_factory, self._job = session, session_factory, job
+        self._read = False
+
+    def execute(self, *args, **kwargs):
+        result = self._session.execute(*args, **kwargs)
+        if self._read:
+            return result
+        self._read = True
+        result = result.freeze()()
+        with self._session_factory() as heartbeat:
+            free = select(ProcessingJob.id).where(ProcessingJob.id == self._job.id).with_for_update(skip_locked=True)
+            if heartbeat.scalar(free) is not None:
+                jobs_crud.renew_leases(
+                    {self._job.id: self._job.attempts},
+                    worker_id="w1",
+                    lease_seconds=LEASE,
+                    now=T0 + timedelta(seconds=INTERVAL),
+                    db=heartbeat,
+                )
+        return result
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
+
+
+class _AbandonsAfterTheAttemptIsRead:
+    """A session after whose first read of the attempt the heartbeat, on a session of its own, closes it as abandoned.
+
+    The heartbeat waits for a row the outcome write has locked; here it skips one, so that the test cannot block.
+    """
+
+    def __init__(self, session, session_factory, job):
+        self._session, self._session_factory, self._job = session, session_factory, job
+        self.reached = False
+
+    def execute(self, statement, *args, **kwargs):
+        result = self._session.execute(statement, *args, **kwargs)
+        if self.reached or not (statement.is_select and JobAttempt.__table__ in statement.get_final_froms()):
+            return result
+        self.reached = True
+        result = result.freeze()()
+        with self._session_factory() as heartbeat:
+            free = select(JobAttempt.id).where(JobAttempt.job_id == self._job.id).with_for_update(skip_locked=True)
+            if heartbeat.scalar(free) is not None:
+                jobs_crud.close_attempts(
+                    {self._job.id: self._job.attempts},
+                    worker_id="w1",
+                    outcome=jobs_crud.OUTCOME_ABANDONED,
+                    now=T0 + timedelta(seconds=INTERVAL),
+                    db=heartbeat,
+                )
+        return result
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
+
+
+class TestAnOutcomeIsRecordedWhileTheHeartbeatAbandons:
+    """MariaDB 11.8 refuses to write a row that changed since the transaction read it (error 1020)."""
+
+    @pytest.mark.parametrize(
+        ("record", "outcome"),
+        [
+            (jobs_crud.mark_job_completed, "completed"),
+            (
+                lambda job, **claim: jobs_crud.mark_job_failed(job, "x", base_seconds=1, max_seconds=1, **claim),
+                "failed",
+            ),
+        ],
+        ids=["completed", "failed"],
+    )
+    def test_the_handlers_own_result_replaces_abandoned(self, db, session_factory, record, outcome):
+        _enqueue(db, "s")
+        (job,) = jobs_crud.claim_jobs(worker_id="w1", limit=1, lease_seconds=LEASE, now=T0, db=db)
+        racing = _AbandonsAfterTheAttemptIsRead(db, session_factory, job)
+
+        assert record(job.id, worker_id="w1", attempt=job.attempts, now=T0, db=racing)
+
+        assert racing.reached
+        assert db.scalars(select(JobAttempt.outcome).where(JobAttempt.job_id == job.id)).all() == [outcome]
+
+
+class TestAnOutcomeIsRecordedWhileTheHeartbeatRenews:
+    """MariaDB 11.8 refuses to write a row that changed since the transaction read it (error 1020)."""
+
+    @pytest.mark.parametrize(
+        ("record", "status"),
+        [
+            (
+                lambda job, **claim: jobs_crud.mark_job_failed(job, "x", base_seconds=1, max_seconds=1, **claim),
+                jobs_crud.STATUS_PENDING,
+            ),
+            (
+                lambda job, **claim: jobs_crud.mark_job_deferred(job, "x", retry_at=T0, max_deferrals=5, **claim),
+                jobs_crud.STATUS_DEFERRED,
+            ),
+            (
+                lambda job, **claim: jobs_crud.mark_job_continued(
+                    job, "x", available_at=T0, max_continuations=5, **claim
+                ),
+                jobs_crud.STATUS_CONTINUED,
+            ),
+        ],
+        ids=["failed", "deferred", "continued"],
+    )
+    def test_the_outcome_lands(self, db, session_factory, record, status):
+        _enqueue(db, "s")
+        (job,) = jobs_crud.claim_jobs(worker_id="w1", limit=1, lease_seconds=LEASE, now=T0, db=db)
+        racing = _RenewsAfterTheFirstRead(db, session_factory, job)
+
+        assert record(job.id, worker_id="w1", attempt=job.attempts, now=T0, db=racing) == status
+
+        assert _job(db, "s").status == jobs_crud.STATUS_PENDING
+
+
 class TestLeaseLostSignal:
     def test_it_is_false_outside_a_job(self):
         assert lease_lost() is False
@@ -884,6 +1007,103 @@ class TestLeaseLostSignal:
 
         assert seen == [False]
         assert lease_lost() is False, "the binding does not leak past the handler"
+
+
+class TestRaiseIfLeaseLost:
+    """Returning early marks the job completed, so a handler that stops with work left has to raise."""
+
+    def test_it_does_nothing_outside_a_job(self):
+        raise_if_lease_lost()
+
+    def test_it_raises_only_once_the_lease_is_lost(self):
+        lost = threading.Event()
+
+        with job_lease(lost):
+            raise_if_lease_lost()
+            lost.set()
+            with pytest.raises(LeaseLostError, match="lease was lost"):
+                raise_if_lease_lost()
+
+    @staticmethod
+    def _send_five(sent, interrupt):
+        """A handler that sends five messages, skips the ones already sent, and is interrupted after two."""
+
+        def handle(_event):
+            for recipient in range(5):
+                if recipient in sent:
+                    continue
+                raise_if_lease_lost()
+                sent.append(recipient)
+                if len(sent) == 2:
+                    interrupt()
+
+        return handle
+
+    def _assert_retried_to_the_end(self, runner, clock, db, sent):
+        job = _job(db, "s")
+        assert sent == [0, 1]
+        assert job.status == jobs_crud.STATUS_PENDING
+        assert job.last_error.startswith("LeaseLostError: ")
+
+        clock.advance(CAP)  # past the backoff
+        runner.run_once()
+
+        assert sent == [0, 1, 2, 3, 4]
+        assert _job(db, "s").status == jobs_crud.STATUS_COMPLETED
+
+    def test_a_job_stopped_past_the_runtime_cap_is_retried(self, runner, registry, clock, db):
+        sent = []
+
+        def outrun_the_cap():
+            clock.advance(CAP + 1)
+            runner.leases.renew()
+
+        registry.register("activity.created", "s", self._send_five(sent, outrun_the_cap))
+        _enqueue(db, "s")
+
+        runner.run_once()
+
+        self._assert_retried_to_the_end(runner, clock, db, sent)
+
+    def test_a_job_stopped_by_failed_renewals_is_retried(self, runner, registry, clock, db, monkeypatch):
+        sent = []
+
+        def lose_the_database():
+            def refuse():
+                raise RuntimeError("database unreachable")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(runner.leases, "_session_factory", refuse)
+                for _ in range(LEASE // INTERVAL):
+                    clock.advance(INTERVAL)
+                    with contextlib.suppress(RuntimeError):
+                        runner.leases.renew()
+
+        registry.register("activity.created", "s", self._send_five(sent, lose_the_database))
+        _enqueue(db, "s")
+
+        runner.run_once()
+
+        self._assert_retried_to_the_end(runner, clock, db, sent)
+
+    def test_a_job_another_worker_took_is_left_to_that_worker(self, runner, registry, clock, db):
+        sent = []
+
+        def let_another_worker_take_it():
+            clock.advance(LEASE + 1)
+            jobs_crud.reclaim_expired_leases(now=clock.now(), db=db)
+            clock.advance(CAP)
+            jobs_crud.claim_jobs(worker_id="worker-2", limit=1, lease_seconds=LEASE, now=clock.now(), db=db)
+            runner.leases.renew()
+
+        registry.register("activity.created", "s", self._send_five(sent, let_another_worker_take_it))
+        _enqueue(db, "s")
+
+        runner.run_once()
+
+        job = _job(db, "s")
+        assert sent == [0, 1]
+        assert (job.status, job.locked_by) == (jobs_crud.STATUS_CLAIMED, "worker-2")
 
 
 class TestMailHonoursTheSignal:

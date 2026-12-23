@@ -770,10 +770,11 @@ class TestRulesTakeATopology:
 
         assert bool(issues) is refused
 
-    def test_a_shared_lock_is_always_accepted(self):
+    @pytest.mark.parametrize("lock_uri", ["postgres-advisory://", "mysql-named://"])
+    def test_a_shared_lock_is_always_accepted(self, lock_uri):
         topology = _topology(DISTRIBUTED, 4, STANDALONE)
 
-        assert check_lock_consistency(topology=topology, lock_uri="postgres-advisory://", lock_label="l") == []
+        assert check_lock_consistency(topology=topology, lock_uri=lock_uri, lock_label="l") == []
 
     @pytest.mark.parametrize(
         ("topology", "refused"),

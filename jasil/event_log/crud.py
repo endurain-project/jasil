@@ -393,18 +393,19 @@ def list_events(
     check_limit(limit, maximum=MAX_DASHBOARD_LIST_LIMIT, name="limit")
     from_ts, to_ts = time_range(filters.from_ts, filters.to_ts, now=now, maximum=MAX_ADMIN_WINDOW)
     columns = [getattr(EventLog, name) for name in event_log_schema.EventInfo.model_fields]
+    bind = db.get_bind(EventLog)
     statement = (
         select(EventLog)
         .options(load_only(*columns, raiseload=True))
         .where(
             EventLog.created_at >= from_ts,
             EventLog.created_at <= to_ts,
-            *match_any((EventLog.status, filters.statuses), (EventLog.event_type, filters.event_types)),
+            *match_any((EventLog.status, filters.statuses), (EventLog.event_type, filters.event_types), bind=bind),
         )
     )
     if filters.request_id is not None:
         statement = statement.where(
-            json_string_equals(EventLog.event_metadata, META_REQUEST_ID, filters.request_id, bind=db.get_bind(EventLog))
+            json_string_equals(EventLog.event_metadata, META_REQUEST_ID, filters.request_id, bind=bind)
         )
     rows, next_cursor = fetch_page(
         statement, EventLog.created_at, EventLog.id, db=db, cursor=cursor, limit=limit, name="events"

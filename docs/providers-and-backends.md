@@ -344,11 +344,20 @@ file under `data_dir` can be served as an object.
     `max_bytes` while reading. On a breach they raise `StorageSizeLimitError`, and
     no partial new object is visible: local disk removes its temporary file and S3
     calls `AbortMultipartUpload`. The previous object, if any, stays in place.
+- On S3, `save_stream` stores at most 78.125 GiB: it uploads in parts of 8 MiB, and
+    S3 accepts 10,000 of them. A longer stream fails only once that much has been
+    uploaded, with a `StorageBackendUnavailableError` whose `transient` is False, and
+    leaves no partial object. Use a [resumable upload](#resumable-upload-contract)
+    for a larger object, since its parts may be up to 5 GiB each.
 - Every local write (`save`, `save_stream`, an upload part, `complete_upload`)
     goes to a temporary file that is flushed to disk before an atomic rename
     publishes it, and the directory holding the new name is synced after, so a
-    write that returned survives a crash. A crash mid-write can leave a hidden
-    temporary file beside the object; it is never listed or served.
+    write that returned survives a crash. A crash in the middle of a write or a
+    delete can leave a temporary file or directory under `.jasil-upload-sessions`;
+    it is never listed or served, and
+    [`cleanup_uploads`](#resumable-upload-contract) removes it. If `data_dir` spans
+    several filesystems, a file bound for another one is staged beside the object
+    instead, and a leftover there stays.
 - `open_stream` returns a read-once, non-seekable binary stream on **both**
     backends. Always close it, normally with `with`. A missing object raises
     `FileNotFoundError`; it never becomes an empty stream.
@@ -424,7 +433,9 @@ inspect the destination with `stat` before deciding how the host should recover.
 
 Sessions do not expire automatically. Call
 `cleanup_uploads(older_than_epoch=cutoff)` from host-owned maintenance to abort
-uploads initiated before an epoch cutoff; it returns the number removed. The
+uploads initiated before an epoch cutoff; it returns the number removed. On local
+storage it also removes the temporary files that a crash left behind, whichever
+method was writing, so call it even if you never use resumable uploads. The
 cutoff is based on initiation time, not the last uploaded part, so choose a
 window longer than any valid upload. Local storage takes the initiation time
 from the platform clock; S3 takes it from the manifest's `LastModified`, which
@@ -525,7 +536,8 @@ exceptions. `StorageSizeLimitError` is reserved for `max_bytes` breaches.
 The error's `transient` attribute tells an outage from a refusal. It is True when
 the backend could not be reached, timed out, failed or was overloaded, so the same
 call should succeed once it recovers: on S3 a connection failure, a timeout, a 5xx,
-408 or 429 answer, or a throttling or retry-later code. It is False when the backend
+408 or 429 answer, a throttling or retry-later code, or a conflict with a concurrent
+request (`ConditionalRequestConflict`, `OperationAborted`). It is False when the backend
 refused the call: on S3 any other 4xx (`AccessDenied`, `NoSuchBucket`,
 `InvalidAccessKeyId`, `SignatureDoesNotMatch`), missing credentials or region, or a
 malformed 2xx body; locally a tampered identity file; and always for disabled
@@ -626,7 +638,8 @@ reads the stream from its start.
 | Backend | URI | Notes |
 |---|---|---|
 | `NoopLock` | `noop://` | Always acquires. Correct for one process. |
-| `PgAdvisoryLock` | `postgres-advisory://` | Session-level advisory locks on the host's database. |
+| `PgAdvisoryLock` | `postgres-advisory://` | Session-level advisory locks on the host's PostgreSQL database. |
+| `MySQLNamedLock` | `mysql-named://` | Named locks (`GET_LOCK`) on the host's MySQL or MariaDB server. |
 
 ```python
 with platform.lock.try_acquire("nightly-backfill") as acquired:
@@ -635,22 +648,36 @@ with platform.lock.try_acquire("nightly-backfill") as acquired:
 ```
 
 `try_acquire` is non-blocking — it yields `False` rather than waiting, so a
-replica that loses the race simply skips the work. The Postgres backend needs no
-infrastructure beyond the database you already have; the lock name is hashed to a
-signed 64-bit key because `pg_advisory_lock` keys are `bigint`. The lock is held on
-a connection in autocommit mode, so no transaction sits open (and idle) while the
-guarded work runs, and `idle_in_transaction_session_timeout` cannot end the
-session and release the lock underneath it. That connection comes from your
+replica that loses the race simply skips the work. The two database backends need no
+infrastructure beyond the database you already have. Each works only on its own
+database: `build_platform` raises `ValueError` when the engine behind
+`configure_sessionmaker` is on another one.
+
+- On PostgreSQL the lock name is hashed to a signed 64-bit key, because
+  `pg_advisory_lock` keys are `bigint`.
+- On MySQL and MariaDB it is hashed together with the database's name, because lock
+  names there are server-wide and at most 64 characters. Two databases on one server
+  do not share locks.
+
+The lock is held on a connection in autocommit mode, so no transaction sits open (and
+idle) while the guarded work runs, and PostgreSQL's `idle_in_transaction_session_timeout`
+cannot end the session and release the lock underneath it. That connection sends nothing
+until the work is done, so on MySQL and MariaDB keep `wait_timeout` (8 hours by default)
+above the longest guarded work. It comes from your
 engine's pool and stays checked out for the whole body, so a pool that is
 exhausted makes `try_acquire` wait for `pool_timeout` and then raise instead of
 yielding `False`, and a body that opens sessions from the same engine competes
 with the lock for a slot. Size the pool for one extra connection per lock held.
 
 The lock lasts as long as that connection. If the connection drops while the
-guarded work runs (a database restart, a failover, a network cut), PostgreSQL
+guarded work runs (a database restart, a failover, a network cut), the server
 releases the lock and another replica may start the same work. The body is not
 interrupted: JASIL sees the loss only when it releases the lock, and logs it at
 `ERROR`. Make the guarded work idempotent, as you would for any scheduled job.
+
+MySQL and MariaDB do not replicate named locks. Where replicas may write to different
+servers (Galera, multi-primary Group Replication), each server grants the lock on its
+own; send every replica's JASIL connections to one server.
 
 ## ClockProvider
 
@@ -881,7 +908,7 @@ A `MailError` also tells a host what to do next without parsing its message:
 | `tls_failed` | The TLS handshake failed. | Check the relay's certificate and name. |
 | `connection_lost` | The connection broke, or a reply over 64 KiB ended it, after the session was established. | Retry, unless `delivery_unknown`. |
 | `deadline` | The send ran past `MAIL_SEND_DEADLINE_SECONDS`. | Retry, unless `delivery_unknown`. |
-| `lease_lost` | The durable job lost its lease; nothing was sent. | None: another worker owns the job. |
+| `lease_lost` | The durable job lost its lease; nothing was sent. | Let it propagate, so the job is retried unless another worker has taken it. Returning can mark it completed. |
 | `settings_unavailable` | Runtime mail settings could not be loaded or verified. | Retry later. |
 | `not_configured` | No backend is configured (`MailNotConfiguredError`). | Configure `mail.uri`. |
 | `other` | Anything else, and a `MailError` raised without a kind. | Treat by `status`. |

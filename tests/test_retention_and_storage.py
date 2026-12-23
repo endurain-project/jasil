@@ -4,6 +4,7 @@ Retention is single-runner across replicas and inert unless configured; the
 storage backend's contract is mostly about refusing to write outside its root.
 """
 
+import asyncio
 import contextlib
 import errno
 import io
@@ -16,6 +17,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_MISSED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy.exc import OperationalError
 
@@ -465,6 +467,29 @@ class TestScheduleRetentionMaintenance:
 
         assert scheduler.get_jobs()[0].next_run_time > datetime.now(UTC)
 
+    async def test_a_startup_run_the_scheduler_reaches_late_still_runs(self, monkeypatch):
+        """A host may start its scheduler long after registering the job, and the next run is an interval away."""
+        ran = asyncio.Event()
+        outcomes = []
+
+        def record(event):
+            outcomes.append(event.code)
+            ran.set()
+
+        monkeypatch.setattr(retention, "_prune_scheduled", lambda: None)
+        scheduler = AsyncIOScheduler()
+        scheduler.add_listener(record, EVENT_JOB_EXECUTED | EVENT_JOB_MISSED | EVENT_JOB_ERROR)
+        retention.schedule_retention_maintenance(scheduler)
+        scheduler.get_jobs()[0].modify(next_run_time=datetime.now(UTC) - timedelta(minutes=1))
+
+        scheduler.start()
+        try:
+            await asyncio.wait_for(ran.wait(), timeout=5)
+        finally:
+            scheduler.shutdown(wait=False)
+
+        assert outcomes == [EVENT_JOB_EXECUTED]
+
 
 class TestLocalStorage:
     @pytest.fixture
@@ -681,19 +706,19 @@ class TestLocalStorage:
         assert opaque_path.exists() is False
         assert storage.exists("activity_files", "processed/42.fit") is False
 
-    def test_plain_area_delete_reports_opaque_unlink_failures(self, tmp_path, monkeypatch):
+    def test_plain_area_delete_reports_opaque_removal_failures(self, tmp_path, monkeypatch):
         opaque = LocalStorage(str(tmp_path), clock=SystemClock())
         opaque.save("activity_files", "processed/42.fit", b"old")
         storage = LocalStorage(str(tmp_path), clock=SystemClock(), plain_areas=frozenset({"activity_files"}))
         opaque_path = opaque._resolve("activity_files", "processed/42.fit")
-        original_unlink = Path.unlink
+        original_rename = os.rename
 
-        def fail_opaque_unlink(path, *args, **kwargs):
-            if path == opaque_path:
+        def fail_opaque_rename(source, destination):
+            if source == opaque_path.parent:
                 raise OSError("storage unavailable")
-            return original_unlink(path, *args, **kwargs)
+            original_rename(source, destination)
 
-        monkeypatch.setattr(Path, "unlink", fail_opaque_unlink)
+        monkeypatch.setattr(os, "rename", fail_opaque_rename)
 
         with pytest.raises(StorageBackendUnavailableError):
             storage.delete("activity_files", "processed/42.fit")
@@ -717,7 +742,7 @@ class TestLocalStorage:
 
     def test_plain_temporary_names_cannot_be_addressed_as_objects(self, tmp_path):
         storage = LocalStorage(str(tmp_path), clock=SystemClock(), plain_areas=frozenset({"activity_files"}))
-        temporary_key = f"{storage_local._PLAIN_TEMP_PREFIX}{'a' * 32}.tmp"
+        temporary_key = f"{storage_local._WRITE_TEMP_PREFIX}{'a' * 32}.tmp"
 
         with pytest.raises(ValueError, match="reserved local staging name"):
             storage.save("activity_files", temporary_key, b"not an object")
@@ -743,7 +768,7 @@ class TestLocalStorage:
         storage = LocalStorage(str(tmp_path), clock=SystemClock(), plain_areas=frozenset({"activity_files"}))
         staging_root = storage._upload_root()
         staging_root.mkdir()
-        temporary_file = staging_root / f"{storage_local._PLAIN_TEMP_PREFIX}{'a' * 32}.tmp"
+        temporary_file = staging_root / f"{storage_local._WRITE_TEMP_PREFIX}{'a' * 32}.tmp"
         temporary_file.write_bytes(b"partial")
         os.utime(temporary_file, (0, 0))
 
@@ -766,7 +791,7 @@ class TestLocalStorage:
             storage.save("activity_files", "42.fit", b"new")
 
         assert (tmp_path / "activity_files" / "42.fit").read_bytes() == b"old"
-        temporary_pattern = f"{storage_local._PLAIN_TEMP_PREFIX}*"
+        temporary_pattern = f"{storage_local._WRITE_TEMP_PREFIX}*"
         assert list((tmp_path / "activity_files").glob(temporary_pattern)) == []
         assert list(storage._upload_root().glob(temporary_pattern)) == []
 
@@ -2012,23 +2037,21 @@ class TestLocalStorageConcurrentDelete:
     )
     def test_the_object_a_writer_published_stays_readable(self, storage, monkeypatch, write):
         storage.save("thumbnails", "1.webp", b"old")
-        install = LocalStorage._install
-
-        payload = storage._resolve("thumbnails", "1.webp")
-
-        def delete_then_install(temporary_path, destination):
-            if destination == payload and not deleted:
-                deleted.append(True)
-                storage.delete("thumbnails", "1.webp")
-            install(temporary_path, destination)
-
+        publish = storage._publish_opaque
         deleted: list[bool] = []
 
-        monkeypatch.setattr(LocalStorage, "_install", staticmethod(delete_then_install))
+        def delete_then_publish(*args):
+            if not deleted:
+                deleted.append(True)
+                storage.delete("thumbnails", "1.webp")
+            publish(*args)
+
+        monkeypatch.setattr(storage, "_publish_opaque", delete_then_publish)
 
         write(storage)
 
         monkeypatch.undo()
+        assert deleted
         assert storage.get("thumbnails", "1.webp") == b"new"
         assert storage.exists("thumbnails", "1.webp")
         assert storage.list_keys("thumbnails") == ["1.webp"]
@@ -2182,49 +2205,256 @@ class TestLocalStoragePlainPublishFailures:
         assert not [name for name in _files_under(tmp_path / "data") if name.endswith(".tmp")]
 
 
-class TestLocalStorageIdentityRemovalRace:
-    """A save that commits between a remover's payload unlink and its identity unlink must stay readable."""
+class TestLocalStorageRacesOnOneKey:
+    """Saves, deletes and reads of one key that overlap: a payload is always seen with the identity beside it."""
 
     @pytest.fixture
     def storage(self, tmp_path):
         return LocalStorage(str(tmp_path), clock=SystemClock())
 
     @staticmethod
-    def _save_before_identity_unlink(monkeypatch, storage, key):
-        identity = storage._resolve("docs", key).parent / "key"
-        original = Path.unlink
-        done: list[bool] = []
+    def _delete_around_the_identity_check(monkeypatch, storage, key, *, before):
+        """Let another process delete the object between this one finding its payload and using it."""
+        real, done = storage._verify_object_identity, []
 
-        def unlink(self, *args, **kwargs):
-            if self == identity and not done:
-                done.append(True)
-                storage.save("docs", key, b"v2")
-            return original(self, *args, **kwargs)
+        def verify(*args):
+            if done:
+                return real(*args)
+            done.append(True)
+            if before:
+                storage.delete("docs", key)
+                return real(*args)
+            real(*args)
+            storage.delete("docs", key)
 
-        monkeypatch.setattr(Path, "unlink", unlink)
+        monkeypatch.setattr(storage, "_verify_object_identity", verify)
 
-    def test_a_delete_does_not_orphan_a_concurrent_save(self, storage, monkeypatch):
+    @pytest.mark.parametrize("before", [True, False])
+    def test_two_deletes_of_one_object_both_succeed(self, storage, monkeypatch, before):
+        storage.save("docs", "k", b"x")
+        self._delete_around_the_identity_check(monkeypatch, storage, "k", before=before)
+
+        storage.delete("docs", "k")
+
+        assert storage.exists("docs", "k") is False
+
+    @pytest.mark.parametrize(
+        ("read", "missing"),
+        [
+            (lambda storage: storage.get("docs", "k"), None),
+            (lambda storage: storage.stat("docs", "k"), None),
+            (lambda storage: storage.exists("docs", "k"), False),
+        ],
+        ids=["get", "stat", "exists"],
+    )
+    def test_an_object_deleted_while_it_is_looked_up_is_missing(self, storage, monkeypatch, read, missing):
+        storage.save("docs", "k", b"x")
+        self._delete_around_the_identity_check(monkeypatch, storage, "k", before=True)
+
+        assert read(storage) is missing
+
+    def test_an_object_replaced_between_two_looks_at_it_is_found(self, storage, monkeypatch, tmp_path):
+        """Its identity is gone at the first look and its payload is back at the second."""
+        storage.save("docs", "k", b"old")
+        other, read_text, raced = LocalStorage(str(tmp_path), clock=SystemClock()), Path.read_text, []
+
+        def read(path, *args, **kwargs):
+            if path == storage._resolve("docs", "k").parent / "key" and not raced:
+                raced.append(True)
+                other.delete("docs", "k")
+                try:
+                    return read_text(path, *args, **kwargs)
+                finally:
+                    other.save("docs", "k", b"new")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read)
+
+        assert storage.get("docs", "k") == b"new"
+        assert raced
+
+    def test_a_save_that_commits_while_a_delete_removes_the_old_object_survives(self, storage, monkeypatch):
         storage.save("docs", "k", b"v1")
-        self._save_before_identity_unlink(monkeypatch, storage, "k")
+        rename, saved = os.rename, []
+
+        def rename_then_save(source, destination):
+            rename(source, destination)
+            if not saved:
+                saved.append(True)
+                storage.save("docs", "k", b"v2")
+
+        monkeypatch.setattr(os, "rename", rename_then_save)
 
         storage.delete("docs", "k")
 
         monkeypatch.undo()
+        assert saved
         assert storage.get("docs", "k") == b"v2"
-        assert storage.exists("docs", "k")
         assert storage.list_keys("docs") == ["k"]
         storage.delete("docs", "k")
         assert not storage.exists("docs", "k")
 
-    def test_a_failed_new_write_does_not_orphan_a_concurrent_save(self, storage, monkeypatch):
-        self._save_before_identity_unlink(monkeypatch, storage, "k")
+    def test_a_delete_that_cannot_remove_the_bytes_says_so_and_cleanup_removes_them(self, storage, monkeypatch):
+        storage.save("docs", "k", b"v1")
+
+        def refuse(*_args, **_kwargs):
+            raise PermissionError(errno.EACCES, "refused")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(storage_local.shutil, "rmtree", refuse)
+            with pytest.raises(StorageBackendUnavailableError):
+                storage.delete("docs", "k")
+
+        assert storage.exists("docs", "k") is False
+        (left,) = storage._upload_root().iterdir()
+        os.utime(left, (0, 0))
+        storage.cleanup_uploads(older_than_epoch=1)
+        assert not left.exists()
+
+    @staticmethod
+    def _upload(storage):
+        session = storage.begin_upload("docs", "k")
+        storage.complete_upload(session, [_upload_part(storage, session, 1, b"v1")])
+
+    WRITES = (
+        pytest.param(lambda storage: storage.save("docs", "k", b"v1"), id="save"),
+        pytest.param(lambda storage: storage.save_stream("docs", "k", io.BytesIO(b"v1")), id="save_stream"),
+        pytest.param(lambda storage: TestLocalStorageRacesOnOneKey._upload(storage), id="complete_upload"),
+    )
+
+    @pytest.mark.parametrize("deleted_before_step", [None, *range(8)])
+    @pytest.mark.parametrize("exists", [False, True])
+    @pytest.mark.parametrize("write", WRITES)
+    def test_a_payload_is_never_seen_without_its_identity(
+        self, storage, monkeypatch, tmp_path, write, exists, deleted_before_step
+    ):
+        """At no filesystem step of a write or a delete, whichever step a second delete of the key runs at."""
+        if exists:
+            storage.save("docs", "k", b"old")
+        other = LocalStorage(str(tmp_path), clock=SystemClock())
+        payload = storage._resolve("docs", "k")
+        steps, torn = [], []
+
+        def watch(owner, name):
+            real = getattr(owner, name)
+
+            def step(*args, **kwargs):
+                steps.append(name)
+                if len(steps) - 1 == deleted_before_step:
+                    other.save("docs", "k", b"rival")
+                    other.delete("docs", "k")
+                result = real(*args, **kwargs)
+                if payload.exists() and not (payload.parent / "key").exists():
+                    torn.append(f"{name} {[str(arg) for arg in args]}")
+                return result
+
+            monkeypatch.setattr(owner, name, step)
+
+        for owner, name in ((os, "replace"), (os, "rename"), (Path, "unlink")):
+            watch(owner, name)
+
+        write(storage)
+
+        assert storage.get("docs", "k") == b"v1"
+        storage.delete("docs", "k")
+        assert storage.exists("docs", "k") is False
+        assert torn == []
+
+    @pytest.mark.parametrize("write", WRITES)
+    def test_a_write_whose_object_is_deleted_at_once_leaves_nothing_behind(self, storage, monkeypatch, tmp_path, write):
+        install = storage._install_object
+
+        def install_then_delete(*args):
+            install(*args)
+            storage.delete("docs", "k")
+
+        monkeypatch.setattr(storage, "_install_object", install_then_delete)
+
+        write(storage)
+
+        assert storage.exists("docs", "k") is False
+        assert [path.name for path in tmp_path.rglob("*") if path.is_file()] == ["area"]
+
+    @pytest.mark.parametrize("plain_areas", [frozenset(), frozenset({"docs"})], ids=["opaque", "plain"])
+    @pytest.mark.parametrize("code", [None, errno.ENOENT, errno.EEXIST, errno.EINVAL])
+    @pytest.mark.parametrize("write", WRITES)
+    def test_a_write_recreates_a_directory_that_a_delete_prunes_while_it_is_made(
+        self, tmp_path, monkeypatch, write, code, plain_areas
+    ):
+        """``mkdir`` itself fails when the prune hits it half-way; otherwise the rename finds no directory."""
+        storage = LocalStorage(str(tmp_path), clock=SystemClock(), plain_areas=plain_areas)
+        make_directories, pruned = storage_local._make_directories, set()
+
+        def make_then_prune(directory):
+            make_directories(directory)
+            if directory not in pruned:
+                pruned.add(directory)
+                storage._prune_empty_directories(directory)
+                if code is not None:
+                    raise OSError(code, os.strerror(code))
+
+        monkeypatch.setattr(storage_local, "_make_directories", make_then_prune)
+
+        write(storage)
+
+        assert pruned
+        assert storage.get("docs", "k") == b"v1"
+
+    @pytest.mark.parametrize("write", WRITES)
+    def test_everything_is_staged_where_cleanup_finds_what_a_crash_leaves(self, storage, monkeypatch, tmp_path, write):
+        """A write builds in the staging root all it moves into place, and a delete moves there what it removes."""
+        staging, staged = storage._upload_root(), []
+
+        def watch(name):
+            real = getattr(os, name)
+
+            def move(source, destination):
+                for path, other in ((Path(source), Path(destination)), (Path(destination), Path(source))):
+                    if other.is_relative_to(tmp_path / storage_local._OBJECTS_DIRECTORY):
+                        staged.append(path)
+                real(source, destination)
+
+            monkeypatch.setattr(os, name, move)
+
+        watch("replace")
+        watch("rename")
+
+        write(storage)
+        storage.delete("docs", "k")
+
+        assert len(staged) == 3  # the area identity, the new object's directory and the deleted one
+        for index, path in enumerate(staged):
+            assert path.parent == staging
+            if index:
+                path.mkdir()
+            (path / "object" if index else path).write_bytes(b"left by a crash")
+            os.utime(path, (0, 0))
+        storage.cleanup_uploads(older_than_epoch=1)
+        assert [path for path in staged if path.exists()] == []
+
+    def test_a_failed_new_write_does_not_disturb_a_concurrent_save(self, storage):
+        class SavesWhileItIsRead(io.BytesIO):
+            def read(self, size=-1):
+                storage.save("docs", "k", b"v2")
+                return super().read(size)
 
         with pytest.raises(StorageSizeLimitError):
-            storage.save_stream("docs", "k", io.BytesIO(b"too long"), max_bytes=2)
+            storage.save_stream("docs", "k", SavesWhileItIsRead(b"too long"), max_bytes=2)
 
-        monkeypatch.undo()
         assert storage.get("docs", "k") == b"v2"
         assert storage.list_keys("docs") == ["k"]
+
+    def test_a_directory_that_cannot_be_moved_into_place_leaves_nothing_behind(self, storage, monkeypatch, tmp_path):
+        def refuse(*_args):
+            raise PermissionError(errno.EACCES, "refused")
+
+        monkeypatch.setattr(os, "rename", refuse)
+
+        with pytest.raises(StorageBackendUnavailableError):
+            storage.save("docs", "k", b"v1")
+
+        assert [path.name for path in tmp_path.rglob("*") if path.is_file()] == ["area"]
+        assert list(storage._upload_root().iterdir()) == []
 
 
 class TestLocalStorageFilesystemFailures:

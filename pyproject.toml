@@ -1,6 +1,6 @@
 [project]
 name = "jasil"
-version = "0.32.0"
+version = "0.33.0"
 description = "Just Another Substrate & Infrastructure Library"
 authors = [{name = "João Vitória Silva", email = "joao@endurain.com"}]
 license = {text = "MIT"}
@@ -140,6 +140,15 @@ dev = [
 docs = [
     "mkdocs-material>=9.8.2",
     "mkdocstrings[python]>=1.0.8",
+]
+# The tools the publish and audit workflows run, each in an environment of its own. The lockfile pins them with
+# everything they pull in, and Dependabot moves them.
+release = [
+    "cyclonedx-bom>=9.0.2",
+    "twine>=7.0.0",
+]
+dependency-audit = [
+    "pip-audit>=2.10.1",
 ]
 
 [tool.uv]

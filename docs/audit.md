@@ -158,7 +158,8 @@ so a reader can tell shapes apart as the model evolves.
 
 **`details` carry ids and the names of the fields that changed. Never a secret, a token, a password, a key, or a
 value that would be one.** The row is meant to be read by operators, kept for months and copied to evidence
-storage. Keys the model does not declare are dropped, not stored: `AuditAction` refuses a `details_model` that sets
+storage. Keys the model does not declare are dropped, not stored, and so are the fields only a subclass of it declares
+when you pass an instance of one: `AuditAction` refuses a `details_model` that sets
 `extra="allow"`, and the default (`ignore`) and `forbid` are both accepted. As a guard against a payload that has grown
 into a data dump, a serialized payload over `audit.max_details_bytes` (4096 by default) is refused with
 `AuditDetailsError`, as is one holding a NUL character or a number that is not finite (PostgreSQL's `jsonb` rejects
@@ -610,8 +611,8 @@ for window in report.windows:
         )
 ```
 
-JASIL provides the function; the host or the observability product decides when to call it. One call covers at most 366 days, since it reads and hashes every row in the range; verify a longer history in consecutive ranges. Each window in the range
-is reported as one of the statuses below. A gap reaching into the range is reported even when every checkpoint inside
+JASIL provides the function; the host or the observability product decides when to call it. One call covers at most 366 days, since it reads and hashes every row in the range; verify a longer history in consecutive ranges, each starting where the last one ended. Each window that overlaps the range
+is checked whole and reported as one of the statuses below, so a window that crosses the boundary of two ranges is in both reports. A gap reaching into the range is reported even when every checkpoint inside
 the range was deleted, and rows dated before the first checkpoint are reported as one `row_mismatch` window ending
 where that checkpoint starts. Time after the newest checkpoint is not sealed yet, so it is not reported: alert on
 `last_checkpoint_at` from `get_audit_health()` to catch sealing that has stopped.
@@ -691,8 +692,9 @@ while page.next_cursor is not None:
 | `verify_checkpoints(public_key, from_ts, to_ts)` | A `VerificationReport` |
 
 Filters: `action_ids`, `categories`, `severities`, `outcomes`, `app_names`, `actor_id`, `actor_type`, `target_type`, `target_id`,
-`target_owner_id`, `request_id`, `event_id`, `source`, `scope`, `from_ts`, `to_ts` (both inclusive). Pagination is keyset
-over `(occurred_at, id)`, never offset. The time range is **always bounded** so partition pruning applies: it
+`target_owner_id`, `request_id`, `event_id`, `source`, `scope`, `from_ts`, `to_ts` (both inclusive). Every text filter matches
+the exact value, on every database: case, accents and trailing spaces count. `AuditFilters` refuses any other
+name with a Pydantic `ValidationError`. Pagination is keyset over `(occurred_at, id)`, never offset. The time range is **always bounded** so partition pruning applies: it
 defaults to the 24 hours before `to_ts`, which defaults to now, and may cover at most 31 days (`summary(hours)`
 takes 1 to 744); an inverted or longer range raises `ValueError`, so read a longer period one range at a time.
 `limit` is 1 to 500.
@@ -801,7 +803,9 @@ their locks with `SHA2` instead; nothing else about them changes.
   floor cannot be read, or the drop procedure is missing (for example after a run that failed while creating it),
   the revision stops before changing anything: recreate the procedure with the floor you want using
   `retention_floor_sql`, then upgrade again.
-- Dropping a procedure removes its `EXECUTE` grants, so run `grants_sql` for the maintenance role again.
+- Dropping a procedure removes its `EXECUTE` grants, so run `grants_sql` for the runtime and maintenance roles again,
+  right after the migration. Until then `ensure_partitions()` raises and maintenance logs an error for its partitions
+  and retention steps on every pass (`execute command denied`), and no partition is created.
 - A database whose routines are not installed — a plain log table, an adopted schema — is left as it is.
 - It cannot be rendered as SQL (`--sql`) for MySQL or MariaDB: whether the routines are installed is something only
   a live server can answer.

@@ -474,7 +474,7 @@ def check_lock_consistency(
     return [
         f"{lock_label} resolves to an in-process no-op lock, but this deployment runs multiple "
         f"processes ({topology.multi_process_reason}) that would each run scheduled jobs. Point it at "
-        f"the shared database lock (postgres-advisory://)."
+        f"the shared database lock (postgres-advisory://, or mysql-named:// on MySQL and MariaDB)."
     ]
 
 

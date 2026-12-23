@@ -162,6 +162,11 @@ class TestSettingsInstallation:
 
         assert settings.get_settings().data_dir == "data"
 
+    def test_a_password_in_a_capability_uri_is_not_in_the_repr(self):
+        uris = ("state_uri", "storage_uri", "events_uri", "lock_uri", "realtime_uri")
+
+        assert "hunter2" not in repr(settings.JasilSettings(**dict.fromkeys(uris, "scheme://user:hunter2@host")))
+
     def test_settings_are_immutable(self):
         """Frozen so a component cannot mutate configuration another already read."""
         with pytest.raises(dataclasses.FrozenInstanceError):

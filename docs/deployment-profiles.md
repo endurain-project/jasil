@@ -50,7 +50,7 @@ jasil_settings.configure(
         state_uri="redis://cache:6379/0",
         events_uri="redis://cache:6379/1",
         storage_uri="s3://my-bucket",
-        lock_uri="postgres-advisory://",
+        lock_uri="postgres-advisory://",  # mysql-named:// on MySQL and MariaDB
     )
 )
 ```
@@ -122,7 +122,9 @@ lock, so each day's checkpoint copy would land on a different node's disk. Use a
 `s3://` sink there. The rule applies only while auditing is enabled.
 
 **Coordination lock.** The lock must not resolve to the in-process `noop` lock
-when more than one process could run the same scheduled job.
+when more than one process could run the same scheduled job. Use the lock of your main
+database: `postgres-advisory://` on PostgreSQL, `mysql-named://` on MySQL and MariaDB.
+The other one is refused when the platform is built.
 
 **Mail.** `mail.uri` must not be `memory://` when the deployment is
 multi-process: each process would record messages in its own memory and none
@@ -144,7 +146,7 @@ What each shape requires:
 |---|---|---|---|
 | `job_worker_mode` | `in_process` | `standalone` | `standalone`, or `in_process` per replica |
 | State, events, realtime | memory | Redis | Redis |
-| Lock | `noop` or `postgres-advisory` | `postgres-advisory` | `postgres-advisory` |
+| Lock | `noop`, `postgres-advisory` or `mysql-named` | `postgres-advisory` or `mysql-named` | the same |
 | Mail | `memory`, or SMTP | SMTP | SMTP |
 | Isolation | `process` or `inline` | `process` | `process` |
 | Storage | `local` | `local` on a shared volume, or S3 | S3 |

@@ -216,6 +216,8 @@ The summaries count; three listings return the rows behind the counts, newest fi
 | `list_events` | `statuses`, `event_types`, `request_id` | `created_at` |
 | `list_attempts` | `outcomes`, `subscriber_ids`, `queues`, `event_types`, `worker_id` | `claimed_at` |
 
+A filter matches the exact text on every database: case, accents and trailing spaces count.
+
 ```python
 from datetime import timedelta
 
@@ -287,7 +289,7 @@ anything else that writes an audit row; see [Startup order](audit.md#startup-ord
 
 !!! note "Revision `rev0006` (0.14): the audit trail, and two changes to jobs"
     - Adds `jasil_audit_log`, `jasil_audit_actions`, `jasil_audit_checkpoints` and `jasil_instance`. On
-      PostgreSQL (13 or newer) it also partitions the log by day, installs the append-only triggers and creates
+      PostgreSQL it also partitions the log by day, installs the append-only triggers and creates
       the two `SECURITY DEFINER` functions, so run it as the role that should own them. Details in
       [Audit trail → Upgrading](audit.md#upgrading).
     - Adds the nullable `jasil_processing_jobs.event_timestamp`, so a durable subscriber's envelope carries the
@@ -580,10 +582,11 @@ It returns True for:
 
 - an exhausted connection pool (`sqlalchemy.exc.TimeoutError`);
 - a connection SQLAlchemy invalidated as a disconnect;
-- with a PostgreSQL driver, SQLSTATE class `08`, `57P01`, `57P02`, `57P03` or
-  `53300`, or an `OperationalError` with no SQLSTATE at all (every server error has
-  one, so a missing one means the connection was lost or refused);
-- with a MySQL driver that reports only error numbers (PyMySQL, mysqlclient), an
+- with a driver that reports a SQLSTATE (psycopg, psycopg2, PyMySQL), class `08`,
+  `57P01`, `57P02`, `57P03` or `53300`, or an `OperationalError` with no SQLSTATE at
+  all (every server error has one, so a missing one means the connection was lost or
+  refused);
+- with a MySQL driver that reports only error numbers (mysqlclient), an
   `OperationalError` with a client error number (2000–2999). A deadlock or a lock-wait
   timeout is a server error and stays False.
 

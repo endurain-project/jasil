@@ -35,7 +35,8 @@ class InProcessRealtime:
                 exceeds the configured byte cap (see
                 :class:`~jasil.providers.RealtimeProvider`).
         """
-        decoded = realtime_envelope.decode(realtime_envelope.encode(key, hint, max_bytes=self._max_bytes))
+        encoded = realtime_envelope.encode(key, hint, max_bytes=self._max_bytes)
+        decoded = realtime_envelope.decode(encoded, max_bytes=self._max_bytes)
         if decoded is not None:
             self._handlers.deliver(*decoded)
 

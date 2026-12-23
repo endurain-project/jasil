@@ -104,6 +104,7 @@ class TestPages:
             )
 
     def test_match_any_skips_none_and_matches_nothing_for_an_empty_list(self, db):
-        assert match_any((JobWorker.role, None)) == []
-        assert self._walk(db, 6, *match_any((JobWorker.role, []))) == [[]]
-        assert self._walk(db, 6, *match_any((JobWorker.role, ["odd"]), (JobWorker.instance_id, ["a", "b"]))) == [["a"]]
+        assert match_any((JobWorker.role, None), bind=db.get_bind()) == []
+        assert self._walk(db, 6, *match_any((JobWorker.role, []), bind=db.get_bind())) == [[]]
+        both = match_any((JobWorker.role, ["odd"]), (JobWorker.instance_id, ["a", "b"]), bind=db.get_bind())
+        assert self._walk(db, 6, *both) == [["a"]]

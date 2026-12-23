@@ -363,6 +363,7 @@ def _finish_attempt(
         )
         .order_by(JobAttempt.claimed_at.desc(), JobAttempt.id.desc())
         .limit(1)
+        .with_for_update()  # the heartbeat may close it as abandoned meanwhile; see _owned_claim
     ).scalar_one_or_none()
     if target is None:
         return
@@ -670,7 +671,11 @@ def mark_job_completed(
 
 
 def _owned_claim(job_id: str, *, worker_id: str, attempt: int) -> tuple[Any, ...]:
-    """Match one exact claim generation so a stale worker cannot finalize its replacement."""
+    """Match one exact claim generation so a stale worker cannot finalize its replacement.
+
+    A caller that reads the claim before it writes locks the row (``FOR UPDATE``). The heartbeat may renew the
+    lease in between, and MariaDB 11.8 refuses to write a row that changed after the transaction read it.
+    """
     return (
         ProcessingJob.id == job_id,
         ProcessingJob.status == STATUS_CLAIMED,
@@ -725,9 +730,9 @@ def mark_job_failed(
     truncated = fit_length(error_message, MAX_STORED_ERROR_LENGTH)
     status = ""
     attempt_state = db.execute(
-        select(
-            ProcessingJob.attempts, ProcessingJob.deferrals, ProcessingJob.budget_offset, ProcessingJob.max_attempts
-        ).where(*ownership)
+        select(ProcessingJob.attempts, ProcessingJob.deferrals, ProcessingJob.budget_offset, ProcessingJob.max_attempts)
+        .where(*ownership)
+        .with_for_update()
     ).one_or_none()
     if attempt_state is not None:
         # A deferred claim is not an attempt, and the claims up to the last
@@ -836,7 +841,9 @@ def mark_job_deferred(
     ownership = _owned_claim(job_id, worker_id=worker_id, attempt=attempt)
     truncated = fit_length(reason, MAX_STORED_ERROR_LENGTH)
     status = ""
-    counts = db.execute(select(ProcessingJob.deferrals, ProcessingJob.outage_deferrals).where(*ownership)).one_or_none()
+    counts = db.execute(
+        select(ProcessingJob.deferrals, ProcessingJob.outage_deferrals).where(*ownership).with_for_update()
+    ).one_or_none()
     if counts is not None:
         deferrals, outage_deferrals = counts
         if outage_since is None and deferrals - outage_deferrals >= max_deferrals:
@@ -930,7 +937,9 @@ def mark_job_continued(
     ownership = _owned_claim(job_id, worker_id=worker_id, attempt=attempt)
     truncated = fit_length(reason, MAX_STORED_ERROR_LENGTH)
     status = ""
-    continuations = db.execute(select(ProcessingJob.continuations).where(*ownership)).scalar_one_or_none()
+    continuations = db.execute(
+        select(ProcessingJob.continuations).where(*ownership).with_for_update()
+    ).scalar_one_or_none()
     if continuations is not None:
         if continuations >= max_continuations:
             db.rollback()  # nothing was written; end the read transaction
@@ -1238,7 +1247,7 @@ def _attempt_fields(stats: Any, record_attempts: bool) -> dict[str, Any]:
     }
 
 
-def _matching_jobs(filters: jobs_schema.JobFilters, *, now: datetime) -> list[ColumnElement[bool]]:
+def _matching_jobs(filters: jobs_schema.JobFilters, *, now: datetime, db: Session) -> list[ColumnElement[bool]]:
     """The conditions selecting the jobs ``filters`` describes, for the listing and the bulk replay alike."""
     from_ts, to_ts = time_range(filters.from_ts, filters.to_ts, now=now, maximum=MAX_ADMIN_WINDOW)
     return [
@@ -1249,6 +1258,7 @@ def _matching_jobs(filters: jobs_schema.JobFilters, *, now: datetime) -> list[Co
             (ProcessingJob.subscriber_id, filters.subscriber_ids),
             (ProcessingJob.queue, filters.queues),
             (ProcessingJob.event_type, filters.event_types),
+            bind=db.get_bind(ProcessingJob),
         ),
     ]
 
@@ -1272,7 +1282,9 @@ def list_jobs(
     check_limit(limit, maximum=MAX_DASHBOARD_LIST_LIMIT, name="limit")
     columns = [getattr(ProcessingJob, name) for name in jobs_schema.JobInfo.model_fields]
     rows, next_cursor = fetch_page(
-        select(ProcessingJob).options(load_only(*columns, raiseload=True)).where(*_matching_jobs(filters, now=now)),
+        select(ProcessingJob)
+        .options(load_only(*columns, raiseload=True))
+        .where(*_matching_jobs(filters, now=now, db=db)),
         ProcessingJob.created_at,
         ProcessingJob.id,
         db=db,
@@ -1385,7 +1397,7 @@ def replay_dead_letter_jobs(
         raise ValueError(f"only {STATUS_DEAD_LETTER} jobs can be replayed; leave statuses unset")
     selected = db.execute(
         select(ProcessingJob.id, ProcessingJob.completed_at)
-        .where(*_matching_jobs(filters, now=now), ProcessingJob.status == STATUS_DEAD_LETTER)
+        .where(*_matching_jobs(filters, now=now, db=db), ProcessingJob.status == STATUS_DEAD_LETTER)
         .order_by(ProcessingJob.created_at, ProcessingJob.id)
         .limit(limit)
     ).all()

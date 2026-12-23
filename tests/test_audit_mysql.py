@@ -831,8 +831,62 @@ class TestAccounts:
         with pytest.raises(DBAPIError, match="floor of 60 days"):
             self._as(accounts, ACCOUNTS[2], "CALL jasil_audit_drop_partitions(UTC_TIMESTAMP(), NULL)")
 
+    @staticmethod
+    def _recreate_procedures(engine) -> None:
+        """Recreate both procedures as ``rev0015`` does, which drops every ``EXECUTE`` grant on them."""
+        with engine.begin() as connection:
+            for statement in audit_mysql.procedures_ddl(_database(connection), 30):
+                connection.execute(text(statement))
+
+    @pytest.mark.parametrize("account", [ACCOUNTS[0], ACCOUNTS[2]], ids=["runtime", "maintenance"])
+    def test_ensuring_partitions_without_the_execute_grant_raises(self, accounts, migrated, account):
+        """The server hides a routine from an account that may not run it; that must not read as a plain table."""
+        self._recreate_procedures(migrated)
+        jasil_orm.configure_sessionmaker(sessionmaker(bind=accounts[account], expire_on_commit=False))
+        jasil_testing.install_test_platform(".", clock=SystemClock())
+
+        with pytest.raises(DBAPIError, match="denied"):
+            jasil_audit.ensure_partitions()
+
+    def test_maintenance_without_the_execute_grant_records_no_prune_until_the_grants_run_again(
+        self, accounts, migrated, action, caplog
+    ):
+        platform = jasil_testing.install_test_platform(".", clock=jasil_testing.FixedClock(), settings=DAY_WINDOWS)
+        platform.clock.moment = datetime.now(UTC) - timedelta(days=100)
+        jasil_audit.record_detached(action, outcome=Outcome.SUCCESS, target_id="old")
+        platform.clock.moment = datetime.now(UTC)
+        self._recreate_procedures(migrated)
+        jasil_orm.configure_sessionmaker(sessionmaker(bind=accounts[ACCOUNTS[2]], expire_on_commit=False))
+
+        with caplog.at_level("WARNING"):
+            jasil_audit.run_audit_maintenance()
+
+        assert _prune_rows(migrated) == 0
+        assert "is a plain table" not in caplog.text
+        for step in ("partitions", "retention"):
+            assert f"Audit maintenance step '{step}' failed" in caplog.text
+
+        with migrated.begin() as connection:
+            for statement in jasil_audit.grants_sql(*ACCOUNTS[:2], maintenance_role=ACCOUNTS[2], dialect="mysql"):
+                connection.execute(text(statement))
+        caplog.clear()
+        jasil_audit.run_audit_maintenance()
+
+        assert "failed" not in caplog.text
+        assert jasil_audit.get_audit_health()["furthest_partition_date"] >= datetime.now(UTC).date()
+
 
 class TestEndToEnd:
+    def test_a_partitioned_log_without_its_procedures_is_not_taken_for_a_plain_table(self, migrated):
+        """What an account without ``EXECUTE`` sees, checked without needing the privilege to create accounts."""
+        with migrated.begin() as connection:
+            for name in (audit_mysql.ENSURE_PROCEDURE, audit_mysql.DROP_PROCEDURE):
+                connection.exec_driver_sql(f"DROP PROCEDURE {name}")
+        jasil_testing.install_test_platform(".", clock=SystemClock())
+
+        with pytest.raises(DBAPIError, match="does not exist"):
+            jasil_audit.ensure_partitions()
+
     def test_the_python_paths_work_on_the_partitioned_table(self, migrated, action):
         # DATETIME rounds to whole seconds, so a row staged on the system clock can be stored after "now".
         platform = jasil_testing.install_test_platform(".", clock=jasil_testing.FixedClock())

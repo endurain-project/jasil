@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
+from pydantic import ValidationError
 
 import jasil.audit as jasil_audit
 from jasil.audit import AuditAction, AuditContext, AuditFilters, Category, Outcome, Severity
@@ -55,6 +56,11 @@ class TestFilters:
     def _ids(self, **filters) -> list[str | None]:
         return [entry.target_id for entry in jasil_audit.list_entries(AuditFilters(**filters)).entries]
 
+    def test_a_filter_that_does_not_exist_is_refused(self):
+        """Ignored, a misspelled filter would list every row as though it had matched."""
+        with pytest.raises(ValidationError, match="actor_ids"):
+            AuditFilters(actor_ids="1")
+
     def test_with_no_filter_everything_in_the_window_is_listed_newest_first(self):
         entries = jasil_audit.list_entries().entries
 
@@ -88,6 +94,21 @@ class TestFilters:
     )
     def test_each_filter_narrows(self, filters, expected):
         assert self._ids(**filters) == expected
+
+    @pytest.mark.parametrize("field", ["target_id", "actor_id", "scope", "app_names"])
+    def test_a_filter_matches_the_exact_text(self, audit_env, actions, field):
+        """MySQL and MariaDB compare text ignoring case, accents and, in some collations, trailing spaces."""
+        for value in ("acme", "ACME", "acmé", "acme "):
+            if field == "app_names":
+                audit_env.configure(app_name=value)
+            context = {field: value} if field in ("actor_id", "scope") else {}
+            _write(audit_env, actions["login"], context=context, **({"target_id": value} if not context else {}))
+
+        found = jasil_audit.list_entries(AuditFilters(**{field: ["acmé"] if field == "app_names" else "acmé"})).entries
+
+        assert [entry.app_name if field == "app_names" else getattr(entry, field) for entry in found] == ["acmé"]
+        if field == "app_names":
+            assert jasil_audit.summary(app_names=["acmé"]).total == 1
 
     def test_an_entry_carries_its_scope(self):
         entries = jasil_audit.list_entries().entries

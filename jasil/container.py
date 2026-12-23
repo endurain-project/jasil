@@ -9,8 +9,8 @@ code resolve the same instance.
 Every capability resolves its backend by URI scheme, independently of the
 profile: ``memory``/``redis`` for the state URI; ``local``/``s3``/``none`` for the storage
 URI; ``memory``/``redis``/``none`` for the events and realtime URIs;
-``noop``/``postgres-advisory`` for the lock URI; ``process``/``inline`` for the isolation URI. ``none``
-disables the capability.
+``noop``/``postgres-advisory``/``mysql-named`` for the lock URI; ``process``/``inline`` for the isolation URI.
+``none`` disables the capability.
 The deployment profile only shapes the *defaults* those URIs resolve to (see the ``resolved_*`` properties on
 :class:`~jasil.settings.JasilSettings`), so ``local``, ``distributed``, and
 ``custom`` all build the same way — the profile just picks memory-vs-Redis and
@@ -46,6 +46,7 @@ from jasil.backends.geocoding_http import (
 )
 from jasil.backends.isolation_inline import InlineIsolation
 from jasil.backends.isolation_process import ProcessIsolation
+from jasil.backends.lock_mysql import MySQLNamedLock
 from jasil.backends.lock_noop import NoopLock
 from jasil.backends.lock_pg import PgAdvisoryLock
 from jasil.backends.mail_memory import MemoryMail, NullMail
@@ -300,7 +301,9 @@ def _build_state(settings: JasilSettings, clock: ClockProvider) -> StateProvider
 
 def _build_storage(settings: JasilSettings, clock: ClockProvider) -> StorageProvider:
     storage_uri = settings.resolved_storage_uri
-    scheme, _, rest = storage_uri.partition("://")
+    scheme, separator, rest = storage_uri.partition("://")
+    if not separator:  # the consistency check reads no scheme from it, so ``local`` must not build either
+        raise _unsupported_scheme("storage_uri", storage_uri)
     if scheme == "local":
         # Root the backend at the configured data dir; each storage *area* is a
         # subdirectory under it.
@@ -402,12 +405,17 @@ def _build_event_recorder(settings: JasilSettings, clock: ClockProvider) -> Even
 
 def _build_lock(settings: JasilSettings) -> LockProvider:
     lock_uri = settings.resolved_lock_uri
-    scheme, _, _ = lock_uri.partition("://")
+    scheme, separator, rest = lock_uri.partition("://")
+    # Without the separator the consistency check reads no scheme, so ``noop`` must not build either.
+    if not separator or scheme not in ("noop", "postgres-advisory", "mysql-named"):
+        raise _unsupported_scheme("lock_uri", lock_uri)
+    if rest:  # not quoted: it may hold a password
+        raise ValueError(f"lock_uri takes no host or path, as the lock uses the host's engine: use {scheme}://")
     if scheme == "noop":
         return NoopLock()
     if scheme == "postgres-advisory":
         return PgAdvisoryLock.from_main_database()
-    raise _unsupported_scheme("lock_uri", lock_uri)
+    return MySQLNamedLock.from_main_database()
 
 
 def _build_runtime_geocoding(

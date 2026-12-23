@@ -251,6 +251,7 @@ def schedule_retention_maintenance(scheduler: "AsyncIOScheduler", *, run_at_star
         hours=_PRUNE_INTERVAL_HOURS,
         id=_PRUNE_JOB_ID,
         replace_existing=True,
+        misfire_grace_time=None,  # run however late: a skipped pass would wait a whole interval for the next
         **starts_now,
     )
     logger.info("Scheduled JASIL retention pruning")

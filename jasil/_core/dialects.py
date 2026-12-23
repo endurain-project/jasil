@@ -12,11 +12,11 @@ and every timestamp server default :class:`MicrosecondNow`, so a stored value
 round-trips exactly on each database.
 """
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import ColumnElement, DateTime, and_, func, type_coerce
+from sqlalchemy import ColumnElement, DateTime, LargeBinary, and_, cast, func, literal_column, type_coerce
 from sqlalchemy.dialects import mysql
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import JSONB
@@ -33,6 +33,7 @@ __all__ = [
     "json_string_equals",
     "needs_locking_read",
     "supports_skip_locked",
+    "text_is_any",
 ]
 
 #: The type of every JASIL timestamp column: ``DATETIME(6)`` on MySQL and MariaDB, ``DateTime(timezone=True)``
@@ -138,6 +139,27 @@ def json_string_equals(column: Any, key: str, value: str, *, bind: Any) -> Colum
         # differs only in its trailing spaces.
         return and_(text == value, func.char_length(text) == len(value))
     return text == value
+
+
+def text_is_any(column: Any, values: Collection[str], *, bind: Any) -> ColumnElement[bool]:
+    """Build "``column`` is exactly one of ``values``".
+
+    The default collations of MySQL and MariaDB ignore case and accents, and some ignore trailing spaces, so
+    there the bytes are compared as well. The plain comparison stays, because it is the one an index can serve.
+
+    Args:
+        column: A mapped text attribute, in any character set.
+        values: The values to match; none of them matches no row.
+        bind: The session's bind (an ``Engine`` or ``Connection``) for the column's table.
+
+    Returns:
+        The condition; a ``NULL`` does not match.
+    """
+    matches: ColumnElement[bool] = column.in_(values)
+    if bind.dialect.name in ("mysql", "mariadb"):  # pragma: no cover - exercised on MySQL, not in SQLite tests
+        utf8 = func.convert(column.op("USING")(literal_column("utf8mb4")))
+        return and_(matches, cast(utf8, LargeBinary).in_([value.encode() for value in values]))
+    return matches
 
 
 def insert_ignoring_conflict(model: Any, values: dict, *, conflict_columns: Sequence[str], db: Any):

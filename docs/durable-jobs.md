@@ -172,7 +172,8 @@ so a refusal or a defect raised while handling an earlier outage fails as usual:
 - **Storage:** `jasil.providers.is_storage_unavailable(error)` is true, meaning a
   `StorageBackendUnavailableError` whose `transient` is set. The S3 backend sets it
   for a connection failure, a timeout, a 5xx, 408 or 429 answer, and a throttling
-  or retry-later code (`SlowDown`, `RequestTimeout`, `Throttling...`). It clears it
+  or retry-later code (`SlowDown`, `RequestTimeout`, `Throttling...`,
+  `ConditionalRequestConflict`). It clears it
   for a refusal that waiting does not change: `AccessDenied`, `NoSuchBucket`, bad
   credentials, a missing region, a malformed 2xx body. Local storage clears it for
   tampered identity files, and disabled storage (`none://`) always clears it. A
@@ -763,8 +764,8 @@ failure.
   retry may deliver the same message again.
 - **A lost lease stops the send.** The mail backends check
   [`jasil.jobs.lease_lost()`](#long-running-handlers) before connecting, so a
-  handler that loops over recipients does not keep sending after its job has moved
-  to another worker. Give a dedicated mail worker group a small `jobs.batch_size`,
+  handler that loops over recipients does not keep sending after its job has lost
+  its lease. Let that `MailError` propagate, so the job is retried. Give a dedicated mail worker group a small `jobs.batch_size`,
   so one process does not hold claimed messages while the rest of the group sits
   idle.
 - **Do not put secrets or rendered bodies in the event payload.** Payloads are
@@ -818,12 +819,14 @@ twice. Three things bound that:
 - **A stolen lease.** If the job is found to belong to another worker, the handler
   is signalled and its result is discarded.
 
-An abandoned job is signalled but not fenced: if the handler returns while this
-worker still holds the claim, its result is recorded as usual (a mail send made
-after the signal raises `MailError`, so that job is retried with backoff).
+In the first two cases the handler is signalled but not fenced: this worker may still
+hold the claim when the handler ends, and its result is then recorded as usual. A
+handler that finished its work anyway is completed. One that stops with work left must
+**raise, not return**, because returning marks the job completed and the rest is never
+done.
 
 The signal is cooperative. A handler that loops, or does several side effects,
-should check it between units of work and return early:
+should call `raise_if_lease_lost()` between units of work:
 
 ```python
 import jasil.jobs
@@ -831,13 +834,20 @@ import jasil.jobs
 
 def send_digest(event):
     for recipient in recipients_of(event):
-        if jasil.jobs.lease_lost():
-            return  # another worker owns this job now
+        jasil.jobs.raise_if_lease_lost()
         platform.mail.send(build_message(recipient))
 ```
 
-`lease_lost()` is `False` outside a durable job. The mail backends check it
-themselves. A `ContextVar` does not follow work a handler hands to its own
+It raises `jasil.jobs.LeaseLostError`, which fails the attempt like any other
+exception: the job is retried with backoff, or left alone if another worker has taken
+it. Do not swallow it in a broad `except Exception` inside the loop. The retry starts
+the handler from the beginning, so record which units are done, and for a backlog that
+does not fit in `max_runtime_seconds` work in bounded passes with
+[`ContinueJob`](#continuing-a-job) instead.
+
+`lease_lost()` returns the same signal as a `bool`, for a handler that has to clean up
+before it raises. Outside a durable job it is `False` and `raise_if_lease_lost()` does
+nothing. The mail backends check the signal themselves and raise `MailError`. A `ContextVar` does not follow work a handler hands to its own
 threads unless it copies the context (`contextvars.copy_context()`).
 
 Delivery remains at-least-once: a handler that ignores the signal mid-send, or a

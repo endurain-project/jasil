@@ -480,13 +480,14 @@ def verify_checkpoints(
     """
     Recompute the checkpoint windows in a range and report each as ``ok`` or what is wrong with it.
 
-    For every checkpoint whose window lies inside ``[from_ts, to_ts]`` the window's rows are read and
-    hashed again and compared with the stored hash and row count, the link to the previous checkpoint is
-    checked, and the signature is verified when keys are given. A gap between two checkpoints that reaches
-    into the range is reported as ``missing_window``, whether or not a checkpoint inside the range borders
-    it, and rows dated before the first checkpoint, which no window accounts for, as one ``row_mismatch``
-    window that ends where the first checkpoint starts. Time after the newest checkpoint is not sealed yet
-    and is not reported. A window whose rows are all gone is accepted only if some checkpoint allows it:
+    For every checkpoint whose window overlaps the range the window's rows are read and hashed again and
+    compared with the stored hash and row count, the link to the previous checkpoint is checked, and the
+    signature is verified when keys are given. A window the range starts or ends in is checked whole, so
+    consecutive ranges cover every window, and one that crosses their boundary is in both reports. A gap
+    between two checkpoints that reaches into the range, or lies right before the first window checked, is
+    reported as ``missing_window``, and rows dated before the first checkpoint, which no window accounts
+    for, as one ``row_mismatch`` window that ends where the first checkpoint starts. Time after the newest
+    checkpoint is not sealed yet and is not reported. A window whose rows are all gone is accepted only if some checkpoint allows it:
     one not sealed under legal hold whose ``window_end`` minus its recorded ``retention_days`` is at or past
     the window's end, and whose signature verifies when keys are given. Its chain link and signature are
     still checked, its rows cannot be.
@@ -498,8 +499,8 @@ def verify_checkpoints(
         public_key: Base64 of a 32-byte Ed25519 public key; or a sequence of them, every key the range was
             signed with across a rotation, each checkpoint checked against the one its key id names; or
             ``None`` to check hashes and chain only.
-        from_ts: Earliest window start to verify.
-        to_ts: Latest window end to verify; at most :data:`MAX_VERIFY_RANGE` (366 days) after ``from_ts``.
+        from_ts: Start of the range to verify.
+        to_ts: End of the range to verify, exclusive; at most :data:`MAX_VERIFY_RANGE` (366 days) after ``from_ts``.
 
     Returns:
         One entry per checkpoint window and per gap, oldest first.
@@ -541,15 +542,15 @@ def verify_checkpoints(
                         actual_rows=orphans,
                     )
                 )
-        previous = db.scalars(
-            select(AuditCheckpoint)
-            .where(AuditCheckpoint.window_start < start_bound)
-            .order_by(AuditCheckpoint.window_start.desc())
-            .limit(1)
-        ).first()
+        first_checked = start_bound
+        previous = _checkpoint_before(db, start_bound)
+        if previous is not None and as_utc(previous.window_end) > start_bound:
+            # The range starts inside this window: check it too, against the one before it.
+            first_checked = as_utc(previous.window_start)
+            previous = _checkpoint_before(db, first_checked)
         checkpoints = db.scalars(
             select(AuditCheckpoint)
-            .where(AuditCheckpoint.window_start >= start_bound, AuditCheckpoint.window_end <= end_bound)
+            .where(AuditCheckpoint.window_start >= first_checked, AuditCheckpoint.window_start < end_bound)
             .order_by(AuditCheckpoint.window_start)
         ).all()
         # The deployment is part of every signature, so a checkpoint replayed from another one fails.
@@ -614,6 +615,18 @@ def verify_checkpoints(
         signed=bool(verifiers),
         windows=results,
     )
+
+
+def _checkpoint_before(db: Session, moment: datetime) -> Any:
+    """Return the last checkpoint whose window starts before ``moment``, or ``None``."""
+    from jasil.audit.models import AuditCheckpoint
+
+    return db.scalars(
+        select(AuditCheckpoint)
+        .where(AuditCheckpoint.window_start < moment)
+        .order_by(AuditCheckpoint.window_start.desc())
+        .limit(1)
+    ).first()
 
 
 def _missing(start: datetime, end: datetime) -> WindowVerification:

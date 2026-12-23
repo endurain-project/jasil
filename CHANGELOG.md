@@ -6,21 +6,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 What counts as a breaking change — and what does not — is defined in [API stability](docs/api-stability.md). In short: the `jasil` namespace, the capability provider protocols, the event envelope, the capability URI schemes, and the database schema of JASIL's own tables are covered by SemVer; anything under `jasil._core`, log message text, and the wording of error messages are not.
 
-## [Unreleased]
+## [0.33.0] - 2026-12-23
 
-Geocoding now works with any server that speaks the Nominatim, Photon or Pelias API, including one that needs a key or serves requests under a path. **It is breaking for a host that uses geocode.maps.co**: `geocode://` and `GeocodingSettings.api_key` are removed; see **Upgrading**. It also removes compatibility code for 0.8 and older releases, which is breaking only for a host that still uses `local_legacy_layout`, supplies its own event recorder, calls `JobHandlerRegistry.queue_assignments()`, or runs 0.7 processes. No migration is added.
+This release makes JASIL work with any reverse geocoding server that speaks the Nominatim, Photon or Pelias API, gives MySQL and MariaDB a coordination lock, and fixes failures that went unreported or appeared only when two calls overlapped, in audit, jobs, events and storage.
+
+**It is breaking for some hosts**; read **Upgrading** if yours:
+
+- uses geocode.maps.co, or sets `GeocodingSettings.api_key`;
+- sets `lock_uri="postgres-advisory://"` on a database other than PostgreSQL, or a `storage_uri` or `lock_uri` that is not a plain `scheme://...` value;
+- builds `AuditFilters` from request input;
+- still uses what 0.8 and older releases needed: `local_legacy_layout`, an event recorder of its own, `JobHandlerRegistry.queue_assignments()`, or running 0.7 processes.
+
+**A host on MySQL or MariaDB with separate database roles must check its audit grants now, whether or not it upgrades**: see the first item of **Upgrading**. There is no migration to run.
 
 ### Added
 
-- **`jasil.settings.GeocodingCredential(placement, name, value)`** and **`GeocodingSettings.credential`**: a secret sent with every geocoding request, in a header or a query parameter of the given name. One that cannot be used, or is combined with a cleartext `+http` scheme, disables geocoding and logs why. See [Servers that need a key or a path](docs/providers-and-backends.md#servers-that-need-a-key-or-a-path).
 - **`pelias://` and `pelias+http://`**, for a server that speaks the Pelias API, such as `pelias://api.geocode.earth/v1`.
 - **`geocoding.uri` takes a path**, such as `photon://app.chibigeo.com/v1/photon`. JASIL appends `/reverse` to it. The rate limit is still shared per service and host, whatever the path.
+- **`jasil.settings.GeocodingCredential(placement, name, value)`** and **`GeocodingSettings.credential`**: a secret sent with every geocoding request, in a header or a query parameter of the given name. One that cannot be used, or is combined with a cleartext `+http` scheme, disables geocoding and logs why. See [Servers that need a key or a path](docs/providers-and-backends.md#servers-that-need-a-key-or-a-path).
+- **`lock_uri="mysql-named://"`**, a coordination lock for MySQL and MariaDB, built on `GET_LOCK`. Until now a deployment of several processes on those databases had no lock that worked: `noop://` is refused there and `postgres-advisory://` runs PostgreSQL functions. See [LockProvider](docs/providers-and-backends.md#lockprovider).
+- **`jasil.jobs.raise_if_lease_lost()`** and the **`LeaseLostError`** it raises: a handler that loops calls it between units of work, to stop once its job has lost its lease and have the job retried. Use it instead of returning when `lease_lost()` is true, as the documentation used to advise: the worker may still hold the job then, and returning marks it completed with work left undone. See [Long-running handlers](docs/durable-jobs.md#long-running-handlers).
 
 ### Changed
 
-- The startup line that reports geocoding as enabled names the host, no longer the whole URL.
+- **BREAKING: `build_platform` refuses three kinds of `storage_uri` and `lock_uri` that it used to accept**, with a `ValueError`; see **Upgrading**:
+  - `postgres-advisory://` on a database other than PostgreSQL. The platform was built, and then every retention prune and audit maintenance run failed when it took the lock.
+  - Either URI without `://`, such as `local` or `noop`. It was accepted, but the startup check that refuses local storage on several nodes, or no lock across several processes, did not recognise it, so such a deployment started.
+  - A `lock_uri` with anything after `://`, such as `postgres-advisory://user:password@host/db`. The address was ignored: the lock always uses the engine the host configured. The error does not quote it.
+- **BREAKING: `jasil.audit.AuditFilters` refuses a filter it does not know** with a Pydantic `ValidationError`. A misspelled filter was ignored, so the page listed rows it should have left out.
 - **BREAKING: `EventRecorder.record_queued_in(event, db)` is a required method of the protocol** and replaces `record_queued(event)`, which is removed. It stages the `queued` row on the caller's session. It was optional, and the publisher fell back to `record_queued` without it.
 - **A pending job that a selective worker takes from the `default` queue keeps `default` as its queue.** The worker still adopts the `default` rows of its subscribers on every claim, but no longer moves them to the subscriber's queue once at startup, so the job, its attempts and the summaries show `default`, and the adopted rows of all its queues share one turn in the queue rotation.
+- The startup line that reports geocoding as enabled names the host, no longer the whole URL.
 
 ### Removed
 
@@ -32,10 +48,28 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 
 ### Fixed
 
-- **Deleting a key too long for the filesystem from a plain storage area does nothing**, like deleting any other missing object. It raised `StorageBackendUnavailableError` marked transient, so a job that retries an outage retried it for nothing.
+- **On MySQL and MariaDB, audit maintenance no longer takes a partitioned log for a plain table when its account lost the `EXECUTE` grants**, as it does when `rev0015` recreates the procedures. `ensure_partitions()` returned without creating a partition, and each retention pass recorded an `audit.retention.prune` entry for a prune that then failed. Both now fail with the server's `execute command denied`.
+- **`verify_checkpoints` checks every window that overlaps the range**, not only the ones that lie wholly inside it. A window that crossed the boundary of two consecutive ranges was checked by neither, so a change to its rows went unreported, and a range inside one window was `ok` without checking anything. Such a window is now checked whole and is in both reports. If you verified a longer history in parts whose boundaries were not window boundaries, verify it again.
+- **Audit `details` given as an instance of a subclass of the action's `details_model` store only the fields that model declares.** The fields added by the subclass were stored as well, although undeclared keys are documented as dropped.
+- **On MySQL and MariaDB, the filters of the audit and admin functions match the exact text**: `list_entries`, `summary(app_names=...)`, `list_jobs`, `list_events`, `list_attempts` and `replay_dead_letter_jobs`. They ignored case and accents, so a filter on the scope `acme` also returned the rows of `ACME`, and a replay could also requeue the jobs of a subscriber whose name differs only in case.
+- **The startup pass of `schedule_retention_maintenance` and `schedule_audit_maintenance` runs even when the scheduler starts late.** If that was more than a second after the call, APScheduler skipped the pass. The next retention prune was then a day away, so a process redeployed daily might never prune. A later pass that is delayed now runs too.
+- **On MariaDB 11.8 or newer, the outcome of a job is recorded even when the heartbeat writes to the same job at that moment**, to renew its lease or to close an attempt that outran `jobs.max_runtime_seconds`. The database refused the write with error 1020, and the job stayed claimed until its lease expired.
+- **A job or event error that holds a NUL character or an unpaired surrogate is stored**, with those characters replaced by U+FFFD. PostgreSQL refuses the first and no database driver encodes the second, so the failure was not recorded and the job stayed claimed until its lease expired. An unpaired surrogate in the user agent or IP address of an `AuditContext` is replaced in the same way.
+- **A failed `publish(db=...)` no longer costs the caller its pending changes.** When PostgreSQL refused the event, for example for a NUL character in the payload, the caller's transaction was left aborted: the next query failed, and a commit appeared to succeed but discarded the changes. The event is now staged in a savepoint, so the transaction stays usable, as documented. An event that failed after its outbox row was staged also no longer leaves that row behind.
+- **The Redis event consumer survives any error while it reads or acks**, such as an entry that is not valid UTF-8. An error that did not come from the Redis client ended its thread, and the process handled no more events until it restarted.
+- **Local storage: saves, deletes and reads of one key that overlap no longer fail**, in one process or several. They could raise `StorageBackendUnavailableError` when a delete removed a file or directory that another call was using, and a save could leave a stray identity file behind. An object now appears and disappears as a whole: deleting one that another call is deleting succeeds, and reading it reports it missing. The layout on disk is unchanged.
+- **Local storage: `cleanup_uploads` removes the temporary files that a crash left in any area**, not only in the plain ones. The others are now staged under `.jasil-upload-sessions` too. Files that earlier releases left beside an object, named `.object.` or `.key.` and 32 hexadecimal digits, are not removed.
+- **Local storage: deleting a key too long for the filesystem from a plain area does nothing**, like deleting any other missing object. It raised `StorageBackendUnavailableError` marked transient, so a job that retries an outage retried it for nothing.
+- **S3: a conflict with a concurrent request (`ConditionalRequestConflict`, `OperationAborted`) is marked transient**, so a durable job waits and retries it as an outage. It was marked as a refusal.
+- **`InProcessRealtime(max_bytes=...)` delivers a hint over the default 4096 bytes when the cap allows it.** The hint was accepted and then dropped with a warning.
+- **`repr(JasilSettings(...))` no longer shows `lock_uri`**, which may hold a password, like the other capability URIs.
 
 ### Upgrading
 
+- **A host on MySQL or MariaDB that gives its accounts the grants of `jasil.audit.grants_sql`** runs those statements again, as the owner of the tables, if it has not since migration `rev0015` (0.30.0). Do it now, on the release you run: it needs no upgrade. `rev0015` recreates the audit procedures, which removes the `EXECUTE` grants of both the runtime and the maintenance role, and the notes of 0.30.0 named only the maintenance role. No migration can restore them, because the server keeps no record of who held them.
+  - Without them, 0.30 to 0.32 create no audit partitions and say so only with the warning `jasil_audit_log is a plain table`. `get_audit_health()["furthest_partition_date"]` stops advancing, and audited writes fail once that day has passed, 7 days after the last partition was created by default.
+  - From 0.33.0 `ensure_partitions()` raises instead, so a host that calls it at startup does not start until the grants are back. As before, call it as the maintenance role or the owner of the tables: the runtime role may not update `jasil_instance`.
+  - Not affected: PostgreSQL, SQLite, and accounts that own the procedures or hold `EXECUTE` on the whole database.
 - **A host on geocode.maps.co** replaces `GeocodingSettings(uri="geocode://", api_key=key)` with:
 
   ```python
@@ -47,6 +81,11 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 
   `placement="query", name="api_key", value=key` sends the key where earlier releases did. The host is now resolved and checked while the platform is built, like any other, so that needs working DNS.
 - **A host that passes `api_key` for Nominatim or Photon** drops the argument. It was ignored; a `credential` is sent to whichever server `uri` names.
+- **A host that sets `lock_uri="postgres-advisory://"` on a database other than PostgreSQL** changes it, or it does not start: to `mysql-named://` on MySQL and MariaDB, or to `noop://` for a single process on SQLite. Its scheduled retention and audit maintenance have not run so far, so the first run may have a backlog to delete; if audit partitions ran out meanwhile, call `jasil.audit.ensure_partitions()` at startup, before anything writes an audit row.
+- **A host that sets `storage_uri` or `lock_uri` without `://`** adds it: `local://`, `none://`, `noop://`, `postgres-advisory://`.
+- **A host whose `lock_uri` has anything after `://`** removes it: `postgres-advisory://`, `mysql-named://` or `noop://`. The lock keeps using the same database as before.
+- **A host that builds `AuditFilters` from request input** removes the keys that are not filters, or handles the `ValidationError`.
+- **A host with durable handlers that return when `jasil.jobs.lease_lost()` is true** replaces the check with `jasil.jobs.raise_if_lease_lost()`. On an earlier release, raise any exception there instead. A handler that catches the `MailError` of kind `lease_lost` lets it propagate.
 - **A host that sets `local_legacy_layout=True`** moves its flat objects to the private layout before upgrading, or they stay on disk but become unreachable:
   1. Stop every process that writes to storage: a write that lands between the read and the save below would be overwritten with the older bytes.
   2. On the release you are upgrading from, with the option still on, run `storage.save(area, key, storage.get(area, key))` for each key of `storage.list_keys(area)`, in every area that holds flat objects. Each save removes the flat copy.
