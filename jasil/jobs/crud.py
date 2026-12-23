@@ -1246,7 +1246,7 @@ def _attempt_fields(stats: Any, record_attempts: bool) -> dict[str, Any]:
     }
 
 
-def _matching_jobs(filters: jobs_schema.JobFilters, *, now: datetime) -> list[ColumnElement[bool]]:
+def _matching_jobs(filters: jobs_schema.JobFilters, *, now: datetime, db: Session) -> list[ColumnElement[bool]]:
     """The conditions selecting the jobs ``filters`` describes, for the listing and the bulk replay alike."""
     from_ts, to_ts = time_range(filters.from_ts, filters.to_ts, now=now, maximum=MAX_ADMIN_WINDOW)
     return [
@@ -1257,6 +1257,7 @@ def _matching_jobs(filters: jobs_schema.JobFilters, *, now: datetime) -> list[Co
             (ProcessingJob.subscriber_id, filters.subscriber_ids),
             (ProcessingJob.queue, filters.queues),
             (ProcessingJob.event_type, filters.event_types),
+            bind=db.get_bind(ProcessingJob),
         ),
     ]
 
@@ -1280,7 +1281,9 @@ def list_jobs(
     check_limit(limit, maximum=MAX_DASHBOARD_LIST_LIMIT, name="limit")
     columns = [getattr(ProcessingJob, name) for name in jobs_schema.JobInfo.model_fields]
     rows, next_cursor = fetch_page(
-        select(ProcessingJob).options(load_only(*columns, raiseload=True)).where(*_matching_jobs(filters, now=now)),
+        select(ProcessingJob)
+        .options(load_only(*columns, raiseload=True))
+        .where(*_matching_jobs(filters, now=now, db=db)),
         ProcessingJob.created_at,
         ProcessingJob.id,
         db=db,
@@ -1393,7 +1396,7 @@ def replay_dead_letter_jobs(
         raise ValueError(f"only {STATUS_DEAD_LETTER} jobs can be replayed; leave statuses unset")
     selected = db.execute(
         select(ProcessingJob.id, ProcessingJob.completed_at)
-        .where(*_matching_jobs(filters, now=now), ProcessingJob.status == STATUS_DEAD_LETTER)
+        .where(*_matching_jobs(filters, now=now, db=db), ProcessingJob.status == STATUS_DEAD_LETTER)
         .order_by(ProcessingJob.created_at, ProcessingJob.id)
         .limit(limit)
     ).all()

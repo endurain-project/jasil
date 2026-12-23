@@ -20,7 +20,7 @@ from sqlalchemy.sql.elements import SQLColumnExpression
 
 import jasil.orm as jasil_orm
 from jasil._core.dialects import text_is_any
-from jasil._core.listing import fetch_page, time_range
+from jasil._core.listing import fetch_page, match_any, time_range
 from jasil._core.timestamps import as_utc
 from jasil.audit import service
 from jasil.audit.checkpoints import verify_checkpoints
@@ -91,12 +91,11 @@ def list_entries(
         ),
     )
     with jasil_orm.get_sessionmaker()() as db:
-        bind = db.get_bind(AuditLog)
         rows, next_cursor = fetch_page(
             select(AuditLog).where(
                 AuditLog.occurred_at >= from_ts,
                 AuditLog.occurred_at <= to_ts,
-                *(text_is_any(column, values, bind=bind) for column, values in texts if values is not None),
+                *match_any(*texts, bind=db.get_bind(AuditLog)),
             ),
             AuditLog.occurred_at,
             AuditLog.id,

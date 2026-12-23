@@ -187,6 +187,13 @@ class TestEveryListing:
         with pytest.raises(ValidationError):
             filter_model(event_typos=["order.created"])
 
+    def test_a_filter_matches_the_exact_text(self, db, listing, filter_model, field, insert):
+        """MySQL and MariaDB compare text ignoring case, accents and, in some collations, trailing spaces."""
+        for name, event_type in (("plain", "cafe"), ("upper", "CAFÉ"), ("accent", "café"), ("space", "café ")):
+            insert(db, name, event_type=event_type)
+
+        assert self._ids(listing(filter_model(event_types=["café"])), field) == ["accent"]
+
     def test_it_accepts_no_session(self, listing, filter_model, field, insert):
         assert list(inspect.signature(listing).parameters) == ["filters", "cursor", "limit"]
 
@@ -357,6 +364,12 @@ class TestListAttempts:
     )
     def test_each_filter_narrows(self, rows, filters, expected):
         assert _attempts(**filters) == expected
+
+    def test_the_worker_filter_matches_the_exact_text(self, db):
+        _attempt(db, "lower", worker_id="host-a:1")
+        _attempt(db, "upper", worker_id="HOST-A:1")
+
+        assert _attempts(worker_id="host-a:1") == ["lower"]
 
     def test_a_job_that_failed_and_then_completed_is_found_by_its_failure(self, db, session_factory, clock):
         registry = JobHandlerRegistry()

@@ -247,10 +247,10 @@ def list_attempts(
             (JobAttempt.subscriber_id, filters.subscriber_ids),
             (JobAttempt.queue, filters.queues),
             (JobAttempt.event_type, filters.event_types),
+            (JobAttempt.worker_id, None if filters.worker_id is None else [filters.worker_id]),
+            bind=db.get_bind(JobAttempt),
         ),
     )
-    if filters.worker_id is not None:
-        statement = statement.where(JobAttempt.worker_id == filters.worker_id)
     rows, next_cursor = fetch_page(
         statement, JobAttempt.claimed_at, JobAttempt.id, db=db, cursor=cursor, limit=limit, name="attempts"
     )

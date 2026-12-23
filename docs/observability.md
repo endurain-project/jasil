@@ -216,6 +216,8 @@ The summaries count; three listings return the rows behind the counts, newest fi
 | `list_events` | `statuses`, `event_types`, `request_id` | `created_at` |
 | `list_attempts` | `outcomes`, `subscriber_ids`, `queues`, `event_types`, `worker_id` | `claimed_at` |
 
+A filter matches the exact text on every database: case, accents and trailing spaces count.
+
 ```python
 from datetime import timedelta
 

@@ -50,6 +50,7 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 - **On MySQL and MariaDB, the audit filters and `summary(app_names=...)` match the exact text.** They ignored case and accents, so a filter on the scope `acme` also returned the rows of `ACME`.
 - **Local storage: saving an object while another process deletes the same key succeeds.** The save could raise `StorageBackendUnavailableError` when the delete removed a directory it was about to use, and leave a stray identity file behind.
 - **Local storage: `cleanup_uploads` removes the temporary files that a crash left in any area**, not only in the plain ones. The others are now staged under `.jasil-upload-sessions` too. Files that earlier releases left beside an object, named `.object.` or `.key.` and 32 hexadecimal digits, are not removed.
+- **On MySQL and MariaDB, `list_jobs`, `list_events`, `list_attempts` and `replay_dead_letter_jobs` match the exact text of a filter.** They ignored case and accents, so a replay could also requeue the jobs of a subscriber whose name differs only in case.
 - **The documentation no longer tells a handler to return when `lease_lost()` is true.** The signal also fires when the job outran `jobs.max_runtime_seconds` or its lease renewals failed. The worker may still hold the job then, so returning marked it completed with work left undone, without a retry or an error; see **Upgrading**.
 
 ### Upgrading

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from jasil._core.cursors import decode_cursor, encode_cursor
+from jasil._core.dialects import text_is_any
 from jasil._core.limits import MAX_DASHBOARD_WINDOW_HOURS
 from jasil._core.timestamps import as_utc
 
@@ -55,16 +56,17 @@ def time_range(
     return start, end
 
 
-def match_any(*filters: tuple[Any, Collection[str] | None]) -> list[ColumnElement[bool]]:
-    """Return one ``column IN values`` condition per filter that is set.
+def match_any(*filters: tuple[Any, Collection[str] | None], bind: Any) -> list[ColumnElement[bool]]:
+    """Return one "``column`` is exactly one of ``values``" condition per filter that is set.
 
     Args:
         *filters: ``(column, values)`` pairs. ``None`` is no filter; an empty collection matches nothing.
+        bind: The session's bind (an ``Engine`` or ``Connection``) for the columns' table.
 
     Returns:
         The conditions, to be combined with AND.
     """
-    return [column.in_(values) for column, values in filters if values is not None]
+    return [text_is_any(column, values, bind=bind) for column, values in filters if values is not None]
 
 
 def fetch_page(
