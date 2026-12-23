@@ -172,7 +172,8 @@ so a refusal or a defect raised while handling an earlier outage fails as usual:
 - **Storage:** `jasil.providers.is_storage_unavailable(error)` is true, meaning a
   `StorageBackendUnavailableError` whose `transient` is set. The S3 backend sets it
   for a connection failure, a timeout, a 5xx, 408 or 429 answer, and a throttling
-  or retry-later code (`SlowDown`, `RequestTimeout`, `Throttling...`). It clears it
+  or retry-later code (`SlowDown`, `RequestTimeout`, `Throttling...`,
+  `ConditionalRequestConflict`). It clears it
   for a refusal that waiting does not change: `AccessDenied`, `NoSuchBucket`, bad
   credentials, a missing region, a malformed 2xx body. Local storage clears it for
   tampered identity files, and disabled storage (`none://`) always clears it. A

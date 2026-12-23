@@ -530,7 +530,8 @@ exceptions. `StorageSizeLimitError` is reserved for `max_bytes` breaches.
 The error's `transient` attribute tells an outage from a refusal. It is True when
 the backend could not be reached, timed out, failed or was overloaded, so the same
 call should succeed once it recovers: on S3 a connection failure, a timeout, a 5xx,
-408 or 429 answer, or a throttling or retry-later code. It is False when the backend
+408 or 429 answer, a throttling or retry-later code, or a conflict with a concurrent
+request (`ConditionalRequestConflict`, `OperationAborted`). It is False when the backend
 refused the call: on S3 any other 4xx (`AccessDenied`, `NoSuchBucket`,
 `InvalidAccessKeyId`, `SignatureDoesNotMatch`), missing credentials or region, or a
 malformed 2xx body; locally a tampered identity file; and always for disabled
