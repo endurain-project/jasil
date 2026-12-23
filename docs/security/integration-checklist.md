@@ -49,7 +49,7 @@ through.
 - [ ] Upgrade through JASIL's packaged revisions before rolling out queue-aware
       code. The queue column is non-null and has a database-side `default`
       default so previous-release writers remain valid during the rollout.
-      Selective new workers adopt legacy `default` rows only for subscribers
+      Selective workers adopt `default` rows only for subscribers
       assigned to their queues, and a selective `default` worker excludes
       subscribers assigned to named queues.
 

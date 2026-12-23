@@ -12,17 +12,15 @@ Don't forget to reference the issue so it auto-closes works, for example use `Cl
 Check all that apply
 
 - [ ] Bug fix
-- [ ] New feature (exception during freeze; link prior discussion/acknowledgment)
+- [ ] New feature (link the issue where it was discussed)
 - [ ] Documentation
 - [ ] Refactor / code quality
-- [ ] Translation
 - [ ] Other (describe below)
 
 ## Checklist
 
 - [ ] This PR is focused on a single concern
 - [ ] An issue was opened and acknowledged before writing this code (if not a small fix)
-- [ ] If this PR introduces a new feature during freeze, it was discussed and explicitly acknowledged first
 - [ ] The PR is under ~300 lines changed, excluding lock files, migrations, and generated code
 - [ ] Tests have been added or updated where applicable
 - [ ] Documentation has been updated where applicable

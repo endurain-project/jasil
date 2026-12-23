@@ -17,18 +17,17 @@ Describe the bug you encountered.
 
 ## Steps to Reproduce
 
-1. Version
-2. Go to '...'
-3. Click on '...'
-4. See error
+1. JASIL and Python versions, and the backends in use
+2. The settings and code that trigger it
+3. The error or traceback
 
 ## Expected Behavior
 
 What did you expect to happen?
 
-## Screenshots, logs or files
+## Logs or files
 
-If applicable, add screenshots, logs (Docker logs and logs available on app.log file) or files to help explain your problem. If you do not wish to upload sensitive information to the issue you can send that info to [joao@endurain.com](joao@endurain.com).
+If applicable, add logs or files to help explain your problem. If you do not wish to upload sensitive information to the issue you can send that info to [joao@endurain.com](mailto:joao@endurain.com).
 
 ## Additional Context
 

@@ -45,18 +45,6 @@ class EventLogRecorder:
         """
         self._safely("record_published", lambda db: event_log_crud.record_published(event, db, now=self._clock.now()))
 
-    def record_queued(self, event: Event) -> None:
-        """
-        Record a terminal ``queued`` row for an event routed to durable jobs.
-
-        Args:
-            event: The event envelope staged for durable delivery.
-
-        Returns:
-            None.
-        """
-        self._safely("record_queued", lambda db: event_log_crud.record_queued(event, db, now=self._clock.now()))
-
     def record_queued_in(self, event: Event, db: Session) -> None:
         """
         Stage the terminal ``queued`` row on the caller's session, uncommitted.

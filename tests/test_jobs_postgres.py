@@ -107,7 +107,7 @@ def test_workers_selecting_different_queues_only_run_their_own_handlers(db, sess
     assert seen == {"campaign": [1], "intake": [2]}
 
 
-def test_legacy_default_rows_follow_current_subscriber_queues(db, session_factory):
+def test_default_rows_follow_current_subscriber_queues(db, session_factory):
     registry = JobHandlerRegistry()
     seen: list[int] = []
     registry.register(

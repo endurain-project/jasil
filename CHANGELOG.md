@@ -8,7 +8,7 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
-Geocoding now works with any server that speaks the Nominatim, Photon or Pelias API, including one that needs a key or serves requests under a path. **It is breaking for a host that uses geocode.maps.co**: `geocode://` and `GeocodingSettings.api_key` are removed; see **Upgrading**. No migration is added.
+Geocoding now works with any server that speaks the Nominatim, Photon or Pelias API, including one that needs a key or serves requests under a path. **It is breaking for a host that uses geocode.maps.co**: `geocode://` and `GeocodingSettings.api_key` are removed; see **Upgrading**. It also removes compatibility code for 0.8 and older releases, which is breaking only for a host that still uses `local_legacy_layout`, supplies its own event recorder, calls `JobHandlerRegistry.queue_assignments()`, or runs 0.7 processes. No migration is added.
 
 ### Added
 
@@ -19,11 +19,20 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 ### Changed
 
 - The startup line that reports geocoding as enabled names the host, no longer the whole URL.
+- **BREAKING: `EventRecorder.record_queued_in(event, db)` is a required method of the protocol** and replaces `record_queued(event)`, which is removed. It stages the `queued` row on the caller's session. It was optional, and the publisher fell back to `record_queued` without it.
+- **A pending job that a selective worker takes from the `default` queue keeps `default` as its queue.** The worker still adopts the `default` rows of its subscribers on every claim, but no longer moves them to the subscriber's queue once at startup, so the job, its attempts and the summaries show `default`, and the adopted rows of all its queues share one turn in the queue rotation.
 
 ### Removed
 
 - **The `geocode://` scheme.** geocode.maps.co speaks the Nominatim API, so it is now `nominatim://geocode.maps.co`.
 - **`GeocodingSettings.api_key`**, replaced by `credential`.
+- **`StorageSettings.local_legacy_layout`.** Objects in the flat `{data_dir}/{area}/{key}` layout, written by 0.3 and earlier, are read only in areas listed in `local_plain_areas`.
+- **Reading version 1 realtime envelopes**, which only 0.7 writes. They are logged and ignored, like any other unknown version.
+- **`JobHandlerRegistry.queue_assignments()`**, which only the removed startup step used.
+
+### Fixed
+
+- **Deleting a key too long for the filesystem from a plain storage area does nothing**, like deleting any other missing object. It raised `StorageBackendUnavailableError` marked transient, so a job that retries an outage retried it for nothing.
 
 ### Upgrading
 
@@ -38,6 +47,15 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 
   `placement="query", name="api_key", value=key` sends the key where earlier releases did. The host is now resolved and checked while the platform is built, like any other, so that needs working DNS.
 - **A host that passes `api_key` for Nominatim or Photon** drops the argument. It was ignored; a `credential` is sent to whichever server `uri` names.
+- **A host that sets `local_legacy_layout=True`** moves its flat objects to the private layout before upgrading, or they stay on disk but become unreachable:
+  1. Stop every process that writes to storage: a write that lands between the read and the save below would be overwritten with the older bytes.
+  2. On the release you are upgrading from, with the option still on, run `storage.save(area, key, storage.get(area, key))` for each key of `storage.list_keys(area)`, in every area that holds flat objects. Each save removes the flat copy.
+  3. Check that no object is left under `{data_dir}/{area}`. A flat copy that could not be removed is logged as a warning.
+  4. Upgrade, remove the option and start the processes again.
+
+  To keep an area as browsable files, add it to `local_plain_areas` after the move, not instead of it. A plain area reads the flat copy first where the old option read the private one first, so a key with both would return its older bytes.
+- **A host that supplies its own `EventRecorder`** implements `record_queued_in(event, db)`, writing the row on `db` without committing it.
+- **A host still running 0.7 processes** stops them before upgrading, or the realtime hints they send are lost.
 
 ## [0.32.0] - 2026-12-22
 

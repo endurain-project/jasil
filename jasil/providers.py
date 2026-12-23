@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import BinaryIO, Protocol, runtime_checkable
+from typing import Any, BinaryIO, Protocol, runtime_checkable
 
 from jasil._core.exception_chain import exception_chain
 from jasil._core.realtime_envelope import MAX_KEY_LENGTH
@@ -994,19 +994,13 @@ class EventRecorder(Protocol):
     Injected into the event bus by the composition root when event logging is
     enabled. Recording must never disrupt event processing, so implementations
     swallow and log their own storage errors. :meth:`record_published` and
-    :meth:`record_queued` insert the initial row for a bus-delivered or
+    :meth:`record_queued_in` insert the initial row for a bus-delivered or
     durable-delivered event respectively. :meth:`track` wraps handler
     execution — it marks the event *processing* on entry (unless
     ``record_processing`` is False, for a synchronous single-process dispatch
     where the intermediate state is never observed) and *completed* / *failed* on
     exit, re-raising any handler exception so the bus keeps its own error
     semantics (logged by the bus in-process, logged and acked on Redis Streams).
-
-    Implementations may additionally offer ``record_queued_in(event, db)``, which
-    stages the ``queued`` row on the caller's session so it commits or rolls back
-    with the outbox row. It is optional and deliberately not part of this
-    protocol (SemVer); the publisher uses it when present and otherwise falls
-    back to :meth:`record_queued`.
     """
 
     def record_published(self, event: Event) -> None:
@@ -1016,11 +1010,14 @@ class EventRecorder(Protocol):
             event: The event being published.
         """
 
-    def record_queued(self, event: Event) -> None:
-        """Insert the ``queued`` row for a durably delivered event.
+    def record_queued_in(self, event: Event, db: Any) -> None:
+        """Stage the ``queued`` row for a durably delivered event on the caller's session, without committing.
+
+        The row commits or rolls back with the outbox row staged beside it.
 
         Args:
             event: The event being queued.
+            db: The caller's SQLAlchemy session.
         """
 
     def track(

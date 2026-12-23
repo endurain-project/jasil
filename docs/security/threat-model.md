@@ -157,7 +157,7 @@ pair.
   Resumable parts live under a separate reserved private staging directory;
   session manifests and part files are validated before they are read, and
   symbolic-link aliases are rejected.
-- The plain and legacy layouts map a key straight to a path, and a filesystem that
+- The plain layout maps a key straight to a path, and a filesystem that
   folds letter case or Unicode normalization (macOS, Windows) would open one file
   for keys S3 keeps apart, so one user's `Alice/x` could read or overwrite another's
   `alice/x`. Every existing component of such a path must be listed by its

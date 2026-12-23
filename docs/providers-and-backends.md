@@ -335,17 +335,8 @@ Unlike the private layout, plain paths inherit the host filesystem's path-length
 limit. Matching a key exactly lists each directory along its path on every
 operation, so latency grows with the number of entries in those directories.
 
-Objects in the flat `{data_dir}/{area}/{key}` layout, written by JASIL 0.3 and
-earlier and by the application JASIL was extracted from, are **not** consulted by
-default outside explicitly selected plain areas, so no other file under
-`data_dir` can be served as an object. Set
-`storage.local_legacy_layout=True` ([Configuration](configuration.md#storagesettings))
-to read, list, serve, and delete them transparently in other areas, by the exact
-spelling of their path only, as in a plain area. Rewriting a
-legacy object there moves that logical key into the versioned layout; in a plain
-area, the same flat path is already the active layout. Untouched legacy files
-remain valid and can be removed through normal `delete` or `delete_prefix`
-operations.
+Outside the selected plain areas, `{data_dir}/{area}` is never consulted, so no other
+file under `data_dir` can be served as an object.
 
 ### Streaming contract
 
