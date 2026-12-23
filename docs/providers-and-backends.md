@@ -347,8 +347,11 @@ file under `data_dir` can be served as an object.
 - Every local write (`save`, `save_stream`, an upload part, `complete_upload`)
     goes to a temporary file that is flushed to disk before an atomic rename
     publishes it, and the directory holding the new name is synced after, so a
-    write that returned survives a crash. A crash mid-write can leave a hidden
-    temporary file beside the object; it is never listed or served.
+    write that returned survives a crash. A crash mid-write can leave its
+    temporary file under `.jasil-upload-sessions`; it is never listed or served,
+    and [`cleanup_uploads`](#resumable-upload-contract) removes it. If `data_dir` spans
+    several filesystems, a file bound for another one is staged beside the object
+    instead, and a leftover there stays.
 - `open_stream` returns a read-once, non-seekable binary stream on **both**
     backends. Always close it, normally with `with`. A missing object raises
     `FileNotFoundError`; it never becomes an empty stream.
@@ -424,7 +427,9 @@ inspect the destination with `stat` before deciding how the host should recover.
 
 Sessions do not expire automatically. Call
 `cleanup_uploads(older_than_epoch=cutoff)` from host-owned maintenance to abort
-uploads initiated before an epoch cutoff; it returns the number removed. The
+uploads initiated before an epoch cutoff; it returns the number removed. On local
+storage it also removes the temporary files that a crash left behind, whichever
+method was writing, so call it even if you never use resumable uploads. The
 cutoff is based on initiation time, not the last uploaded part, so choose a
 window longer than any valid upload. Local storage takes the initiation time
 from the platform clock; S3 takes it from the manifest's `LastModified`, which

@@ -101,6 +101,10 @@ def _local_object_url(storage: LocalStorage, area: str, key: str) -> str:
     return f"/media/{relative_path}"
 
 
+def _raise_os_error(*_args) -> None:
+    raise OSError("storage unavailable")
+
+
 def _upload_part(storage, session, part_number, data, *, size=None):
     declared_size = len(data) if size is None else size
     return storage.upload_part(session, part_number, io.BytesIO(data), size=declared_size)
@@ -742,7 +746,7 @@ class TestLocalStorage:
 
     def test_plain_temporary_names_cannot_be_addressed_as_objects(self, tmp_path):
         storage = LocalStorage(str(tmp_path), clock=SystemClock(), plain_areas=frozenset({"activity_files"}))
-        temporary_key = f"{storage_local._PLAIN_TEMP_PREFIX}{'a' * 32}.tmp"
+        temporary_key = f"{storage_local._WRITE_TEMP_PREFIX}{'a' * 32}.tmp"
 
         with pytest.raises(ValueError, match="reserved local staging name"):
             storage.save("activity_files", temporary_key, b"not an object")
@@ -768,7 +772,7 @@ class TestLocalStorage:
         storage = LocalStorage(str(tmp_path), clock=SystemClock(), plain_areas=frozenset({"activity_files"}))
         staging_root = storage._upload_root()
         staging_root.mkdir()
-        temporary_file = staging_root / f"{storage_local._PLAIN_TEMP_PREFIX}{'a' * 32}.tmp"
+        temporary_file = staging_root / f"{storage_local._WRITE_TEMP_PREFIX}{'a' * 32}.tmp"
         temporary_file.write_bytes(b"partial")
         os.utime(temporary_file, (0, 0))
 
@@ -791,7 +795,7 @@ class TestLocalStorage:
             storage.save("activity_files", "42.fit", b"new")
 
         assert (tmp_path / "activity_files" / "42.fit").read_bytes() == b"old"
-        temporary_pattern = f"{storage_local._PLAIN_TEMP_PREFIX}*"
+        temporary_pattern = f"{storage_local._WRITE_TEMP_PREFIX}*"
         assert list((tmp_path / "activity_files").glob(temporary_pattern)) == []
         assert list(storage._upload_root().glob(temporary_pattern)) == []
 
@@ -2281,6 +2285,104 @@ class TestLocalStorageIdentityRemovalRace:
         assert storage.list_keys("docs") == ["k"]
         storage.delete("docs", "k")
         assert not storage.exists("docs", "k")
+
+    @staticmethod
+    def _upload(storage):
+        session = storage.begin_upload("docs", "k")
+        storage.complete_upload(session, [_upload_part(storage, session, 1, b"v1")])
+
+    WRITES = (
+        pytest.param(lambda storage: storage.save("docs", "k", b"v1"), id="save"),
+        pytest.param(lambda storage: storage.save_stream("docs", "k", io.BytesIO(b"v1")), id="save_stream"),
+        pytest.param(lambda storage: TestLocalStorageIdentityRemovalRace._upload(storage), id="complete_upload"),
+    )
+
+    @pytest.mark.parametrize("write", WRITES)
+    def test_a_write_whose_object_is_deleted_at_once_leaves_nothing_behind(self, storage, monkeypatch, tmp_path, write):
+        install = storage._install_object
+
+        def install_then_delete(*args):
+            install(*args)
+            storage.delete("docs", "k")
+
+        monkeypatch.setattr(storage, "_install_object", install_then_delete)
+
+        write(storage)
+
+        assert storage.exists("docs", "k") is False
+        assert [path.name for path in tmp_path.rglob("*") if path.is_file()] == ["area"]
+
+    def test_an_identity_that_cannot_be_written_back_is_reported_while_the_object_is_there(self, storage, monkeypatch):
+        install = storage._install_object
+
+        def install_then_lose_the_identity(area, key, temporary_path, path):
+            install(area, key, temporary_path, path)
+            (path.parent / "key").unlink()
+            monkeypatch.setattr(storage, "_install", _raise_os_error)
+
+        monkeypatch.setattr(storage, "_install_object", install_then_lose_the_identity)
+
+        with pytest.raises(StorageBackendUnavailableError):
+            storage.save("docs", "k", b"v1")
+
+    def test_an_identity_that_cannot_be_written_back_is_moot_once_the_object_is_deleted(self, storage, monkeypatch):
+        install = storage._install_object
+
+        def install_then_delete(*args):
+            install(*args)
+            storage.delete("docs", "k")
+            monkeypatch.setattr(storage, "_install", _raise_os_error)
+
+        monkeypatch.setattr(storage, "_install_object", install_then_delete)
+
+        assert storage.save("docs", "k", b"v1") == "k"
+
+    @pytest.mark.parametrize("plain_areas", [frozenset(), frozenset({"docs"})], ids=["opaque", "plain"])
+    @pytest.mark.parametrize("code", [None, errno.ENOENT, errno.EEXIST, errno.EINVAL])
+    @pytest.mark.parametrize("write", WRITES)
+    def test_a_write_recreates_a_directory_that_a_delete_prunes_while_it_is_made(
+        self, tmp_path, monkeypatch, write, code, plain_areas
+    ):
+        """``mkdir`` itself fails when the prune hits it half-way; otherwise the rename finds no directory."""
+        storage = LocalStorage(str(tmp_path), clock=SystemClock(), plain_areas=plain_areas)
+        make_directories, pruned = storage_local._make_directories, set()
+
+        def make_then_prune(directory):
+            make_directories(directory)
+            if directory not in pruned:
+                pruned.add(directory)
+                storage._prune_empty_directories(directory)
+                if code is not None:
+                    raise OSError(code, os.strerror(code))
+
+        monkeypatch.setattr(storage_local, "_make_directories", make_then_prune)
+
+        write(storage)
+
+        assert pruned
+        assert storage.get("docs", "k") == b"v1"
+
+    @pytest.mark.parametrize("write", WRITES)
+    def test_every_file_is_staged_where_cleanup_finds_what_a_crash_leaves(self, storage, monkeypatch, write):
+        replace, staged = os.replace, []
+
+        def record(source, destination):
+            if storage._resolve("docs", "k").is_relative_to(Path(destination).parent):
+                staged.append(Path(source))
+            replace(source, destination)
+
+        monkeypatch.setattr(os, "replace", record)
+
+        write(storage)
+
+        assert len(staged) == 3  # the area identity, the key identity and the payload
+        for path in staged:
+            assert path.parent == storage._upload_root()
+            path.write_bytes(b"left by a crash")
+            os.utime(path, (0, 0))
+        storage.cleanup_uploads(older_than_epoch=1)
+        assert [path for path in staged if path.exists()] == []
+        assert storage.get("docs", "k") == b"v1"
 
     def test_a_failed_new_write_does_not_orphan_a_concurrent_save(self, storage, monkeypatch):
         self._save_before_identity_unlink(monkeypatch, storage, "k")

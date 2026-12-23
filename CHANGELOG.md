@@ -48,6 +48,8 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 - **A job or event error that holds a NUL character or an unpaired surrogate is stored**, with those characters replaced by U+FFFD. PostgreSQL refuses the first and no database driver encodes the second, so the failure was not recorded and the job stayed claimed until its lease expired.
 - **Local storage: deleting an object that another process is deleting succeeds, and reading one reports it missing.** Both could raise `StorageBackendUnavailableError`.
 - **On MySQL and MariaDB, the audit filters and `summary(app_names=...)` match the exact text.** They ignored case and accents, so a filter on the scope `acme` also returned the rows of `ACME`.
+- **Local storage: saving an object while another process deletes the same key succeeds.** The save could raise `StorageBackendUnavailableError` when the delete removed a directory it was about to use, and leave a stray identity file behind.
+- **Local storage: `cleanup_uploads` removes the temporary files that a crash left in any area**, not only in the plain ones. The others are now staged under `.jasil-upload-sessions` too. Files that earlier releases left beside an object, named `.object.` or `.key.` and 32 hexadecimal digits, are not removed.
 - **The documentation no longer tells a handler to return when `lease_lost()` is true.** The signal also fires when the job outran `jobs.max_runtime_seconds` or its lease renewals failed. The worker may still hold the job then, so returning marked it completed with work left undone, without a retry or an error; see **Upgrading**.
 
 ### Upgrading
