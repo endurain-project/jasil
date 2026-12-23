@@ -13,6 +13,7 @@ covers the real thing.
 """
 
 import pytest
+from sqlalchemy import create_mock_engine
 
 import jasil.orm as jasil_orm
 from jasil.backends.lock_pg import PgAdvisoryLock, advisory_key
@@ -255,10 +256,18 @@ class TestALockLostBeforeRelease:
 class TestFromMainDatabase:
     def test_it_borrows_the_engine_behind_the_session_factory(self, monkeypatch):
         """JASIL never creates an engine; the lock needs a raw connection from the host's."""
-        engine = FakeEngine(FakeConnection())
+        engine = create_mock_engine("postgresql://", executor=None)
         monkeypatch.setattr(jasil_orm, "get_engine", lambda: engine)
 
         assert PgAdvisoryLock.from_main_database()._engine is engine
+
+    @pytest.mark.parametrize("url", ["mysql://", "mariadb://", "sqlite://"])
+    def test_another_database_is_refused(self, url, monkeypatch):
+        """Only PostgreSQL has these functions: every scheduled job would fail instead of the startup."""
+        monkeypatch.setattr(jasil_orm, "get_engine", lambda: create_mock_engine(url, executor=None))
+
+        with pytest.raises(ValueError, match=r"postgres-advisory:// needs a PostgreSQL database"):
+            PgAdvisoryLock.from_main_database()
 
     def test_an_unconfigured_session_factory_surfaces(self, monkeypatch):
         def _explode():

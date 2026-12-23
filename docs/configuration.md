@@ -44,7 +44,7 @@ fields.
 | `state_uri` | `None` | `memory://`, or `redis://` / `rediss://` / `unix://`. |
 | `storage_uri` | `None` | `local://` or `s3://`; `none://` disables storage. |
 | `events_uri` | `None` | `memory://`, or `redis://` / `rediss://` / `unix://`; `none://` disables the event bus (and realtime, unless `realtime_uri` is set). |
-| `lock_uri` | `None` | `noop://` or `postgres-advisory://`. |
+| `lock_uri` | `None` | `noop://`, `postgres-advisory://` on PostgreSQL, or `mysql-named://` on MySQL and MariaDB. |
 | `realtime_uri` | `None` | `memory://`, `redis://` / `rediss://` / `unix://`, or `none://` to disable realtime: the channel carrying [realtime hints](providers-and-backends.md#realtimeprovider) to every process. Unset, it follows the resolved `events_uri` in every profile, so it is `memory://` under the `local` defaults and the event bus's Redis otherwise. `memory://` is refused in a multi-process deployment. |
 | `realtime_channel` | `"jasil:realtime"` | The Redis Pub/Sub channel carrying realtime hints. Pub/Sub channels are server-wide (the database number does not separate them), so deployments sharing one Redis server must set different channels. Ignored for `memory://`. |
 | `events_stream` | `"jasil:events"` | The Redis Stream key carrying best-effort events. Streams live in one Redis database, so two deployments sharing a database must use different streams. Must not be empty for Redis, checked when the platform is built (as is `events_group`); ignored for `memory://`. |
@@ -185,7 +185,7 @@ Each capability resolves its backend by URI scheme, independently of the profile
 | `storage_uri` | `local://`, `local://<path>`, `s3://<bucket>[/<prefix>][?region=...&endpoint_url=...]`, `none://` (disabled) |
 | `events_uri` | `memory://`, `redis://`, `rediss://`, `unix://`, `none://` (disabled) |
 | `realtime_uri` | `memory://`, `redis://`, `rediss://`, `unix://`, `none://` (disabled); unset, it follows `events_uri` |
-| `lock_uri` | `noop://`, `postgres-advisory://` |
+| `lock_uri` | `noop://`, `postgres-advisory://`, `mysql-named://` |
 | `isolation.uri` | `process://`, `inline://`; unset, `process://` in every profile |
 
 An unrecognised scheme raises `ValueError` at startup. Failing to start beats
@@ -343,7 +343,7 @@ A host with several databases can route engines with
 `sessionmaker(binds={Base: engine, OtherBase: other_engine})` instead of one
 `bind=`. JASIL's tables then go to the engine the rules give the base you passed
 to `map_models`, and so do its raw SQL, its dialect checks and the engine the
-`postgres-advisory` lock connects with. Keep them on the database of the domain
+`postgres-advisory` or `mysql-named` lock connects with. Keep them on the database of the domain
 tables that publish events: the outbox row commits atomically with your change
 only when both are in the same database.
 

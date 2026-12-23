@@ -22,7 +22,7 @@ capability backends, an event pipeline, durable jobs, and observability.
 | Layer | What it does |
 |---|---|
 | **Providers** | Small composable protocols - state, storage, events, realtime hints, lock, clock, geocoding, mail, isolated execution - that domain code depends on instead of Redis, S3, or Postgres. Complete aggregate protocols keep URI-selected backends interchangeable. |
-| **Backends** | A working implementation of each, selected by URI: `memory://` or `redis://`, `local://` or `s3://`, `noop://` or `postgres-advisory://`, `smtp://` or `smtps://`. |
+| **Backends** | A working implementation of each, selected by URI: `memory://` or `redis://`, `local://` or `s3://`, `noop://`, `postgres-advisory://` or `mysql-named://`, `smtp://` or `smtps://`. |
 | **Deployment profiles** | `local` runs single-process with zero extra infrastructure. `distributed` requires shared backends and refuses to guess them. |
 | **Event pipeline** | One envelope, one publish seam, payload schema versioning that survives a rolling deploy. |
 | **Durable jobs** | A transactional outbox relayed into named, leased per-subscriber queues, with fair/selective workers, exponential backoff, and a dead-letter queue. |

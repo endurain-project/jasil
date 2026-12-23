@@ -15,10 +15,12 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 - **`jasil.settings.GeocodingCredential(placement, name, value)`** and **`GeocodingSettings.credential`**: a secret sent with every geocoding request, in a header or a query parameter of the given name. One that cannot be used, or is combined with a cleartext `+http` scheme, disables geocoding and logs why. See [Servers that need a key or a path](docs/providers-and-backends.md#servers-that-need-a-key-or-a-path).
 - **`pelias://` and `pelias+http://`**, for a server that speaks the Pelias API, such as `pelias://api.geocode.earth/v1`.
 - **`geocoding.uri` takes a path**, such as `photon://app.chibigeo.com/v1/photon`. JASIL appends `/reverse` to it. The rate limit is still shared per service and host, whatever the path.
+- **`lock_uri="mysql-named://"`**, a coordination lock for MySQL and MariaDB, built on `GET_LOCK`. Until now a deployment of several processes on those databases had no lock that worked: `noop://` is refused there and `postgres-advisory://` runs PostgreSQL functions. See [LockProvider](docs/providers-and-backends.md#lockprovider).
 
 ### Changed
 
 - The startup line that reports geocoding as enabled names the host, no longer the whole URL.
+- **`postgres-advisory://` on a database other than PostgreSQL stops `build_platform` with a `ValueError`.** The platform was built, and then every retention prune and audit maintenance run failed when it took the lock; see **Upgrading**.
 - **BREAKING: `EventRecorder.record_queued_in(event, db)` is a required method of the protocol** and replaces `record_queued(event)`, which is removed. It stages the `queued` row on the caller's session. It was optional, and the publisher fell back to `record_queued` without it.
 - **A pending job that a selective worker takes from the `default` queue keeps `default` as its queue.** The worker still adopts the `default` rows of its subscribers on every claim, but no longer moves them to the subscriber's queue once at startup, so the job, its attempts and the summaries show `default`, and the adopted rows of all its queues share one turn in the queue rotation.
 
@@ -36,6 +38,7 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 
 ### Upgrading
 
+- **A host on MySQL or MariaDB that sets `lock_uri="postgres-advisory://"`** changes it to `mysql-named://`. Its scheduled retention and audit maintenance have not run so far, so the first run may have a backlog to delete; if audit partitions ran out meanwhile, call `jasil.audit.ensure_partitions()` at startup, before anything writes an audit row.
 - **A host on geocode.maps.co** replaces `GeocodingSettings(uri="geocode://", api_key=key)` with:
 
   ```python

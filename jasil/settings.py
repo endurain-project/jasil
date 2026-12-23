@@ -502,7 +502,7 @@ class JasilSettings:
         state_uri: ``memory://`` or ``redis://`` / ``rediss://`` / ``unix://``.
         storage_uri: ``local://``, ``s3://`` or ``none://`` (disabled).
         events_uri: ``memory://``, ``redis://`` / ``rediss://`` / ``unix://`` or ``none://`` (disabled).
-        lock_uri: ``noop://`` or ``postgres-advisory://``.
+        lock_uri: ``noop://``, ``postgres-advisory://`` or ``mysql-named://`` (MySQL and MariaDB).
         realtime_uri: ``memory://``, ``redis://`` / ``rediss://`` / ``unix://`` or ``none://`` (disabled)
             — the channel that carries keyed realtime hints to every process
             (see :class:`~jasil.providers.RealtimeProvider`). Unset, it follows

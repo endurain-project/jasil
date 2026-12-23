@@ -8,7 +8,6 @@ The routines take today from the server's clock, which a test cannot inject. Eac
 call it checks, so midnight UTC passing in between does not change the outcome.
 """
 
-import contextlib
 import threading
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -28,6 +27,7 @@ from jasil import migrations
 from jasil.audit import AuditAction, Category, Outcome, Severity
 from jasil.audit.models import AuditCheckpoint
 from jasil.backends.clock_system import SystemClock
+from jasil.backends.lock_mysql import MySQLNamedLock
 from jasil.backends.lock_pg import PgAdvisoryLock
 
 pytest.importorskip("alembic", reason="migrations require the 'migrations' extra")
@@ -109,14 +109,6 @@ def _stage(engine, action) -> None:
 def _checkpoints(engine) -> int:
     with sessionmaker(bind=engine)() as db:
         return db.scalar(select(func.count()).select_from(AuditCheckpoint))
-
-
-class HeldLock:
-    """Stands in for another replica already running maintenance."""
-
-    @contextlib.contextmanager
-    def try_acquire(self, name, ttl_seconds=None):
-        yield False
 
 
 @pytest.fixture
@@ -214,15 +206,13 @@ class TestAfterALongStop:
 
 class TestConcurrency:
     def test_it_runs_while_another_session_holds_the_maintenance_lock(self, engine):
-        # Only PostgreSQL has a lock backend of its own, so there another session really holds the lock.
-        postgres = engine.dialect.name == "postgresql"
-        lock = PgAdvisoryLock(engine) if postgres else HeldLock()
+        lock = PgAdvisoryLock(engine) if engine.dialect.name == "postgresql" else MySQLNamedLock(engine)
         runtime.set_active_platform(replace(runtime.get_active_platform(), lock=lock))
         before = _partitions(engine)
         today = _today()
 
         with lock.try_acquire("jasil_audit_maintenance") as acquired:
-            assert acquired is postgres
+            assert acquired is True
             jasil_audit.run_audit_maintenance()
             assert _partitions(engine) == before  # maintenance skips its pass
 

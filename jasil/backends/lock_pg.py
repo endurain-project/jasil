@@ -51,8 +51,19 @@ class PgAdvisoryLock:
 
     @classmethod
     def from_main_database(cls) -> "PgAdvisoryLock":
-        """Build against the engine the host's session factory is bound to."""
-        return cls(jasil_orm.get_engine())
+        """Build against the engine the host's session factory is bound to.
+
+        Raises:
+            ValueError: When that engine is not on PostgreSQL.
+            RuntimeError: When the host has configured no session factory, or it has no engine.
+        """
+        engine = jasil_orm.get_engine()
+        if engine.dialect.name != "postgresql":
+            raise ValueError(
+                f"lock_uri postgres-advisory:// needs a PostgreSQL database, but the main database is "
+                f"{engine.dialect.name}; on MySQL and MariaDB use mysql-named://"
+            )
+        return cls(engine)
 
     @contextmanager
     def try_acquire(self, name: str, ttl_seconds: int | None = None) -> Generator[bool]:

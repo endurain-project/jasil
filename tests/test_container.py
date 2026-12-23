@@ -10,9 +10,11 @@ import logging
 
 import fakeredis
 import pytest
+from sqlalchemy import create_mock_engine
 
 import jasil._core.redis_clients as redis_clients
 import jasil.container as container
+import jasil.orm as jasil_orm
 import jasil.settings as settings
 from jasil.backends.clock_system import SystemClock
 from jasil.backends.events_inprocess import InProcessEventBus
@@ -21,6 +23,7 @@ from jasil.backends.events_redis import RedisStreamEventBus
 from jasil.backends.geocoding_http import HttpGeocoding, NullGeocoding
 from jasil.backends.isolation_inline import InlineIsolation
 from jasil.backends.isolation_process import ProcessIsolation
+from jasil.backends.lock_mysql import MySQLNamedLock
 from jasil.backends.lock_noop import NoopLock
 from jasil.backends.lock_pg import PgAdvisoryLock
 from jasil.backends.mail_memory import MemoryMail, NullMail
@@ -59,6 +62,14 @@ SHARED_WIRING = {
     "events_uri": "redis://cache:6379/1",
     "lock_uri": "postgres-advisory://",
 }
+
+
+@pytest.fixture
+def postgres_database(monkeypatch):
+    """The host's engine is on PostgreSQL, which ``postgres-advisory://`` needs. Nothing connects."""
+    engine = create_mock_engine("postgresql://", executor=None)
+    monkeypatch.setattr(jasil_orm, "get_engine", lambda: engine)
+    return engine
 
 
 def _settings(**kwargs) -> settings.JasilSettings:
@@ -187,10 +198,21 @@ class TestLockResolution:
     def test_noop_uri_selects_the_no_op_lock(self):
         assert isinstance(container._build_lock(_settings(lock_uri="noop://")), NoopLock)
 
-    def test_postgres_advisory_uri_uses_the_hosts_engine(self, session_factory):
+    def test_postgres_advisory_uri_uses_the_hosts_engine(self, postgres_database):
         lock = container._build_lock(_settings(lock_uri="postgres-advisory://"))
 
         assert isinstance(lock, PgAdvisoryLock)
+        assert lock._engine is postgres_database
+
+    @pytest.mark.parametrize("url", ["mysql://", "mariadb://"])
+    def test_mysql_named_uri_uses_the_hosts_engine(self, url, monkeypatch):
+        engine = create_mock_engine(url, executor=None)
+        monkeypatch.setattr(jasil_orm, "get_engine", lambda: engine)
+
+        lock = container._build_lock(_settings(lock_uri="mysql-named://"))
+
+        assert isinstance(lock, MySQLNamedLock)
+        assert lock._engine is engine
 
     def test_an_unknown_scheme_is_refused(self):
         with pytest.raises(ValueError, match="Unsupported lock_uri scheme"):
@@ -711,7 +733,7 @@ class TestBuildPlatform:
         with pytest.raises(ValueError, match="must be set explicitly"):
             container.build_platform(_settings(profile=DeploymentProfile.DISTRIBUTED))
 
-    def test_a_distributed_profile_assembles_shared_backends(self, session_factory):
+    def test_a_distributed_profile_assembles_shared_backends(self, postgres_database):
         platform = container.build_platform(
             _settings(
                 profile=DeploymentProfile.DISTRIBUTED,
@@ -781,7 +803,9 @@ class TestDeploymentConsistencyGate:
                 _settings(data_dir=str(tmp_path), web_workers=4, **SHARED_WIRING, realtime_uri="memory://")
             )
 
-    def test_in_process_realtime_across_workers_can_be_downgraded_to_a_warning(self, tmp_path, caplog):
+    def test_in_process_realtime_across_workers_can_be_downgraded_to_a_warning(
+        self, tmp_path, caplog, postgres_database
+    ):
         with caplog.at_level("WARNING"):
             platform = container.build_platform(
                 _settings(
@@ -796,14 +820,14 @@ class TestDeploymentConsistencyGate:
         assert isinstance(platform.realtime, InProcessRealtime)
         assert "realtime_uri resolves to process-local memory" in caplog.text
 
-    def test_redis_realtime_across_workers_builds(self, tmp_path):
+    def test_redis_realtime_across_workers_builds(self, tmp_path, postgres_database):
         platform = container.build_platform(
             _settings(data_dir=str(tmp_path), web_workers=4, **SHARED_WIRING, realtime_uri="redis://cache:6379/2")
         )
 
         assert isinstance(platform.realtime, RedisRealtime)
 
-    def test_a_distributed_profile_builds_with_storage_events_and_realtime_disabled(self, session_factory):
+    def test_a_distributed_profile_builds_with_storage_events_and_realtime_disabled(self, postgres_database):
         platform = container.build_platform(
             _settings(
                 profile=DeploymentProfile.DISTRIBUTED,
@@ -818,7 +842,7 @@ class TestDeploymentConsistencyGate:
         assert isinstance(platform.events, NullEventBus)
         assert isinstance(platform.realtime, NullRealtime)
 
-    def test_a_disabled_event_bus_across_workers_builds(self, tmp_path):
+    def test_a_disabled_event_bus_across_workers_builds(self, tmp_path, postgres_database):
         """With no bus there is no process-local bus to diverge, and realtime follows it."""
         platform = container.build_platform(
             _settings(
@@ -848,7 +872,7 @@ class TestDeploymentConsistencyGate:
         for name in ("state_uri", "events_uri", "lock_uri", "mail.uri"):
             assert name in str(failure.value)
 
-    def test_standalone_job_workers_build_on_shared_wiring(self, tmp_path):
+    def test_standalone_job_workers_build_on_shared_wiring(self, tmp_path, postgres_database):
         platform = container.build_platform(
             _settings(
                 data_dir=str(tmp_path),

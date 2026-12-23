@@ -626,7 +626,8 @@ reads the stream from its start.
 | Backend | URI | Notes |
 |---|---|---|
 | `NoopLock` | `noop://` | Always acquires. Correct for one process. |
-| `PgAdvisoryLock` | `postgres-advisory://` | Session-level advisory locks on the host's database. |
+| `PgAdvisoryLock` | `postgres-advisory://` | Session-level advisory locks on the host's PostgreSQL database. |
+| `MySQLNamedLock` | `mysql-named://` | Named locks (`GET_LOCK`) on the host's MySQL or MariaDB server. |
 
 ```python
 with platform.lock.try_acquire("nightly-backfill") as acquired:
@@ -635,22 +636,36 @@ with platform.lock.try_acquire("nightly-backfill") as acquired:
 ```
 
 `try_acquire` is non-blocking — it yields `False` rather than waiting, so a
-replica that loses the race simply skips the work. The Postgres backend needs no
-infrastructure beyond the database you already have; the lock name is hashed to a
-signed 64-bit key because `pg_advisory_lock` keys are `bigint`. The lock is held on
-a connection in autocommit mode, so no transaction sits open (and idle) while the
-guarded work runs, and `idle_in_transaction_session_timeout` cannot end the
-session and release the lock underneath it. That connection comes from your
+replica that loses the race simply skips the work. The two database backends need no
+infrastructure beyond the database you already have. Each works only on its own
+database: `build_platform` raises `ValueError` when the engine behind
+`configure_sessionmaker` is on another one.
+
+- On PostgreSQL the lock name is hashed to a signed 64-bit key, because
+  `pg_advisory_lock` keys are `bigint`.
+- On MySQL and MariaDB it is hashed together with the database's name, because lock
+  names there are server-wide and at most 64 characters. Two databases on one server
+  do not share locks.
+
+The lock is held on a connection in autocommit mode, so no transaction sits open (and
+idle) while the guarded work runs, and PostgreSQL's `idle_in_transaction_session_timeout`
+cannot end the session and release the lock underneath it. That connection sends nothing
+until the work is done, so on MySQL and MariaDB keep `wait_timeout` (8 hours by default)
+above the longest guarded work. It comes from your
 engine's pool and stays checked out for the whole body, so a pool that is
 exhausted makes `try_acquire` wait for `pool_timeout` and then raise instead of
 yielding `False`, and a body that opens sessions from the same engine competes
 with the lock for a slot. Size the pool for one extra connection per lock held.
 
 The lock lasts as long as that connection. If the connection drops while the
-guarded work runs (a database restart, a failover, a network cut), PostgreSQL
+guarded work runs (a database restart, a failover, a network cut), the server
 releases the lock and another replica may start the same work. The body is not
 interrupted: JASIL sees the loss only when it releases the lock, and logs it at
 `ERROR`. Make the guarded work idempotent, as you would for any scheduled job.
+
+MySQL and MariaDB do not replicate named locks. Where replicas may write to different
+servers (Galera, multi-primary Group Replication), each server grants the lock on its
+own; send every replica's JASIL connections to one server.
 
 ## ClockProvider
 

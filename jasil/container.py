@@ -9,8 +9,8 @@ code resolve the same instance.
 Every capability resolves its backend by URI scheme, independently of the
 profile: ``memory``/``redis`` for the state URI; ``local``/``s3``/``none`` for the storage
 URI; ``memory``/``redis``/``none`` for the events and realtime URIs;
-``noop``/``postgres-advisory`` for the lock URI; ``process``/``inline`` for the isolation URI. ``none``
-disables the capability.
+``noop``/``postgres-advisory``/``mysql-named`` for the lock URI; ``process``/``inline`` for the isolation URI.
+``none`` disables the capability.
 The deployment profile only shapes the *defaults* those URIs resolve to (see the ``resolved_*`` properties on
 :class:`~jasil.settings.JasilSettings`), so ``local``, ``distributed``, and
 ``custom`` all build the same way — the profile just picks memory-vs-Redis and
@@ -46,6 +46,7 @@ from jasil.backends.geocoding_http import (
 )
 from jasil.backends.isolation_inline import InlineIsolation
 from jasil.backends.isolation_process import ProcessIsolation
+from jasil.backends.lock_mysql import MySQLNamedLock
 from jasil.backends.lock_noop import NoopLock
 from jasil.backends.lock_pg import PgAdvisoryLock
 from jasil.backends.mail_memory import MemoryMail, NullMail
@@ -407,6 +408,8 @@ def _build_lock(settings: JasilSettings) -> LockProvider:
         return NoopLock()
     if scheme == "postgres-advisory":
         return PgAdvisoryLock.from_main_database()
+    if scheme == "mysql-named":
+        return MySQLNamedLock.from_main_database()
     raise _unsupported_scheme("lock_uri", lock_uri)
 
 
