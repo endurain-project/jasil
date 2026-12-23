@@ -43,6 +43,7 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 - **The startup pass of `schedule_retention_maintenance` and `schedule_audit_maintenance` runs even when the scheduler starts late.** If that was more than a second after the call, APScheduler skipped the pass. The next retention prune was then a day away, so a process redeployed daily might never prune. A later pass that is delayed now runs too.
 - **The Redis event consumer survives any error while it reads or acks**, such as an entry that is not valid UTF-8. An error that did not come from the Redis client ended its thread, and the process handled no more events until it restarted.
 - **Audit `details` given as an instance of a subclass of the action's `details_model` store only the fields that model declares.** The fields added by the subclass were stored as well, although undeclared keys are documented as dropped.
+- **Local storage: deleting an object that another process is deleting succeeds, and reading one reports it missing.** Both could raise `StorageBackendUnavailableError`.
 - **The documentation no longer tells a handler to return when `lease_lost()` is true.** The signal also fires when the job outran `jobs.max_runtime_seconds` or its lease renewals failed. The worker may still hold the job then, so returning marked it completed with work left undone, without a retry or an error; see **Upgrading**.
 
 ### Upgrading

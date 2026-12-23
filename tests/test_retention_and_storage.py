@@ -2228,6 +2228,47 @@ class TestLocalStorageIdentityRemovalRace:
 
         monkeypatch.setattr(Path, "unlink", unlink)
 
+    @staticmethod
+    def _delete_around_the_identity_check(monkeypatch, storage, key, *, before):
+        """Let another process delete the object between this one finding its payload and using it."""
+        real, done = storage._verify_object_identity, []
+
+        def verify(*args):
+            if done:
+                return real(*args)
+            done.append(True)
+            if before:
+                storage.delete("docs", key)
+                return real(*args)
+            real(*args)
+            storage.delete("docs", key)
+
+        monkeypatch.setattr(storage, "_verify_object_identity", verify)
+
+    @pytest.mark.parametrize("before", [True, False])
+    def test_two_deletes_of_one_object_both_succeed(self, storage, monkeypatch, before):
+        storage.save("docs", "k", b"x")
+        self._delete_around_the_identity_check(monkeypatch, storage, "k", before=before)
+
+        storage.delete("docs", "k")
+
+        assert storage.exists("docs", "k") is False
+
+    @pytest.mark.parametrize(
+        ("read", "missing"),
+        [
+            (lambda storage: storage.get("docs", "k"), None),
+            (lambda storage: storage.stat("docs", "k"), None),
+            (lambda storage: storage.exists("docs", "k"), False),
+        ],
+        ids=["get", "stat", "exists"],
+    )
+    def test_an_object_deleted_while_it_is_looked_up_is_missing(self, storage, monkeypatch, read, missing):
+        storage.save("docs", "k", b"x")
+        self._delete_around_the_identity_check(monkeypatch, storage, "k", before=True)
+
+        assert read(storage) is missing
+
     def test_a_delete_does_not_orphan_a_concurrent_save(self, storage, monkeypatch):
         storage.save("docs", "k", b"v1")
         self._save_before_identity_unlink(monkeypatch, storage, "k")

@@ -420,7 +420,7 @@ class LocalStorage:
             path = self._current_object_path(area, key)
             if path is None:
                 return
-            path.unlink()
+            path.unlink(missing_ok=True)  # another delete may have been faster
             self._remove_key_identity(key, path)
             self._prune_empty_directories(path.parent)
         except (OSError, ValueError, StorageBackendUnavailableError) as error:
@@ -475,10 +475,16 @@ class LocalStorage:
 
     def _current_object_path(self, area: str, key: str) -> Path | None:
         path = self._resolve(area, key)
-        if self._is_regular_file(path):
+        if not self._is_regular_file(path):
+            return None
+        try:
             self._verify_object_identity(area, key, path)
-            return path
-        return None
+        except StorageBackendUnavailableError:
+            # A delete removes the payload before its identity, so without a payload the object is just gone.
+            if self._is_regular_file(path):
+                raise
+            return None
+        return path
 
     def _existing_object_path(self, area: str, key: str) -> Path | None:
         if area in self._plain_areas:
@@ -1007,17 +1013,7 @@ class LocalStorage:
             except OSError as error:
                 if not _is_absent(error):
                     raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
-            self._remove_opaque_object(area, key, best_effort=False)
-            return
-
-        current_path = self._current_object_path(area, key)
-        if current_path is not None:
-            try:
-                current_path.unlink()
-                self._remove_key_identity(key, current_path)
-                self._prune_empty_directories(current_path.parent)
-            except OSError as error:
-                raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
+        self._remove_opaque_object(area, key, best_effort=False)
 
     def delete_prefix(self, area: str, prefix: str) -> int:
         """Delete the object at ``prefix`` and every object under ``prefix/``, one at a time."""
