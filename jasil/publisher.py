@@ -45,7 +45,6 @@ import jasil.jobs.registry as jobs_registry
 import jasil.runtime as platform_runtime
 from jasil._core.after_commit import run_after_commit
 from jasil._core.limits import check_length
-from jasil._core.sessions import commit_or_flush
 from jasil.events import (
     INITIAL_SCHEMA_VERSION,
     MAX_EVENT_ID_LENGTH,
@@ -104,9 +103,8 @@ def _stage_in_outbox(
     *,
     db: Any,
     now: datetime,
-    commit: bool,
 ) -> None:
-    """Write one event to the outbox, recording it ``queued`` in the event_log when the row is new.
+    """Stage one event in the outbox, uncommitted, recording it ``queued`` in the event_log when the row is new.
 
     The event_log row is terminal for a durable event: the bus records its own
     lifecycle, the outbox path does not go through the bus, and per-subscriber
@@ -119,11 +117,11 @@ def _stage_in_outbox(
     # the module every producer imports.
     import jasil.jobs.outbox as jobs_outbox
 
-    # The row goes in first: a reused id writes nothing, and then records nothing either. Both are flushed before
-    # the commit so they land together, or stay together in the caller's transaction.
+    # The row goes in first: a reused id writes nothing, and then records nothing either. Both stay together in
+    # the caller's transaction.
     if jobs_outbox.add_to_outbox(event, now=now, db=db, commit=False) is not None and recorder is not None:
         recorder.record_queued_in(event, db)
-    commit_or_flush(db, commit)
+    db.flush()
 
 
 def _publish_on_bus(
@@ -244,7 +242,7 @@ def _stage_batch(
         event_ids = []
         for payload in payloads:
             event = _mint(event_type, payload, source, metadata_of(payload), schema_version, event_id_of(payload))
-            _stage_in_outbox(platform.recorder, event, db=db, now=now, commit=False)
+            _stage_in_outbox(platform.recorder, event, db=db, now=now)
             event_ids.append(event.event_id)
     except Exception as err:
         logger.error(
@@ -294,14 +292,19 @@ def publish(
         The event's id, or ``None`` when publishing failed. A failure is logged and swallowed so a publish never
         breaks the producer: an invalid ``event_id``, a reused one with a different ``event_type`` or payload,
         or a bus that could not take the event. A handler that raises is logged by the bus and does not make
-        this ``None``, because the event was dispatched. The domain row remains the source of truth and each subscriber's
-        reconciliation net recovers anything missed.
+        this ``None``, because the event was dispatched. When the event cannot be staged in the outbox, ``db``
+        is not committed and keeps the caller's pending changes. The domain row remains the source of truth and
+        each subscriber's reconciliation net recovers anything missed.
     """
     try:
         platform = platform_runtime.get_active_platform()
         event = _mint(event_type, payload, source, metadata, schema_version, event_id)
         if db is not None and _durable_delivery_enabled(event_type):
-            _stage_in_outbox(platform.recorder, event, db=db, now=platform.clock.now(), commit=True)
+            # In a savepoint, so an event that cannot be staged leaves the caller's transaction as it was: a
+            # refused statement aborts the whole transaction on PostgreSQL, whose COMMIT then discards it.
+            with db.begin_nested():
+                _stage_in_outbox(platform.recorder, event, db=db, now=platform.clock.now())
+            db.commit()
             # Which route an event took is the first thing anyone asks when it
             # appears not to have been processed, and nothing else records it.
             logger.debug("Staged %s (%s) in the outbox for durable delivery", event_type, event.event_id)

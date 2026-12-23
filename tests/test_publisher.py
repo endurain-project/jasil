@@ -246,6 +246,43 @@ def _statement_error(*_args, **_kwargs):
     raise StatementError("insert failed", "INSERT INTO t VALUES (?)", {"payload": SECRET_PARAMETER}, ValueError())
 
 
+class TestAFailedPublishLeavesTheCallersTransactionAlone:
+    """``publish`` promises that pending changes stay uncommitted, in a transaction the caller can still commit."""
+
+    @pytest.fixture
+    def durable(self, platform):
+        _enable_durable_jobs()
+        jobs_registry.registry.register("activity.created", "s", lambda _e: None)
+        return platform
+
+    @staticmethod
+    def _change(db):
+        db.add(EventLog(id="domain-change", event_type="x.y", event_source="test", event_payload={}))
+
+    def test_an_event_that_was_not_published_leaves_no_outbox_row(self, durable, db):
+        class BrokenRecorder:
+            def record_queued_in(self, event, db):
+                raise RuntimeError("the outbox row is already staged")
+
+        durable.recorder = BrokenRecorder()
+        self._change(db)
+
+        assert publisher.publish("activity.created", {}, source="test", db=db) is None
+        db.commit()
+
+        assert db.query(EventOutbox).count() == 0
+        assert db.get(EventLog, "domain-change") is not None
+
+    def test_a_change_survives_an_event_the_database_refuses(self, durable, db):
+        """PostgreSQL refuses a NUL in JSON, and aborts the transaction the refused statement ran in."""
+        self._change(db)
+
+        publisher.publish("activity.created", {"name": "a\x00b"}, source="test", db=db)
+        db.commit()
+
+        assert db.get(EventLog, "domain-change") is not None
+
+
 class TestFailureLogsCarryNoStatementParameters:
     """A SQLAlchemy error's text carries the statement's parameters: the event's payload and metadata."""
 
