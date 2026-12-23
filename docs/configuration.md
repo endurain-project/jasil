@@ -116,10 +116,22 @@ sink.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `uri` | `None` | `nominatim://host[:port]` or `photon://host[:port]` (HTTPS), `nominatim+http://…` or `photon+http://…` (cleartext, for a self-hosted instance on a private network: refused for a host that resolves to any public address, and a private host must also be listed in `network.ssrf_allowed_hosts`), or `geocode://` (geocode.maps.co, a fixed host). A bare authority only: no userinfo, path, query or fragment. The host is SSRF-checked. Unset disables the capability; so does any value that cannot be used, which is logged. |
+| `uri` | `None` | `nominatim://host[:port][/path]`, `photon://…` or `pelias://…` (HTTPS), or `nominatim+http://…`, `photon+http://…` or `pelias+http://…` (cleartext, for a self-hosted instance on a private network: refused for a host that resolves to any public address, and a private host must also be listed in `network.ssrf_allowed_hosts`). The scheme names the API the server speaks, not the vendor. The path is what comes before `/reverse`, which JASIL appends: ASCII letters, digits and `-._~`, with no `.` or `..` segment. No userinfo, query or fragment. The host is SSRF-checked. Unset disables the capability; so does any value that cannot be used, which is logged. |
 | `rate_limit` | `1.0` | Maximum requests per second to the upstream, for every process sharing the platform's state: with Redis state the whole deployment, with `memory://` the one process. Set it to the provider's limit (Nominatim's public instance allows one request a second). `<= 0` disables throttling; a rate below one request a day disables geocoding, logged. See [One rate limit for the whole deployment](providers-and-backends.md#one-rate-limit-for-the-whole-deployment). |
-| `api_key` | `None` | Required by `geocode://`. |
+| `credential` | `None` | The [`GeocodingCredential`](#geocodingcredential) the server requires. One that cannot be used disables geocoding, logged. |
 | `user_agent` | `"jasil (ReverseGeocoding)"` | Nominatim's usage policy requires an identifying value — set your own. |
+
+### `GeocodingCredential`
+
+| Field | Default | Meaning |
+|---|---|---|
+| `placement` | required | `"header"` or `"query"`: where the server expects the secret. Prefer `"header"` where it takes both, since a URL reaches more logs. |
+| `name` | required | The header or query parameter name. There is no default, because services differ. Refused when it is not a valid header name, or is one JASIL sends itself: the headers `Host` and `User-Agent`, or the parameters `lat`, `lon`, `format`, `point.lat`, `point.lon` and `size`. |
+| `value` | required | The whole value, including a scheme such as `Bearer`. Printable ASCII with no space around it. Not shown in `repr`. |
+
+A credential is never sent in cleartext: with a `+http` scheme it disables geocoding, so a
+self-hosted server that requires a key needs TLS, on a private network too.
+See [Servers that need a key or a path](providers-and-backends.md#servers-that-need-a-key-or-a-path) for examples.
 
 ### `StorageSettings`
 
@@ -229,7 +241,7 @@ platform = jasil_container.build_platform(settings, sources=RuntimeSources(mail=
 - Called outside JASIL's lock, from whichever thread is sending.
 
 JASIL compares what the source returns with what the cached backend was built
-from (including `password` and `api_key`, which are hidden from `repr` but still
+from (including the mail `password` and the geocoding credential, which are hidden from `repr` but still
 compared), and rebuilds only on a difference. The result of a build, backend or
 rejection, is cached, so a bad configuration is logged once per change and not on
 every call. The same bad value arriving again after a different one is logged

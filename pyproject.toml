@@ -62,7 +62,7 @@ jobs = [
 fastapi = [
     "fastapi>=0.168.1",
 ]
-# HTTP reverse-geocoding backend (nominatim / photon / geocode.maps.co).
+# HTTP reverse-geocoding backend (nominatim / photon / pelias).
 # urllib3 >= 2.6.0 decompresses a streamed body chunk by chunk (CVE-2025-66471), which the 1 MiB
 # response cap relies on; requests alone accepts older releases.
 geocoding = [

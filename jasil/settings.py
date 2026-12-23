@@ -34,6 +34,7 @@ resolves to ``process://`` in every profile: a child process needs no host to po
 import base64
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Literal
 
 from jasil._core.limits import (
     MAX_AUDIT_APP_NAME_LENGTH,
@@ -51,6 +52,7 @@ from jasil.profile import DeploymentProfile, JobWorkerMode, parse_job_worker_mod
 __all__ = [
     "AuditSettings",
     "EventLogSettings",
+    "GeocodingCredential",
     "GeocodingSettings",
     "IsolationSettings",
     "JasilSettings",
@@ -322,30 +324,50 @@ class AuditSettings:
 
 
 @dataclass(frozen=True)
+class GeocodingCredential:
+    """A secret sent with every geocoding request, and where the upstream expects it.
+
+    Attributes:
+        placement: ``"header"`` sends it as a request header, ``"query"`` as a query-string parameter. Prefer
+            ``"header"`` where the service takes both: a URL is logged in more places than a header is.
+        name: The header or parameter name, such as ``X-Api-Key``. ASCII letters, digits and the other characters
+            a header name may hold; not a name JASIL sends itself: the headers ``Host`` and ``User-Agent``, or the
+            parameters ``lat``, ``lon``, ``format``, ``point.lat``, ``point.lon`` and ``size``.
+        value: The whole value, including any scheme the service expects (``Bearer <key>``). Printable ASCII with
+            no space around it.
+    """
+
+    placement: Literal["header", "query"]
+    name: str
+    value: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class GeocodingSettings:
     """Reverse-geocoding backend configuration.
 
     Attributes:
-        uri: ``nominatim://host[:port]`` or ``photon://host[:port]`` (HTTPS),
-            ``nominatim+http://host[:port]`` or ``photon+http://host[:port]``
-            (cleartext, for a self-hosted instance on a private network), or
-            ``geocode://`` (geocode.maps.co, a fixed host; needs ``api_key``).
-            The host must be a bare authority — no userinfo, path, query or
-            fragment — and passes SSRF validation (see
-            :class:`NetworkSettings`). Unset disables the capability; so does
-            any value that cannot be used, which is logged. Geocoding never
-            fails the platform build.
+        uri: ``nominatim://host[:port][/path]``, ``photon://...`` or
+            ``pelias://...`` (HTTPS), or the same with ``+http``, as in
+            ``photon+http://...`` (cleartext, for a self-hosted instance on a
+            private network). The scheme names the API the server speaks. The
+            path is what comes before ``/reverse``, in ASCII letters, digits,
+            ``-``, ``.``, ``_`` and ``~``. No userinfo, query or fragment. The host
+            passes SSRF validation (see :class:`NetworkSettings`). Unset
+            disables the capability; so does any value that cannot be used,
+            which is logged. Geocoding never fails the platform build.
         rate_limit: Maximum requests per second to the upstream, shared by every process on the platform's
             state (every process on one Redis, or the one process on ``memory://``); ``<= 0`` disables
             throttling, and a rate below one request a day disables geocoding.
-        api_key: API key, for the services requiring one (geocode.maps.co).
+        credential: The :class:`GeocodingCredential` the upstream requires, or ``None``. One that cannot be used, or
+            is combined with a cleartext ``+http`` scheme, disables geocoding, which is logged.
         user_agent: ``User-Agent`` sent upstream. Nominatim's usage policy
             requires an identifying value, so hosts should set their own.
     """
 
     uri: str | None = field(default=None, repr=False)
     rate_limit: float = 1.0
-    api_key: str | None = field(default=None, repr=False)
+    credential: GeocodingCredential | None = None
     user_agent: str = "jasil (ReverseGeocoding)"
 
 

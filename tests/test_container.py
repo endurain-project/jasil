@@ -234,28 +234,54 @@ class TestGeocodingResolution:
             "nominatim.test",
             "nominatim://",
             "nominatim://user:pw@nominatim.test",
-            "nominatim://nominatim.test/reverse",
+            "nominatim://nominatim.test/a/../b",
+            "nominatim://nominatim.test/./b",
+            "nominatim://nominatim.test/%2e%2e/b",
+            "nominatim://nominatim.test//b",
+            "nominatim://nominatim.test/a b",
+            "nominatim://nominatim.test/v1#x",
             "nominatim://nominatim.test?x=1",
             "nominatim://nominatim.test:notaport",
-            "geocode://geocode.maps.co",
+            "geocode://",
         ],
     )
-    def test_a_malformed_uri_disables_it(self, uri):
-        provider = _geocoding(_settings(geocoding=settings.GeocodingSettings(uri=uri, api_key="k")))
+    def test_a_malformed_uri_disables_it(self, monkeypatch, uri):
+        monkeypatch.setattr(container, "resolve_reverse_endpoint", lambda host, **kw: ("https://x/reverse", None))
+
+        provider = _geocoding(_settings(geocoding=settings.GeocodingSettings(uri=uri)))
 
         assert isinstance(provider, NullGeocoding)
 
-    def test_geocode_without_an_api_key_is_disabled(self, caplog):
-        with caplog.at_level("WARNING"):
-            provider = _geocoding(_settings(geocoding=settings.GeocodingSettings(uri="geocode://")))
+    @pytest.mark.parametrize(
+        ("uri", "path_prefix"),
+        [
+            ("photon://h.test", ""),
+            ("photon://h.test/", ""),
+            ("photon://h.test/v1/photon", "/v1/photon"),
+            ("photon://h.test/v1/photon/", "/v1/photon"),
+        ],
+    )
+    def test_the_path_becomes_the_endpoint_prefix(self, monkeypatch, uri, path_prefix):
+        seen = {}
 
-        assert isinstance(provider, NullGeocoding)
-        assert "api_key" in caplog.text
+        def fake(host, *, use_https, path_prefix="", allowed_hosts=()):
+            seen["host"], seen["prefix"] = host, path_prefix
+            return "https://x/reverse", None
 
-    def test_geocode_with_an_api_key_is_enabled(self):
-        provider = _geocoding(_settings(geocoding=settings.GeocodingSettings(uri="geocode://", api_key="k")))
+        monkeypatch.setattr(container, "resolve_reverse_endpoint", fake)
 
-        assert isinstance(provider, HttpGeocoding)
+        assert isinstance(_geocoding(_settings(geocoding=settings.GeocodingSettings(uri=uri))), HttpGeocoding)
+        assert seen == {"host": "h.test", "prefix": path_prefix}
+
+    def test_the_startup_line_names_the_host_without_the_path(self, monkeypatch, caplog):
+        """Some services carry an access token in the path."""
+        monkeypatch.setattr(container, "resolve_reverse_endpoint", lambda host, **kw: ("https://x/reverse", None))
+
+        with caplog.at_level("DEBUG"):
+            _geocoding(_settings(geocoding=settings.GeocodingSettings(uri="photon://h.test/S3CRETPATH")))
+
+        assert "h.test" in caplog.text
+        assert "S3CRETPATH" not in caplog.text
 
     def test_a_host_failing_ssrf_validation_disables_it(self, monkeypatch):
         """A private or malformed host must not be dialed, and must not stop startup."""
@@ -279,12 +305,14 @@ class TestGeocodingResolution:
             ("nominatim+http://h.test", "nominatim", False),
             ("photon://h.test", "photon", True),
             ("photon+http://h.test", "photon", False),
+            ("pelias://h.test", "pelias", True),
+            ("pelias+http://h.test", "pelias", False),
         ],
     )
     def test_the_scheme_selects_the_service_and_transport(self, monkeypatch, uri, service, use_https):
         seen = {}
 
-        def fake(host, *, use_https, allowed_hosts=()):
+        def fake(host, *, use_https, path_prefix="", allowed_hosts=()):
             seen["host"], seen["https"] = host, use_https
             return "https://x/reverse", None
 
@@ -341,6 +369,79 @@ class TestGeocodingResolution:
         provider = _geocoding(_settings(geocoding=settings.GeocodingSettings(uri="photon://p.test", rate_limit=0)))
 
         assert provider._min_interval == 0
+
+
+class TestGeocodingCredential:
+    """A credential that cannot be sent safely disables geocoding, and its value never reaches the log."""
+
+    SECRET = "S3CRETKEY"
+
+    @pytest.fixture(autouse=True)
+    def accepted_host(self, monkeypatch):
+        monkeypatch.setattr(container, "resolve_reverse_endpoint", lambda host, **kw: ("https://x/reverse", None))
+
+    def _build(self, uri="photon://h.test", **changes):
+        credential = settings.GeocodingCredential(
+            **{"placement": "header", "name": "X-Api-Key", "value": self.SECRET, **changes}
+        )
+        return _geocoding(_settings(geocoding=settings.GeocodingSettings(uri=uri, credential=credential)))
+
+    @pytest.mark.parametrize("uri", ["photon://h.test", "nominatim://h.test/v1", "pelias://h.test/v1"])
+    @pytest.mark.parametrize(("placement", "name"), [("header", "Authorization"), ("query", "api_key")])
+    def test_either_placement_works_with_either_format(self, uri, placement, name, caplog):
+        with caplog.at_level("DEBUG"):
+            provider = self._build(uri, placement=placement, name=name)
+
+        assert isinstance(provider, HttpGeocoding)
+        assert provider._credential == settings.GeocodingCredential(placement, name, self.SECRET)
+        assert self.SECRET not in caplog.text
+
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"placement": "cookie"},
+            {"name": ""},
+            {"name": "X Api Key"},
+            {"name": "X-Api-Key:"},
+            {"name": "X-Api-Key\r\nHost"},
+            {"name": "host"},
+            {"name": "User-Agent"},
+            {"placement": "query", "name": "lat"},
+            {"placement": "query", "name": "lon"},
+            {"placement": "query", "name": "format"},
+            {"placement": "query", "name": "point.lat"},
+            {"placement": "query", "name": "point.lon"},
+            {"placement": "query", "name": "size"},
+            {"value": ""},
+            {"value": None},
+            {"value": SECRET + "\n"},
+            {"value": SECRET + "\r\nX-Other: 1"},
+            {"value": " " + SECRET},
+            {"value": SECRET + "\u20ac"},
+            {"placement": "query", "name": "api_key", "value": SECRET + "\n"},
+        ],
+    )
+    def test_an_unusable_credential_disables_it(self, changes, caplog):
+        with caplog.at_level("DEBUG"):
+            provider = self._build(**changes)
+
+        assert isinstance(provider, NullGeocoding)
+        assert "geocoding.credential" in caplog.text
+        assert self.SECRET not in caplog.text
+
+    @pytest.mark.parametrize("placement", ["header", "query"])
+    def test_a_credential_is_never_sent_in_cleartext(self, placement, caplog):
+        with caplog.at_level("DEBUG"):
+            provider = self._build("photon+http://h.test", placement=placement)
+
+        assert isinstance(provider, NullGeocoding)
+        assert "cleartext" in caplog.text
+        assert self.SECRET not in caplog.text
+
+    def test_the_settings_repr_hides_the_value(self):
+        credential = settings.GeocodingCredential(placement="header", name="X-Api-Key", value=self.SECRET)
+
+        assert self.SECRET not in repr(_settings(geocoding=settings.GeocodingSettings(credential=credential)))
 
 
 class TestIsolationResolution:

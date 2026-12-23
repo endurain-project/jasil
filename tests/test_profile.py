@@ -26,6 +26,7 @@ from jasil.profile import (
 )
 from jasil.settings import (
     AuditSettings,
+    GeocodingCredential,
     GeocodingSettings,
     IsolationSettings,
     JasilSettings,
@@ -240,16 +241,23 @@ class TestCapabilityReport:
         assert (row.backend, row.source) == ("disabled", "not configured")
 
     def test_geocoding_reports_its_scheme_without_the_host_or_key(self):
-        settings = JasilSettings(geocoding=GeocodingSettings(uri="nominatim+http://secret-host:8080", api_key="k3y"))
+        settings = JasilSettings(
+            geocoding=GeocodingSettings(
+                uri="photon://secret-host:8080/secret-path",
+                credential=GeocodingCredential(placement="header", name="X-Api-Key", value="k3y"),
+            )
+        )
 
-        row = next(row for row in build_capability_report(settings).rows if row.name == "geocoding")
+        report = build_capability_report(settings)
 
-        assert (row.backend, row.source) == ("nominatim+http", "geocoding.uri")
+        row = next(row for row in report.rows if row.name == "geocoding")
+        assert (row.backend, row.source) == ("photon", "geocoding.uri")
+        assert not any(hidden in report.render() for hidden in ("secret-host", "secret-path", "k3y"))
 
     def test_a_sourced_capability_reports_the_runtime_source_not_the_static_value(self):
         settings = JasilSettings(
             mail=MailSettings(uri="smtps://static.example.com", from_address="a@b.c"),
-            geocoding=GeocodingSettings(uri="geocode://", api_key="k3y"),
+            geocoding=GeocodingSettings(uri="photon://static.example.com"),
         )
 
         report = build_capability_report(settings, RuntimeSources(mail=MailSettings, geocoding=GeocodingSettings))

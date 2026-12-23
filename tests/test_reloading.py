@@ -30,13 +30,23 @@ from jasil.providers import (
     MailNotConfiguredError,
     MailProvider,
 )
-from jasil.settings import GeocodingSettings, JasilSettings, MailSettings, NetworkSettings, RuntimeSources
+from jasil.settings import (
+    GeocodingCredential,
+    GeocodingSettings,
+    JasilSettings,
+    MailSettings,
+    NetworkSettings,
+    RuntimeSources,
+)
 from jasil.testing import FixedClock
 
 MESSAGE = MailMessage(to=["to@example.com"], subject="s", text="t")
 GOOD_MAIL = MailSettings(uri="memory://", from_address="a@example.com")
 BAD_MAIL = MailSettings(uri="memory://", from_address="not an address")
-GOOD_GEO = GeocodingSettings(uri="geocode://", api_key="key-one")
+KEY_ONE = GeocodingCredential(placement="header", name="X-Api-Key", value="key-one")
+KEY_TWO = replace(KEY_ONE, value="key-two")
+# A literal public address, so building it needs no DNS.
+GOOD_GEO = GeocodingSettings(uri="photon://93.184.216.34", credential=KEY_ONE)
 
 
 class Source:
@@ -215,16 +225,16 @@ class TestRebuild:
 
         assert builds["mail"] == 2
 
-    def test_an_api_key_change_alone_rebuilds(self, builds):
+    def test_a_credential_change_alone_rebuilds(self, builds):
         source = Source(GOOD_GEO)
         provider = _geo(source)
         provider.reverse(1.0, 2.0)
 
-        source.value = replace(GOOD_GEO, api_key="key-two")
+        source.value = replace(GOOD_GEO, credential=KEY_TWO)
         provider.reverse(1.0, 2.0)
 
         assert builds["geocoding"] == 2
-        assert provider.current_backend()._api_key == "key-two"
+        assert provider.current_backend()._credential == KEY_TWO
 
     def test_rebuilding_geocoding_keeps_the_rate_budget(self):
         """The gate lives in the platform state under the upstream's key, so a rebuilt backend finds its slots."""
@@ -236,7 +246,7 @@ class TestRebuild:
         first = provider.current_backend()
         assert state.reserve_slot(first._gate_key, 1.0, max_wait_seconds=0).reserved
 
-        source.value = replace(GOOD_GEO, api_key="key-two")
+        source.value = replace(GOOD_GEO, credential=KEY_TWO)
         provider.reverse(1.0, 2.0)
         rebuilt = provider.current_backend()
 
@@ -586,7 +596,8 @@ class TestSecretsStayOutOfLogsAndErrors:
             password=self.PASSWORD,
         )
         mail_source = Source(smtp)
-        geo_source = Source(replace(GOOD_GEO, api_key=self.API_KEY, uri="mapquest://x"))
+        credential = replace(KEY_ONE, value=self.API_KEY)
+        geo_source = Source(replace(GOOD_GEO, credential=credential, uri="mapquest://x"))
         mail, geo = _mail(mail_source), _geo(geo_source)
         texts: list[str] = []
 
@@ -602,7 +613,7 @@ class TestSecretsStayOutOfLogsAndErrors:
             geo.reverse(1.0, 2.0)
             mail_source.error = geo_source.error = None
             mail_source.value = replace(smtp, from_address="a@example.com")
-            geo_source.value = replace(GOOD_GEO, api_key=self.API_KEY)
+            geo_source.value = replace(GOOD_GEO, credential=credential)
             geo.reverse(1.0, 2.0)
 
         everything = caplog.text + " ".join(texts) + " ".join(repr(r.args) for r in caplog.records)

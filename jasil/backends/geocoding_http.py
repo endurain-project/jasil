@@ -1,7 +1,7 @@
-"""HTTP ``GeocodingProvider`` backends (Nominatim / Photon / geocode.maps.co).
+"""HTTP ``GeocodingProvider`` backend for servers that speak the Nominatim, Photon or Pelias API.
 
-One class covers all three services because they differ only in how the request
-URL is built and how the answer is shaped; everything that actually matters —
+The APIs differ only in the request parameters and the shape of the answer, which
+:data:`_FORMATS` holds for each; everything that actually matters —
 egress validation, redirect refusal, rate limiting, and never raising — is
 identical and is written once here.
 
@@ -11,8 +11,8 @@ address denylist and allowlist escape hatch — before the first request, and
 redirects are refused on every request so a permitted host cannot 3xx-pivot onto
 an internal target. The response body is read under a size cap, the whole request
 under a deadline a watchdog enforces by shutting its sockets down, and failures are
-logged without their message, which would carry the request URL and with it the
-API key.
+logged without their message, which would carry the request URL and with it a
+credential sent in the query string.
 """
 
 import contextlib
@@ -21,11 +21,13 @@ import functools
 import json
 import logging
 import math
+import re
 import socket
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlsplit
@@ -42,6 +44,8 @@ from jasil.providers import (
 
 if TYPE_CHECKING:
     import requests
+
+    from jasil.settings import GeocodingCredential
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +79,15 @@ _MAX_RETRY_AFTER_SECONDS = 3600
 
 # The answers that ask every caller to back off: the upstream is over its limit, or not serving.
 _BACK_OFF_STATUSES = frozenset({429, 503})
+
+# What a header name may hold (an RFC 9110 token), which suits a query parameter name too.
+_CREDENTIAL_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+
+# The names each placement already carries, lower-cased.
+_RESERVED_CREDENTIAL_NAMES = {
+    "header": frozenset({"host", "user-agent"}),
+    "query": frozenset({"lat", "lon", "format", "point.lat", "point.lon", "size"}),
+}
 
 
 class _Deadline:
@@ -177,8 +190,8 @@ def _watched_adapter() -> Any:
 def _failure_detail(error: Exception) -> str:
     """Describe a request failure without echoing its message.
 
-    ``requests`` puts the full request URL in an ``HTTPError`` message, and the
-    geocode.maps.co URL carries ``api_key`` in its query string — so neither the
+    ``requests`` puts the full request URL in an ``HTTPError`` message, and that
+    URL carries the coordinates and any query credential — so neither the
     message nor a traceback may reach the log. The type and status code are what
     an operator actually needs to tell a 401 from a 429 from a timeout.
 
@@ -218,6 +231,78 @@ def _country_code(value: object) -> str | None:
     return None
 
 
+def _nominatim_params(latitude: float, longitude: float) -> dict[str, str | float]:
+    return {"format": "jsonv2", "lat": latitude, "lon": longitude}
+
+
+def _nominatim_place(payload: dict) -> GeocodedPlace:
+    data = payload.get("address", {})
+    return GeocodedPlace(
+        locality=_first(data, "city", "town", "village", "municipality", "hamlet"),
+        sublocality=_first(data, "suburb", "city_district", "borough", "neighbourhood", "quarter"),
+        region=_first(data, "state", "region", "province"),
+        country=_first(data, "country"),
+        country_code=_country_code(data.get("country_code")),
+        display_name=_first(payload, "display_name", limit=_MAX_DISPLAY_NAME_CHARACTERS),
+    )
+
+
+def _photon_params(latitude: float, longitude: float) -> dict[str, str | float]:
+    return {"lat": latitude, "lon": longitude}
+
+
+def _photon_place(payload: dict) -> GeocodedPlace:
+    features = payload.get("features", [])
+    data = features[0].get("properties", {}) if features else {}
+    return GeocodedPlace(
+        locality=_first(data, "city", "town", "village"),
+        sublocality=_first(data, "district", "suburb"),
+        region=_first(data, "state"),
+        country=_first(data, "country"),
+        country_code=_country_code(data.get("countrycode")),
+    )
+
+
+def _pelias_params(latitude: float, longitude: float) -> dict[str, str | float]:
+    # Pelias returns ten results unless told otherwise, nearest first.
+    return {"point.lat": latitude, "point.lon": longitude, "size": 1}
+
+
+def _pelias_place(payload: dict) -> GeocodedPlace:
+    features = payload.get("features", [])
+    data = features[0].get("properties", {}) if features else {}
+    return GeocodedPlace(
+        locality=_first(data, "locality", "localadmin"),
+        sublocality=_first(data, "borough", "neighbourhood"),
+        region=_first(data, "region", "macroregion"),
+        # A territory such as Puerto Rico is a "dependency", with no "country" of its own.
+        country=_first(data, "country", "dependency"),
+        country_code=_country_code(data.get("country_code")),
+        display_name=_first(data, "label", limit=_MAX_DISPLAY_NAME_CHARACTERS),
+    )
+
+
+@dataclass(frozen=True)
+class _Format:
+    """What sets one geocoding API apart.
+
+    Attributes:
+        params: Builds the query parameters for a latitude and longitude.
+        place: Maps the decoded answer onto :class:`GeocodedPlace`. Each API names its levels differently; the
+            result means the same whichever answered.
+    """
+
+    params: Callable[[float, float], dict[str, str | float]]
+    place: Callable[[dict], GeocodedPlace]
+
+
+_FORMATS = {
+    "nominatim": _Format(_nominatim_params, _nominatim_place),
+    "photon": _Format(_photon_params, _photon_place),
+    "pelias": _Format(_pelias_params, _pelias_place),
+}
+
+
 class NullGeocoding:
     """``GeocodingProvider`` that resolves nothing.
 
@@ -255,14 +340,14 @@ class HttpGeocoding:
     ``Retry-After``.
 
     Args:
-        service: Which upstream to call — ``"nominatim"``, ``"photon"`` or
-            ``"geocode"``.
+        service: The API the upstream speaks — ``"nominatim"``, ``"photon"`` or ``"pelias"``.
         base_url: Fully-qualified reverse endpoint, e.g.
             ``"https://nominatim.openstreetmap.org/reverse"``. Built by the
             composition root, which is also where the host was validated.
         state: Holds the rate gate and the upstream's back-off.
         clock: Sets ``retry_at``, reads the back-off against it, and waits out a turn within the wait bound.
-        api_key: API key, for the services that require one (geocode.maps.co).
+        credential: Sent with every request, for an upstream that requires one. Validated by the composition root
+            (:func:`credential_rejection_reason`).
         min_interval_seconds: Minimum gap between two requests to this upstream, at most a day. ``0`` disables
             throttling.
         user_agent: ``User-Agent`` sent upstream; Nominatim's usage policy
@@ -276,15 +361,16 @@ class HttpGeocoding:
         *,
         state: StateProvider,
         clock: ClockProvider,
-        api_key: str | None = None,
+        credential: "GeocodingCredential | None" = None,
         min_interval_seconds: float = 0.0,
         user_agent: str = "jasil (ReverseGeocoding)",
     ) -> None:
         self._service = service
+        self._format = _FORMATS[service]
         self._base_url = base_url
         self._state = state
         self._clock = clock
-        self._api_key = api_key
+        self._credential = credential
         self._min_interval = min_interval_seconds
         self._user_agent = user_agent
         # Lower-cased: host names are case-insensitive, so two spellings of one upstream share one budget.
@@ -294,42 +380,30 @@ class HttpGeocoding:
 
     def _build_url(self, latitude: float, longitude: float) -> str:
         """Build the reverse-geocode URL for the configured service."""
-        params: dict[str, str | float]
-        if self._service == "photon":
-            params = {"lat": latitude, "lon": longitude}
-        elif self._service == "geocode":
-            params = {"lat": latitude, "lon": longitude, "api_key": self._api_key or ""}
-        else:  # nominatim
-            params = {"format": "jsonv2", "lat": latitude, "lon": longitude}
+        params = self._format.params(latitude, longitude)
+        if self._credential is not None and self._credential.placement == "query":
+            params[self._credential.name] = self._credential.value
         return f"{self._base_url}?{urlencode(params)}"
 
-    def _parse(self, payload: dict) -> GeocodedPlace | None:
-        """Map a service response onto :class:`GeocodedPlace`, or None when empty.
+    def _header_auth(self) -> "Callable[[requests.PreparedRequest], requests.PreparedRequest] | None":
+        """Return the ``requests`` auth hook that sets a header credential, or None when there is none.
 
-        Each service names its levels differently; this is the one place that
-        knows how, so a caller sees the same meaning whichever answered.
+        A hook rather than a plain header, because ``requests`` writes a ``.netrc`` login for the host over an
+        ``Authorization`` header unless the request has an auth of its own.
         """
-        if self._service == "photon":
-            features = payload.get("features", [])
-            data = features[0].get("properties", {}) if features else {}
-            place = GeocodedPlace(
-                locality=_first(data, "city", "town", "village"),
-                sublocality=_first(data, "district", "suburb"),
-                region=_first(data, "state"),
-                country=_first(data, "country"),
-                country_code=_country_code(data.get("countrycode")),
-            )
-        else:
-            # Nominatim and geocode.maps.co share a shape.
-            data = payload.get("address", {})
-            place = GeocodedPlace(
-                locality=_first(data, "city", "town", "village", "municipality", "hamlet"),
-                sublocality=_first(data, "suburb", "city_district", "borough", "neighbourhood", "quarter"),
-                region=_first(data, "state", "region", "province"),
-                country=_first(data, "country"),
-                country_code=_country_code(data.get("country_code")),
-                display_name=_first(payload, "display_name", limit=_MAX_DISPLAY_NAME_CHARACTERS),
-            )
+        credential = self._credential
+        if credential is None or credential.placement != "header":
+            return None
+
+        def authorize(request: "requests.PreparedRequest") -> "requests.PreparedRequest":
+            request.headers[credential.name] = credential.value
+            return request
+
+        return authorize
+
+    def _parse(self, payload: dict) -> GeocodedPlace | None:
+        """Map a service response onto :class:`GeocodedPlace`, or None when empty."""
+        place = self._format.place(payload)
         return place if any(vars(place).values()) else None
 
     def _admit(self, max_wait_seconds: float, reservation_key: str | None) -> datetime | None:
@@ -498,6 +572,7 @@ class HttpGeocoding:
                 with session.get(
                     self._build_url(latitude, longitude),
                     headers={"User-Agent": self._user_agent},
+                    auth=self._header_auth(),
                     timeout=_TIMEOUT_SECONDS,
                     # A permitted host must not 3xx-pivot the request onto an
                     # internal target (SSRF defense in depth, OWASP A10).
@@ -566,14 +641,41 @@ def _watch(deadline: _Deadline, finished: threading.Event) -> None:
         deadline.expire()
 
 
+def credential_rejection_reason(credential: "GeocodingCredential", *, use_https: bool) -> str | None:
+    """Return why a credential cannot be sent, or None when it can.
+
+    Args:
+        credential: The configured credential.
+        use_https: Whether the upstream is addressed over HTTPS.
+
+    Returns:
+        A short reason that never carries the name or the value, or ``None``.
+    """
+    reserved = _RESERVED_CREDENTIAL_NAMES.get(credential.placement)
+    if reserved is None:
+        return "placement must be 'header' or 'query'"
+    if not credential.name or not _CREDENTIAL_NAME.fullmatch(credential.name):
+        return "name is empty or holds a character a header name may not"
+    if credential.name.lower() in reserved:
+        return "name is one JASIL sends itself"
+    value = credential.value
+    if not value or not value.isascii() or not value.isprintable() or value != value.strip():
+        return "value is empty, is not printable ASCII, or has space around it"
+    if not use_https:
+        return "would be sent in cleartext (+http)"
+    return None
+
+
 def resolve_reverse_endpoint(
-    host: str, *, use_https: bool, allowed_hosts: Sequence[str] = ()
+    host: str, *, use_https: bool, path_prefix: str = "", allowed_hosts: Sequence[str] = ()
 ) -> tuple[str | None, str | None]:
     """Validate an operator-configured host and build its reverse endpoint URL.
 
     Args:
         host: The configured bare ``host[:port]`` authority.
         use_https: Whether to address the host over HTTPS.
+        path_prefix: What comes before ``/reverse``: empty, or a path that starts
+            with a slash and does not end with one. Not validated here.
         allowed_hosts: Hostnames and CIDRs exempt from the SSRF address denylist,
             so a self-hosted instance on a private network stays reachable.
 
@@ -603,5 +705,5 @@ def resolve_reverse_endpoint(
                 reason,
             )
             return None, reason
-        return f"http://{host}/reverse", None
-    return f"https://{host}/reverse", None
+        return f"http://{host}{path_prefix}/reverse", None
+    return f"https://{host}{path_prefix}/reverse", None
