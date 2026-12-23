@@ -83,9 +83,10 @@ _BACK_OFF_STATUSES = frozenset({429, 503})
 # What a header name may hold (an RFC 9110 token), which suits a query parameter name too.
 _CREDENTIAL_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 
-# The names each placement already carries, lower-cased.
+# The names a credential may not take, lower-cased: those the request already carries, and the headers that frame it
+# (a ``Content-Length`` leaves the server waiting for a body that never comes).
 _RESERVED_CREDENTIAL_NAMES = {
-    "header": frozenset({"host", "user-agent"}),
+    "header": frozenset({"host", "user-agent", "content-length", "transfer-encoding", "connection"}),
     "query": frozenset({"lat", "lon", "format", "point.lat", "point.lon", "size"}),
 }
 
@@ -657,7 +658,7 @@ def credential_rejection_reason(credential: "GeocodingCredential", *, use_https:
     if not credential.name or not _CREDENTIAL_NAME.fullmatch(credential.name):
         return "name is empty or holds a character a header name may not"
     if credential.name.lower() in reserved:
-        return "name is one JASIL sends itself"
+        return "name is reserved for the request itself"
     value = credential.value
     if not value or not value.isascii() or not value.isprintable() or value != value.strip():
         return "value is empty, is not printable ASCII, or has space around it"
