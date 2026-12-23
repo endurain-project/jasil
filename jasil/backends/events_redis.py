@@ -182,7 +182,7 @@ class RedisStreamEventBus:
                     logger.info("Event bus consumer recovered after %d failed poll(s)", failures)
                     failures = 0
                     error_logged = outage_logged = False
-            except redis_clients.RedisError as error:
+            except Exception as error:  # the thread must survive any failure, such as an entry it cannot decode
                 # A Redis restarted without persistence, or flushed, loses the group; XADD recreates only the
                 # stream, so every read fails until the group is created again.
                 group_missing = isinstance(error, redis_clients.ResponseError) and str(error).startswith("NOGROUP")
@@ -230,7 +230,7 @@ class RedisStreamEventBus:
         # pending; it must not end the poll, or the rest of the batch, already read, would never be handled.
         try:
             self._client.xack(self._stream, self._group, entry_id)
-        except redis_clients.RedisError as error:
+        except Exception as error:
             if redis_clients.is_unreachable(error):
                 logger.warning(
                     "Event bus could not ack stream entry %s; it stays pending, as Redis is unreachable",
