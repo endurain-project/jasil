@@ -20,6 +20,8 @@ delivery failures — a lost event on all three.
 so a width and the code protecting it cannot drift apart.
 """
 
+import re
+
 __all__ = [
     "MAX_AUDIT_ACTION_ID_LENGTH",
     "MAX_AUDIT_APP_NAME_LENGTH",
@@ -80,6 +82,7 @@ MAX_DASHBOARD_WINDOW_HOURS = 24 * 366
 MAX_DASHBOARD_LIST_LIMIT = 500
 
 _TRUNCATION_MARKER = "..."
+_UNSTORABLE_CHARACTERS = re.compile("[\x00\ud800-\udfff]")
 
 
 def check_length(value: str, *, field: str, limit: int) -> None:
@@ -105,7 +108,9 @@ def check_length(value: str, *, field: str, limit: int) -> None:
 
 
 def fit_length(value: str | None, limit: int) -> str | None:
-    """Clamp ``value`` to ``limit`` characters, marking it when it had to be cut.
+    """Make ``value`` storable in a text column of ``limit`` characters, marking it when it had to be cut.
+
+    A NUL, which PostgreSQL refuses, and an unpaired surrogate, which no driver can encode, become U+FFFD.
 
     For the derived, diagnostic values :func:`check_length` would be the wrong
     tool for: refusing one discards the very record being written.
@@ -115,11 +120,14 @@ def fit_length(value: str | None, limit: int) -> str | None:
         limit: The character limit of the column it is stored in.
 
     Returns:
-        ``value`` unchanged when it is ``None`` or already fits, otherwise
+        ``None``, or the text with those characters replaced: whole when it fits, otherwise
         exactly ``limit`` characters ending in ``...``, so a reader can tell the
         value was cut rather than assume it is complete.
     """
-    if value is None or len(value) <= limit:
+    if value is None:
+        return None
+    value = _UNSTORABLE_CHARACTERS.sub("\ufffd", value)
+    if len(value) <= limit:
         return value
     return value[: limit - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
 

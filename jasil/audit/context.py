@@ -126,8 +126,7 @@ class AuditContext:
                 raise TypeError(f"audit context {name} must be a str, not {type(value).__name__}")
         # A NUL cannot be stored in PostgreSQL text; a client controls these two, so they are repaired, not refused.
         for name, limit in (("user_agent", MAX_USER_AGENT_LENGTH), ("ip_address", MAX_IP_ADDRESS_LENGTH)):
-            value = getattr(self, name)
-            object.__setattr__(self, name, fit_length(value.replace("\x00", "\ufffd") if value else value, limit))
+            object.__setattr__(self, name, fit_length(getattr(self, name), limit))
         for name, limit in (
             ("actor_id", MAX_AUDIT_ID_LENGTH),
             ("credential_type", MAX_AUDIT_NAME_LENGTH),
