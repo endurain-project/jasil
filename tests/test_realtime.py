@@ -265,6 +265,15 @@ class TestInProcessRealtime:
         with pytest.raises(ValueError, match="cap"):
             realtime.notify("7", {"p": "x" * 64})
 
+    def test_a_hint_within_a_raised_cap_is_delivered(self):
+        realtime, received = InProcessRealtime(max_bytes=10_000), []
+        realtime.subscribe(lambda key, hint: received.append((key, hint)))
+        hint = {"x": "a" * (realtime_envelope.DEFAULT_MAX_ENVELOPE_BYTES + 1)}
+
+        realtime.notify("k", hint)
+
+        assert received == [("k", hint)]
+
     def test_the_handler_sees_what_the_wire_would_carry(self, realtime):
         """Tuples arrive as lists and keys as strings, as they would through Redis."""
         received = []
