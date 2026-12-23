@@ -55,5 +55,8 @@ jobs:
           uv export --frozen --all-extras --no-dev --no-emit-project
           --format requirements-txt --output-file "$RUNNER_TEMP/requirements.txt"
 
+      # The scanner comes from the lockfile, in an environment of its own.
       - name: Scan for known vulnerabilities
-        run: uvx pip-audit --strict --requirement "$RUNNER_TEMP/requirements.txt" --disable-pip
+        run: >-
+          uv run --isolated --frozen --only-group dependency-audit
+          pip-audit --strict --requirement "$RUNNER_TEMP/requirements.txt" --disable-pip

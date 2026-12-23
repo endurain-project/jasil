@@ -141,11 +141,14 @@ docs = [
     "mkdocs-material>=9.8.2",
     "mkdocstrings[python]>=1.0.8",
 ]
-# The tools the publish workflow runs on a build. Kept apart from ``dev``, which no release needs them for; the
-# lockfile pins them with everything they pull in, and Dependabot moves them.
+# The tools the publish and audit workflows run, each in an environment of its own. The lockfile pins them with
+# everything they pull in, and Dependabot moves them.
 release = [
     "cyclonedx-bom>=9.0.2",
     "twine>=7.0.0",
+]
+dependency-audit = [
+    "pip-audit>=2.10.1",
 ]
 
 [tool.uv]
