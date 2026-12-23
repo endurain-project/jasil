@@ -44,7 +44,7 @@ fields.
 | `state_uri` | `None` | `memory://`, or `redis://` / `rediss://` / `unix://`. |
 | `storage_uri` | `None` | `local://` or `s3://`; `none://` disables storage. |
 | `events_uri` | `None` | `memory://`, or `redis://` / `rediss://` / `unix://`; `none://` disables the event bus (and realtime, unless `realtime_uri` is set). |
-| `lock_uri` | `None` | `noop://`, `postgres-advisory://` on PostgreSQL, or `mysql-named://` on MySQL and MariaDB. |
+| `lock_uri` | `None` | `noop://`, `postgres-advisory://` on PostgreSQL, or `mysql-named://` on MySQL and MariaDB. Nothing may follow `://`: the lock uses the engine you configured. |
 | `realtime_uri` | `None` | `memory://`, `redis://` / `rediss://` / `unix://`, or `none://` to disable realtime: the channel carrying [realtime hints](providers-and-backends.md#realtimeprovider) to every process. Unset, it follows the resolved `events_uri` in every profile, so it is `memory://` under the `local` defaults and the event bus's Redis otherwise. `memory://` is refused in a multi-process deployment. |
 | `realtime_channel` | `"jasil:realtime"` | The Redis Pub/Sub channel carrying realtime hints. Pub/Sub channels are server-wide (the database number does not separate them), so deployments sharing one Redis server must set different channels. Ignored for `memory://`. |
 | `events_stream` | `"jasil:events"` | The Redis Stream key carrying best-effort events. Streams live in one Redis database, so two deployments sharing a database must use different streams. Must not be empty for Redis, checked when the platform is built (as is `events_group`); ignored for `memory://`. |

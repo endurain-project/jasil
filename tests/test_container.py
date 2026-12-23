@@ -230,6 +230,14 @@ class TestLockResolution:
         with pytest.raises(ValueError, match=r"lock_uri is not a scheme://\.\.\. URI"):
             container._build_lock(_settings(lock_uri=uri))
 
+    @pytest.mark.parametrize("scheme", ["noop", "postgres-advisory", "mysql-named"])
+    def test_a_uri_with_more_than_its_scheme_is_refused_without_quoting_it(self, scheme, postgres_database):
+        """The lock always uses the host's engine, so an address here would be silently ignored."""
+        with pytest.raises(ValueError, match="lock_uri takes no host or path") as failure:
+            container._build_lock(_settings(lock_uri=f"{scheme}://user:hunter2@db/locks"))
+
+        assert "hunter2" not in str(failure.value)
+
     def test_none_is_not_accepted_because_the_lock_is_not_optional(self):
         with pytest.raises(ValueError, match="Unsupported lock_uri scheme"):
             container._build_lock(_settings(lock_uri="none://"))

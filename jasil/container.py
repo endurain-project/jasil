@@ -405,16 +405,17 @@ def _build_event_recorder(settings: JasilSettings, clock: ClockProvider) -> Even
 
 def _build_lock(settings: JasilSettings) -> LockProvider:
     lock_uri = settings.resolved_lock_uri
-    scheme, separator, _ = lock_uri.partition("://")
-    if not separator:  # the consistency check reads no scheme from it, so ``noop`` must not build either
+    scheme, separator, rest = lock_uri.partition("://")
+    # Without the separator the consistency check reads no scheme, so ``noop`` must not build either.
+    if not separator or scheme not in ("noop", "postgres-advisory", "mysql-named"):
         raise _unsupported_scheme("lock_uri", lock_uri)
+    if rest:  # not quoted: it may hold a password
+        raise ValueError(f"lock_uri takes no host or path, as the lock uses the host's engine: use {scheme}://")
     if scheme == "noop":
         return NoopLock()
     if scheme == "postgres-advisory":
         return PgAdvisoryLock.from_main_database()
-    if scheme == "mysql-named":
-        return MySQLNamedLock.from_main_database()
-    raise _unsupported_scheme("lock_uri", lock_uri)
+    return MySQLNamedLock.from_main_database()
 
 
 def _build_runtime_geocoding(
