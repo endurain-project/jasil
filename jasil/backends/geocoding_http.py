@@ -1,7 +1,7 @@
-"""HTTP ``GeocodingProvider`` backend for servers that speak the Nominatim or the Photon API.
+"""HTTP ``GeocodingProvider`` backend for servers that speak the Nominatim, Photon or Pelias API.
 
-One class covers both because they differ only in how the request
-URL is built and how the answer is shaped; everything that actually matters —
+The APIs differ only in the request parameters and the shape of the answer, which
+:data:`_FORMATS` holds for each; everything that actually matters —
 egress validation, redirect refusal, rate limiting, and never raising — is
 identical and is written once here.
 
@@ -27,6 +27,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode, urlsplit
@@ -85,7 +86,7 @@ _CREDENTIAL_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 # The names each placement already carries, lower-cased.
 _RESERVED_CREDENTIAL_NAMES = {
     "header": frozenset({"host", "user-agent"}),
-    "query": frozenset({"lat", "lon", "format"}),
+    "query": frozenset({"lat", "lon", "format", "point.lat", "point.lon", "size"}),
 }
 
 
@@ -230,6 +231,78 @@ def _country_code(value: object) -> str | None:
     return None
 
 
+def _nominatim_params(latitude: float, longitude: float) -> dict[str, str | float]:
+    return {"format": "jsonv2", "lat": latitude, "lon": longitude}
+
+
+def _nominatim_place(payload: dict) -> GeocodedPlace:
+    data = payload.get("address", {})
+    return GeocodedPlace(
+        locality=_first(data, "city", "town", "village", "municipality", "hamlet"),
+        sublocality=_first(data, "suburb", "city_district", "borough", "neighbourhood", "quarter"),
+        region=_first(data, "state", "region", "province"),
+        country=_first(data, "country"),
+        country_code=_country_code(data.get("country_code")),
+        display_name=_first(payload, "display_name", limit=_MAX_DISPLAY_NAME_CHARACTERS),
+    )
+
+
+def _photon_params(latitude: float, longitude: float) -> dict[str, str | float]:
+    return {"lat": latitude, "lon": longitude}
+
+
+def _photon_place(payload: dict) -> GeocodedPlace:
+    features = payload.get("features", [])
+    data = features[0].get("properties", {}) if features else {}
+    return GeocodedPlace(
+        locality=_first(data, "city", "town", "village"),
+        sublocality=_first(data, "district", "suburb"),
+        region=_first(data, "state"),
+        country=_first(data, "country"),
+        country_code=_country_code(data.get("countrycode")),
+    )
+
+
+def _pelias_params(latitude: float, longitude: float) -> dict[str, str | float]:
+    # Pelias returns ten results unless told otherwise, nearest first.
+    return {"point.lat": latitude, "point.lon": longitude, "size": 1}
+
+
+def _pelias_place(payload: dict) -> GeocodedPlace:
+    features = payload.get("features", [])
+    data = features[0].get("properties", {}) if features else {}
+    return GeocodedPlace(
+        locality=_first(data, "locality", "localadmin"),
+        sublocality=_first(data, "borough", "neighbourhood"),
+        region=_first(data, "region", "macroregion"),
+        # A territory such as Puerto Rico is a "dependency", with no "country" of its own.
+        country=_first(data, "country", "dependency"),
+        country_code=_country_code(data.get("country_code")),
+        display_name=_first(data, "label", limit=_MAX_DISPLAY_NAME_CHARACTERS),
+    )
+
+
+@dataclass(frozen=True)
+class _Format:
+    """What sets one geocoding API apart.
+
+    Attributes:
+        params: Builds the query parameters for a latitude and longitude.
+        place: Maps the decoded answer onto :class:`GeocodedPlace`. Each API names its levels differently; the
+            result means the same whichever answered.
+    """
+
+    params: Callable[[float, float], dict[str, str | float]]
+    place: Callable[[dict], GeocodedPlace]
+
+
+_FORMATS = {
+    "nominatim": _Format(_nominatim_params, _nominatim_place),
+    "photon": _Format(_photon_params, _photon_place),
+    "pelias": _Format(_pelias_params, _pelias_place),
+}
+
+
 class NullGeocoding:
     """``GeocodingProvider`` that resolves nothing.
 
@@ -267,7 +340,7 @@ class HttpGeocoding:
     ``Retry-After``.
 
     Args:
-        service: The API the upstream speaks — ``"nominatim"`` or ``"photon"``.
+        service: The API the upstream speaks — ``"nominatim"``, ``"photon"`` or ``"pelias"``.
         base_url: Fully-qualified reverse endpoint, e.g.
             ``"https://nominatim.openstreetmap.org/reverse"``. Built by the
             composition root, which is also where the host was validated.
@@ -293,6 +366,7 @@ class HttpGeocoding:
         user_agent: str = "jasil (ReverseGeocoding)",
     ) -> None:
         self._service = service
+        self._format = _FORMATS[service]
         self._base_url = base_url
         self._state = state
         self._clock = clock
@@ -306,11 +380,7 @@ class HttpGeocoding:
 
     def _build_url(self, latitude: float, longitude: float) -> str:
         """Build the reverse-geocode URL for the configured service."""
-        params: dict[str, str | float]
-        if self._service == "photon":
-            params = {"lat": latitude, "lon": longitude}
-        else:  # nominatim
-            params = {"format": "jsonv2", "lat": latitude, "lon": longitude}
+        params = self._format.params(latitude, longitude)
         if self._credential is not None and self._credential.placement == "query":
             params[self._credential.name] = self._credential.value
         return f"{self._base_url}?{urlencode(params)}"
@@ -332,31 +402,8 @@ class HttpGeocoding:
         return authorize
 
     def _parse(self, payload: dict) -> GeocodedPlace | None:
-        """Map a service response onto :class:`GeocodedPlace`, or None when empty.
-
-        Each service names its levels differently; this is the one place that
-        knows how, so a caller sees the same meaning whichever answered.
-        """
-        if self._service == "photon":
-            features = payload.get("features", [])
-            data = features[0].get("properties", {}) if features else {}
-            place = GeocodedPlace(
-                locality=_first(data, "city", "town", "village"),
-                sublocality=_first(data, "district", "suburb"),
-                region=_first(data, "state"),
-                country=_first(data, "country"),
-                country_code=_country_code(data.get("countrycode")),
-            )
-        else:
-            data = payload.get("address", {})
-            place = GeocodedPlace(
-                locality=_first(data, "city", "town", "village", "municipality", "hamlet"),
-                sublocality=_first(data, "suburb", "city_district", "borough", "neighbourhood", "quarter"),
-                region=_first(data, "state", "region", "province"),
-                country=_first(data, "country"),
-                country_code=_country_code(data.get("country_code")),
-                display_name=_first(payload, "display_name", limit=_MAX_DISPLAY_NAME_CHARACTERS),
-            )
+        """Map a service response onto :class:`GeocodedPlace`, or None when empty."""
+        place = self._format.place(payload)
         return place if any(vars(place).values()) else None
 
     def _admit(self, max_wait_seconds: float, reservation_key: str | None) -> datetime | None:

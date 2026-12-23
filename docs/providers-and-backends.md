@@ -686,7 +686,7 @@ expires keys and answers `TIME` from `time.time()`, so a test of Redis timing pa
 | Backend | Notes |
 |---|---|
 | `NullGeocoding` | Resolves nothing. Selected when geocoding is unconfigured or misconfigured. |
-| `HttpGeocoding` | Any server that speaks the Nominatim or the Photon API, chosen by the `geocoding.uri` scheme: `nominatim://` or `photon://`, and `nominatim+http://` or `photon+http://` for a cleartext instance on a private network. Requires the `geocoding` extra. |
+| `HttpGeocoding` | Any server that speaks the Nominatim, Photon or Pelias API, chosen by the `geocoding.uri` scheme: `nominatim://`, `photon://` or `pelias://`, each with a `+http` form (`photon+http://`) for a cleartext instance on a private network. Requires the `geocoding` extra. |
 
 `reverse(latitude, longitude)` returns a `GeocodedPlace` or `None`. Its fields are
 administrative levels, filled the same way whichever service answered:
@@ -714,10 +714,20 @@ maps_co = GeocodingSettings(
     uri="nominatim://geocode.maps.co",
     credential=GeocodingCredential(placement="header", name="Authorization", value=f"Bearer {api_key}"),
 )
+
+# Geocode Earth: the Pelias API, which it serves under /v1, with the key in the query string.
+geocode_earth = GeocodingSettings(
+    uri="pelias://api.geocode.earth/v1",
+    credential=GeocodingCredential(placement="query", name="api_key", value=api_key),
+)
 ```
 
-Use `placement="query"` for a service that takes its key only in the query string. The fields and
-what is refused are in [Configuration](configuration.md#geocodingcredential).
+A Pelias server of your own also answers under `/v1`, so its URI ends in it too. The credential fields
+and what is refused are in [Configuration](configuration.md#geocodingcredential).
+
+A service that answers 403 when a quota runs out, as Geocode Earth does for its monthly one, looks the
+same as one refusing the key: the lookup's answer is final and is not retried. Watch for `HTTP 403` in
+the log.
 
 ### Lookups that say when to retry
 

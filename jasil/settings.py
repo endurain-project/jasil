@@ -331,8 +331,8 @@ class GeocodingCredential:
         placement: ``"header"`` sends it as a request header, ``"query"`` as a query-string parameter. Prefer
             ``"header"`` where the service takes both: a URL is logged in more places than a header is.
         name: The header or parameter name, such as ``X-Api-Key``. ASCII letters, digits and the other characters
-            a header name may hold; not a name JASIL sends itself (``Host`` and ``User-Agent``, or ``lat``,
-            ``lon`` and ``format``).
+            a header name may hold; not a name JASIL sends itself: the headers ``Host`` and ``User-Agent``, or the
+            parameters ``lat``, ``lon``, ``format``, ``point.lat``, ``point.lon`` and ``size``.
         value: The whole value, including any scheme the service expects (``Bearer <key>``). Printable ASCII with
             no space around it.
     """
@@ -347,15 +347,15 @@ class GeocodingSettings:
     """Reverse-geocoding backend configuration.
 
     Attributes:
-        uri: ``nominatim://host[:port][/path]`` or ``photon://host[:port][/path]``
-            (HTTPS), ``nominatim+http://...`` or ``photon+http://...``
-            (cleartext, for a self-hosted instance on a private network). The
-            scheme names the API the server speaks. The path is what comes
-            before ``/reverse``, in ASCII letters, digits, ``-``, ``.``, ``_``
-            and ``~``. No userinfo, query or fragment. The host passes SSRF
-            validation (see :class:`NetworkSettings`). Unset disables the
-            capability; so does any value that cannot be used, which is logged.
-            Geocoding never fails the platform build.
+        uri: ``nominatim://host[:port][/path]``, ``photon://...`` or
+            ``pelias://...`` (HTTPS), or the same with ``+http``, as in
+            ``photon+http://...`` (cleartext, for a self-hosted instance on a
+            private network). The scheme names the API the server speaks. The
+            path is what comes before ``/reverse``, in ASCII letters, digits,
+            ``-``, ``.``, ``_`` and ``~``. No userinfo, query or fragment. The host
+            passes SSRF validation (see :class:`NetworkSettings`). Unset
+            disables the capability; so does any value that cannot be used,
+            which is logged. Geocoding never fails the platform build.
         rate_limit: Maximum requests per second to the upstream, shared by every process on the platform's
             state (every process on one Redis, or the one process on ``memory://``); ``<= 0`` disables
             throttling, and a rate below one request a day disables geocoding.

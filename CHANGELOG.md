@@ -8,11 +8,12 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
-Geocoding now works with any server that speaks the Nominatim or the Photon API, including one that needs a key or serves requests under a path. **It is breaking for a host that uses geocode.maps.co**: `geocode://` and `GeocodingSettings.api_key` are removed; see **Upgrading**. No migration is added.
+Geocoding now works with any server that speaks the Nominatim, Photon or Pelias API, including one that needs a key or serves requests under a path. **It is breaking for a host that uses geocode.maps.co**: `geocode://` and `GeocodingSettings.api_key` are removed; see **Upgrading**. No migration is added.
 
 ### Added
 
 - **`jasil.settings.GeocodingCredential(placement, name, value)`** and **`GeocodingSettings.credential`**: a secret sent with every geocoding request, in a header or a query parameter of the given name. One that cannot be used, or is combined with a cleartext `+http` scheme, disables geocoding and logs why. See [Servers that need a key or a path](docs/providers-and-backends.md#servers-that-need-a-key-or-a-path).
+- **`pelias://` and `pelias+http://`**, for a server that speaks the Pelias API, such as `pelias://api.geocode.earth/v1`.
 - **`geocoding.uri` takes a path**, such as `photon://app.chibigeo.com/v1/photon`. JASIL appends `/reverse` to it. The rate limit is still shared per service and host, whatever the path.
 
 ### Changed

@@ -305,6 +305,8 @@ class TestGeocodingResolution:
             ("nominatim+http://h.test", "nominatim", False),
             ("photon://h.test", "photon", True),
             ("photon+http://h.test", "photon", False),
+            ("pelias://h.test", "pelias", True),
+            ("pelias+http://h.test", "pelias", False),
         ],
     )
     def test_the_scheme_selects_the_service_and_transport(self, monkeypatch, uri, service, use_https):
@@ -384,7 +386,7 @@ class TestGeocodingCredential:
         )
         return _geocoding(_settings(geocoding=settings.GeocodingSettings(uri=uri, credential=credential)))
 
-    @pytest.mark.parametrize("uri", ["photon://h.test", "nominatim://h.test/v1"])
+    @pytest.mark.parametrize("uri", ["photon://h.test", "nominatim://h.test/v1", "pelias://h.test/v1"])
     @pytest.mark.parametrize(("placement", "name"), [("header", "Authorization"), ("query", "api_key")])
     def test_either_placement_works_with_either_format(self, uri, placement, name, caplog):
         with caplog.at_level("DEBUG"):
@@ -407,6 +409,9 @@ class TestGeocodingCredential:
             {"placement": "query", "name": "lat"},
             {"placement": "query", "name": "lon"},
             {"placement": "query", "name": "format"},
+            {"placement": "query", "name": "point.lat"},
+            {"placement": "query", "name": "point.lon"},
+            {"placement": "query", "name": "size"},
             {"value": ""},
             {"value": None},
             {"value": SECRET + "\n"},

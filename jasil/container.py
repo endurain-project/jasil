@@ -81,6 +81,8 @@ _GEOCODING_SCHEMES = {
     "nominatim+http": ("nominatim", False),
     "photon": ("photon", True),
     "photon+http": ("photon", False),
+    "pelias": ("pelias", True),
+    "pelias+http": ("pelias", False),
 }
 
 #: The path ``geocoding.uri`` may carry: segments of unreserved characters, none of them ``.`` or ``..``.

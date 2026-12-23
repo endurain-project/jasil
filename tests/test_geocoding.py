@@ -226,6 +226,7 @@ class TestUrlBuilding:
         [
             ("nominatim", "format=jsonv2&lat=38.7&lon=-9.1"),
             ("photon", "lat=38.7&lon=-9.1"),
+            ("pelias", "point.lat=38.7&point.lon=-9.1&size=1"),
         ],
     )
     def test_each_service_gets_its_own_query(self, service, expected):
@@ -242,7 +243,7 @@ class TestTheCredential:
         return responses.calls[0].request
 
     @responses.activate
-    @pytest.mark.parametrize("service", ["nominatim", "photon"])
+    @pytest.mark.parametrize("service", ["nominatim", "photon", "pelias"])
     def test_a_header_credential_is_sent_only_in_its_header(self, service):
         request = self._send(GeocodingCredential("header", "X-Api-Key", "secret"), service)
 
@@ -250,12 +251,12 @@ class TestTheCredential:
         assert "secret" not in request.url
 
     @responses.activate
-    @pytest.mark.parametrize("service", ["nominatim", "photon"])
+    @pytest.mark.parametrize("service", ["nominatim", "photon", "pelias"])
     def test_a_query_credential_is_sent_only_in_its_parameter(self, service):
         request = self._send(GeocodingCredential("query", "api_key", "a&b=c"), service)
 
         assert request.params["api_key"] == "a&b=c"
-        assert request.params["lat"] == "38.7"
+        assert "38.7" in request.params.values()
         assert "a&b=c" not in str(request.headers)
 
     @responses.activate
@@ -347,8 +348,66 @@ class TestResponseParsing:
         )
 
     @responses.activate
-    def test_an_empty_photon_feature_list_resolves_to_nothing(self):
-        backend = _geocoder("photon", "https://geo.test/reverse")
+    def test_a_pelias_answer_is_mapped(self):
+        """Its ``country_a`` is a three-letter code, so only ``country_code`` is read."""
+        properties = {
+            "name": "Avenida da Igreja 1",
+            "neighbourhood": "Bairro de Alvalade",
+            "borough": "Alvalade",
+            "locality": "Lisboa",
+            "localadmin": "Lisboa Municipality",
+            "region": "Lisbon District",
+            "macroregion": "Lisboa e Vale do Tejo",
+            "country": "Portugal",
+            "country_a": "PRT",
+            "country_code": "PT",
+            "label": "Avenida da Igreja 1, Lisboa, Portugal",
+        }
+        responses.add(responses.GET, URL, json={"features": [{"properties": properties}]})
+
+        assert _geocoder("pelias").reverse(38.7, -9.1) == GeocodedPlace(
+            locality="Lisboa",
+            sublocality="Alvalade",
+            region="Lisbon District",
+            country="Portugal",
+            country_code="PT",
+            display_name="Avenida da Igreja 1, Lisboa, Portugal",
+        )
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        ("properties", "expected"),
+        [
+            ({"localadmin": "Sintra"}, GeocodedPlace(locality="Sintra")),
+            ({"neighbourhood": "Alfama"}, GeocodedPlace(sublocality="Alfama")),
+            ({"macroregion": "England"}, GeocodedPlace(region="England")),
+            (
+                {"dependency": "Puerto Rico", "dependency_a": "PRI", "country_code": "PR"},
+                GeocodedPlace(country="Puerto Rico", country_code="PR"),
+            ),
+            ({"country": "Portugal", "country_a": "PRT"}, GeocodedPlace(country="Portugal")),
+        ],
+    )
+    def test_a_level_pelias_leaves_out_falls_back_to_the_next_one(self, properties, expected):
+        responses.add(responses.GET, URL, json={"features": [{"properties": properties}]})
+
+        assert _geocoder("pelias").reverse(38.7, -9.1) == expected
+
+    @responses.activate
+    @pytest.mark.parametrize("service", ["photon", "pelias"])
+    @pytest.mark.parametrize("features", ["nonsense", [None], [{"properties": None}]])
+    def test_a_malformed_feature_list_resolves_to_nothing(self, service, features, caplog):
+        responses.add(responses.GET, URL, json={"features": features})
+
+        with caplog.at_level("ERROR"):
+            assert _geocoder(service).reverse(38.7, -9.1) is None
+
+        assert "failed" in caplog.text
+
+    @responses.activate
+    @pytest.mark.parametrize("service", ["photon", "pelias"])
+    def test_an_empty_feature_list_resolves_to_nothing(self, service):
+        backend = _geocoder(service)
         responses.add(responses.GET, "https://geo.test/reverse", json={"features": []})
 
         assert backend.reverse(38.7, -9.1) is None
