@@ -18,27 +18,47 @@ import threading
 from collections.abc import Generator
 from contextlib import contextmanager
 
-__all__ = ["job_lease", "lease_lost"]
+__all__ = ["LeaseLostError", "job_lease", "lease_lost", "raise_if_lease_lost"]
 
 _lease_lost: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
     "jasil_job_lease_lost", default=None
 )
 
 
+class LeaseLostError(Exception):
+    """Raised by :func:`raise_if_lease_lost` to end a handler whose job lost its lease before the work was done.
+
+    The runner treats it as any other failure: the job is retried with backoff, or left alone when another
+    worker has taken it.
+    """
+
+
 def lease_lost() -> bool:
     """Whether the durable job running in this context has lost its lease.
 
-    A handler that loops, or sends several messages, should check this between
-    units of work and return early. The result of a run whose job was taken by
-    another worker is discarded, but its side effects are not. A job abandoned
-    past ``jobs.max_runtime_seconds`` is signalled too, yet its result is still
-    recorded if this worker holds the claim when the handler returns.
+    A handler with work left must not answer True by returning: this worker may still hold the claim (the
+    job outran ``jobs.max_runtime_seconds``, or its renewals failed), and a normal return then marks the job
+    completed. :func:`raise_if_lease_lost` ends the handler safely; use this one to clean up first.
 
     Returns:
         True once the lease is gone. Always False outside a durable job.
     """
     event = _lease_lost.get()
     return event is not None and event.is_set()
+
+
+def raise_if_lease_lost() -> None:
+    """End the handler if the durable job running in this context has lost its lease.
+
+    A handler that loops, or has several side effects, calls this between units of work. The job is then
+    retried, unless another worker has taken it and is running it already. Does nothing while the lease is
+    held, and outside a durable job.
+
+    Raises:
+        LeaseLostError: Once the lease is gone.
+    """
+    if lease_lost():
+        raise LeaseLostError("the job's lease was lost before the handler finished")
 
 
 @contextmanager

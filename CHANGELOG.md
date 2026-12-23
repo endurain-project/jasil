@@ -16,6 +16,7 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 - **`pelias://` and `pelias+http://`**, for a server that speaks the Pelias API, such as `pelias://api.geocode.earth/v1`.
 - **`geocoding.uri` takes a path**, such as `photon://app.chibigeo.com/v1/photon`. JASIL appends `/reverse` to it. The rate limit is still shared per service and host, whatever the path.
 - **`lock_uri="mysql-named://"`**, a coordination lock for MySQL and MariaDB, built on `GET_LOCK`. Until now a deployment of several processes on those databases had no lock that worked: `noop://` is refused there and `postgres-advisory://` runs PostgreSQL functions. See [LockProvider](docs/providers-and-backends.md#lockprovider).
+- **`jasil.jobs.raise_if_lease_lost()`** and the **`LeaseLostError`** it raises: a handler that loops calls it between units of work, to stop once its job has lost its lease and have the job retried. See [Long-running handlers](docs/durable-jobs.md#long-running-handlers).
 
 ### Changed
 
@@ -36,6 +37,7 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 
 - **Deleting a key too long for the filesystem from a plain storage area does nothing**, like deleting any other missing object. It raised `StorageBackendUnavailableError` marked transient, so a job that retries an outage retried it for nothing.
 - **On MySQL and MariaDB, audit maintenance no longer takes a partitioned log for a plain table when its account lost the `EXECUTE` grants**, as it does when `rev0015` recreates the procedures. `ensure_partitions()` returned without creating a partition, and each retention pass recorded an `audit.retention.prune` entry for a prune that then failed. Both now fail with the server's `execute command denied`.
+- **The documentation no longer tells a handler to return when `lease_lost()` is true.** The signal also fires when the job outran `jobs.max_runtime_seconds` or its lease renewals failed. The worker may still hold the job then, so returning marked it completed with work left undone, without a retry or an error; see **Upgrading**.
 
 ### Upgrading
 
@@ -44,6 +46,7 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
   - From this release `ensure_partitions()` raises instead, so a host that calls it at startup does not start until the grants are back. As before, call it as the maintenance role or the owner of the tables: the runtime role may not update `jasil_instance`.
   - Not affected: PostgreSQL, SQLite, and accounts that own the procedures or hold `EXECUTE` on the whole database.
 - **A host on MySQL or MariaDB that sets `lock_uri="postgres-advisory://"`** changes it to `mysql-named://`, or it does not start. Its scheduled retention and audit maintenance have not run so far, so the first run may have a backlog to delete; if audit partitions ran out meanwhile, call `jasil.audit.ensure_partitions()` at startup, before anything writes an audit row.
+- **A host with durable handlers that return when `jasil.jobs.lease_lost()` is true** replaces the check with `jasil.jobs.raise_if_lease_lost()`. On an earlier release, raise any exception there instead. A handler that catches the `MailError` of kind `lease_lost` lets it propagate.
 - **A host on geocode.maps.co** replaces `GeocodingSettings(uri="geocode://", api_key=key)` with:
 
   ```python

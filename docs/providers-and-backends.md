@@ -896,7 +896,7 @@ A `MailError` also tells a host what to do next without parsing its message:
 | `tls_failed` | The TLS handshake failed. | Check the relay's certificate and name. |
 | `connection_lost` | The connection broke, or a reply over 64 KiB ended it, after the session was established. | Retry, unless `delivery_unknown`. |
 | `deadline` | The send ran past `MAIL_SEND_DEADLINE_SECONDS`. | Retry, unless `delivery_unknown`. |
-| `lease_lost` | The durable job lost its lease; nothing was sent. | None: another worker owns the job. |
+| `lease_lost` | The durable job lost its lease; nothing was sent. | Let it propagate, so the job is retried unless another worker has taken it. Returning can mark it completed. |
 | `settings_unavailable` | Runtime mail settings could not be loaded or verified. | Retry later. |
 | `not_configured` | No backend is configured (`MailNotConfiguredError`). | Configure `mail.uri`. |
 | `other` | Anything else, and a `MailError` raised without a kind. | Treat by `status`. |

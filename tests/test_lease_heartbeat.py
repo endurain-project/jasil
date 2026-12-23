@@ -22,6 +22,7 @@ from jasil._core.limits import MAX_JOB_BATCH_SIZE
 from jasil.backends.clock_system import SystemClock
 from jasil.backends.mail_memory import MemoryMail
 from jasil.events import new_event
+from jasil.jobs import LeaseLostError, raise_if_lease_lost
 from jasil.jobs import lease_lost as public_lease_lost
 from jasil.jobs.heartbeat import LeaseKeeper
 from jasil.jobs.models import JobWorker, ProcessingJob
@@ -884,6 +885,103 @@ class TestLeaseLostSignal:
 
         assert seen == [False]
         assert lease_lost() is False, "the binding does not leak past the handler"
+
+
+class TestRaiseIfLeaseLost:
+    """Returning early marks the job completed, so a handler that stops with work left has to raise."""
+
+    def test_it_does_nothing_outside_a_job(self):
+        raise_if_lease_lost()
+
+    def test_it_raises_only_once_the_lease_is_lost(self):
+        lost = threading.Event()
+
+        with job_lease(lost):
+            raise_if_lease_lost()
+            lost.set()
+            with pytest.raises(LeaseLostError, match="lease was lost"):
+                raise_if_lease_lost()
+
+    @staticmethod
+    def _send_five(sent, interrupt):
+        """A handler that sends five messages, skips the ones already sent, and is interrupted after two."""
+
+        def handle(_event):
+            for recipient in range(5):
+                if recipient in sent:
+                    continue
+                raise_if_lease_lost()
+                sent.append(recipient)
+                if len(sent) == 2:
+                    interrupt()
+
+        return handle
+
+    def _assert_retried_to_the_end(self, runner, clock, db, sent):
+        job = _job(db, "s")
+        assert sent == [0, 1]
+        assert job.status == jobs_crud.STATUS_PENDING
+        assert job.last_error.startswith("LeaseLostError: ")
+
+        clock.advance(CAP)  # past the backoff
+        runner.run_once()
+
+        assert sent == [0, 1, 2, 3, 4]
+        assert _job(db, "s").status == jobs_crud.STATUS_COMPLETED
+
+    def test_a_job_stopped_past_the_runtime_cap_is_retried(self, runner, registry, clock, db):
+        sent = []
+
+        def outrun_the_cap():
+            clock.advance(CAP + 1)
+            runner.leases.renew()
+
+        registry.register("activity.created", "s", self._send_five(sent, outrun_the_cap))
+        _enqueue(db, "s")
+
+        runner.run_once()
+
+        self._assert_retried_to_the_end(runner, clock, db, sent)
+
+    def test_a_job_stopped_by_failed_renewals_is_retried(self, runner, registry, clock, db, monkeypatch):
+        sent = []
+
+        def lose_the_database():
+            def refuse():
+                raise RuntimeError("database unreachable")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(runner.leases, "_session_factory", refuse)
+                for _ in range(LEASE // INTERVAL):
+                    clock.advance(INTERVAL)
+                    with contextlib.suppress(RuntimeError):
+                        runner.leases.renew()
+
+        registry.register("activity.created", "s", self._send_five(sent, lose_the_database))
+        _enqueue(db, "s")
+
+        runner.run_once()
+
+        self._assert_retried_to_the_end(runner, clock, db, sent)
+
+    def test_a_job_another_worker_took_is_left_to_that_worker(self, runner, registry, clock, db):
+        sent = []
+
+        def let_another_worker_take_it():
+            clock.advance(LEASE + 1)
+            jobs_crud.reclaim_expired_leases(now=clock.now(), db=db)
+            clock.advance(CAP)
+            jobs_crud.claim_jobs(worker_id="worker-2", limit=1, lease_seconds=LEASE, now=clock.now(), db=db)
+            runner.leases.renew()
+
+        registry.register("activity.created", "s", self._send_five(sent, let_another_worker_take_it))
+        _enqueue(db, "s")
+
+        runner.run_once()
+
+        job = _job(db, "s")
+        assert sent == [0, 1]
+        assert (job.status, job.locked_by) == (jobs_crud.STATUS_CLAIMED, "worker-2")
 
 
 class TestMailHonoursTheSignal:
