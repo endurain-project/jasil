@@ -331,8 +331,9 @@ class GeocodingCredential:
         placement: ``"header"`` sends it as a request header, ``"query"`` as a query-string parameter. Prefer
             ``"header"`` where the service takes both: a URL is logged in more places than a header is.
         name: The header or parameter name, such as ``X-Api-Key``. ASCII letters, digits and the other characters
-            a header name may hold; not a name JASIL sends itself: the headers ``Host`` and ``User-Agent``, or the
-            parameters ``lat``, ``lon``, ``format``, ``point.lat``, ``point.lon`` and ``size``.
+            a header name may hold; not one reserved for the request itself: the headers ``Host``,
+            ``User-Agent``, ``Content-Length``, ``Transfer-Encoding`` and ``Connection``, or the parameters ``lat``,
+            ``lon``, ``format``, ``point.lat``, ``point.lon`` and ``size``.
         value: The whole value, including any scheme the service expects (``Bearer <key>``). Printable ASCII with
             no space around it.
     """

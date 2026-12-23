@@ -126,7 +126,7 @@ sink.
 | Field | Default | Meaning |
 |---|---|---|
 | `placement` | required | `"header"` or `"query"`: where the server expects the secret. Prefer `"header"` where it takes both, since a URL reaches more logs. |
-| `name` | required | The header or query parameter name. There is no default, because services differ. Refused when it is not a valid header name, or is one JASIL sends itself: the headers `Host` and `User-Agent`, or the parameters `lat`, `lon`, `format`, `point.lat`, `point.lon` and `size`. |
+| `name` | required | The header or query parameter name. There is no default, because services differ. Refused when it is not a valid header name, or is reserved for the request itself: the headers `Host`, `User-Agent`, `Content-Length`, `Transfer-Encoding` and `Connection`, or the parameters `lat`, `lon`, `format`, `point.lat`, `point.lon` and `size`. |
 | `value` | required | The whole value, including a scheme such as `Bearer`. Printable ASCII with no space around it. Not shown in `repr`. |
 
 A credential is never sent in cleartext: with a `+http` scheme it disables geocoding, so a
