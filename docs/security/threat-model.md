@@ -47,8 +47,13 @@ whenever configuration is.
   upstream, and one dripping a byte at a time is not cut off at the deadline. The
   same holds for the SMTP deadline below.
 - Failures are logged by exception type and status code only. The `requests`
-  error message embeds the request URL, and one supported service carries its
-  API key in that URL's query string.
+  error message embeds the request URL, which carries the coordinates and a
+  credential with `placement="query"`.
+- A `GeocodingCredential` is never sent in cleartext (a `+http` scheme with one
+  disables geocoding) nor to a redirect target, and a `.netrc` login for the host
+  does not replace a header credential. One with a line break or another character
+  a header may not hold is refused, so it cannot add a header of its own. The
+  startup line names the host without its path, which may hold a token.
 
 **Escape hatch.** `NetworkSettings.ssrf_allowed_hosts` exempts hostnames and
 CIDRs so a self-hosted instance on a private network stays reachable. Every use
@@ -70,10 +75,11 @@ resolves to — including a cloud metadata endpoint — and taking one logs at
 - `socket.getaddrinfo` takes no timeout, so resolution is bounded by your
   resolver configuration rather than by JASIL. At startup this shows up as a
   slow boot rather than a hung request.
-- `urllib3` logs each request line at `DEBUG`, query string included, and
-  geocode.maps.co takes its `api_key` and the coordinates there. JASIL keeps them out
-  of its own log lines, but a host that turns the root logger to `DEBUG` writes them. Keep
-  `urllib3` at `INFO` or above in production.
+- `urllib3` logs each request line at `DEBUG`: the path, and the query string with the
+  coordinates and a credential with `placement="query"`. JASIL keeps them out of its own
+  log lines, but a host that turns the root logger to `DEBUG` writes them. Keep `urllib3`
+  at `INFO` or above in production, and send a credential in a header where the service
+  takes one.
 - The text an upstream returns is untrusted: a place name longer than 256
   characters (1024 for `display_name`) or containing a control character is
   dropped, not passed on.

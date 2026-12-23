@@ -23,7 +23,7 @@ modules:
 | `jasil.events` | `Event`, `new_event`, `META_REQUEST_ID`, `META_SCOPE`, `INITIAL_SCHEMA_VERSION`, `MAX_EVENT_ID_LENGTH`, `MAX_EVENT_TYPE_LENGTH`, `MAX_SOURCE_LENGTH`. |
 | `jasil.event_versioning` | `VersionedPayload`, `parse_payload`, `UnsupportedEventVersionError`. |
 | `jasil.profile` | `DeploymentProfile`, `JobWorkerMode`, `parse_profile`, `parse_job_worker_mode`, `classify_state_uri` with its `StateBackendKind`, `DeploymentTopology` (`multi_process`, `multi_node`, `multi_process_causes`) and `resolve_topology`. |
-| `jasil.settings` | The settings dataclasses and `configure` / `get_settings` / `is_configured`, `RuntimeSources`, and `mail_problems` with `MailProblem` and `MailProblemCode` (the set of codes may grow in a minor release; a code is never renamed or reused). |
+| `jasil.settings` | The settings dataclasses (`GeocodingCredential` included) and `configure` / `get_settings` / `is_configured`, `RuntimeSources`, and `mail_problems` with `MailProblem` and `MailProblemCode` (the set of codes may grow in a minor release; a code is never renamed or reused). |
 | `jasil.orm` | `map_models`, `configure_sessionmaker`, `get_sessionmaker`, `get_engine`, `is_models_mapped`, `is_sessionmaker_configured`, `Base`, `jasil_table_names`, `legacy_table_names`, `is_database_unavailable` (which errors it returns True for may change in a minor release). |
 | `jasil.correlation` | `configure_provider`, `correlation_scope`, `get_correlation_id`, `set_correlation_id`. |
 | `jasil.container` | `Platform`, `build_platform` (including its `sources` parameter). |
@@ -157,8 +157,8 @@ wiring and tests:
 - The limit constants and helpers a public module imports from `jasil._core`:
   `MAX_AUDIT_*`, `MAX_JOB_BATCH_SIZE`, `MAX_PARTITION_DAYS_AHEAD` and
   `MAX_RETENTION_DAYS` in `jasil.settings`, `MAX_DASHBOARD_*` and `check_limit` in
-  `jasil.admin`, `MAX_KEY_LENGTH` in `jasil.providers`, and `SMTP_PORTS` and
-  `resolve_reverse_endpoint` in `jasil.container`.
+  `jasil.admin`, `MAX_KEY_LENGTH` in `jasil.providers`, and `SMTP_PORTS`,
+  `credential_rejection_reason` and `resolve_reverse_endpoint` in `jasil.container`.
   Their values are described in the configuration page; the names are not covered.
 - `jasil.testing.DEFAULT_NOW`, `jasil.jobs.registry.normalize_queue_selector` and
   `JobHandler`, and the `profile`, `web_workers` and `job_worker_mode` fields of

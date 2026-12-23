@@ -195,8 +195,10 @@ through.
       Route the `jasil.*` loggers wherever your application logs go.
 - [ ] Do not run production at `DEBUG`. The debug lines name every event
       published and every job batch claimed, and at `DEBUG` the `urllib3` logger
-      writes each geocoding request line, with the coordinates and, for
-      `geocode://`, the API key in its query string.
+      writes each geocoding request line, with the coordinates and any
+      credential sent in the query string.
+- [ ] Give `GeocodingCredential` `placement="header"` where the service takes the
+      key in a header, so it never becomes part of a URL.
 - [ ] Log wording, levels and structured fields are not covered by SemVer. Re-check
       every alert built on one (the ones named on this page included) when you
       upgrade. See [API stability](../api-stability.md#log-messages).

@@ -23,6 +23,7 @@ production mystery.
 """
 
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
@@ -37,7 +38,12 @@ from jasil.backends.clock_system import SystemClock
 from jasil.backends.events_inprocess import InProcessEventBus
 from jasil.backends.events_none import NullEventBus
 from jasil.backends.events_redis import RedisStreamEventBus
-from jasil.backends.geocoding_http import HttpGeocoding, NullGeocoding, resolve_reverse_endpoint
+from jasil.backends.geocoding_http import (
+    HttpGeocoding,
+    NullGeocoding,
+    credential_rejection_reason,
+    resolve_reverse_endpoint,
+)
 from jasil.backends.isolation_inline import InlineIsolation
 from jasil.backends.isolation_process import ProcessIsolation
 from jasil.backends.lock_noop import NoopLock
@@ -75,8 +81,10 @@ _GEOCODING_SCHEMES = {
     "nominatim+http": ("nominatim", False),
     "photon": ("photon", True),
     "photon+http": ("photon", False),
-    "geocode": ("geocode", True),
 }
+
+#: The path ``geocoding.uri`` may carry: segments of unreserved characters, none of them ``.`` or ``..``.
+_GEOCODING_PATH_PREFIX = re.compile(r"(?:/(?!\.{1,2}(?:/|\Z))[A-Za-z0-9._~-]+)*")
 
 
 @dataclass(frozen=True)
@@ -445,9 +453,9 @@ def _build_geocoding(
     """Resolve the reverse-geocoding backend, falling back to a no-op.
 
     Unlike the other capabilities this never raises on a bad configuration:
-    geocoding is optional enrichment, so an unsupported scheme, an unset API
-    key, or a host that fails SSRF validation disables the capability rather than
-    preventing the application from starting.
+    geocoding is optional enrichment, so an unsupported scheme, an unusable
+    credential, or a host that fails SSRF validation disables the capability
+    rather than preventing the application from starting.
 
     Because a disabled capability is otherwise invisible — lookups simply return
     nothing and nothing says why — every outcome is logged at
@@ -495,45 +503,44 @@ def _build_geocoding(
             ", ".join(_GEOCODING_SCHEMES),
         )
         return NullGeocoding()
-    if "@" in parts.netloc or parts.path.strip("/") or parts.query or parts.fragment:
+    path_prefix = parts.path.rstrip("/")
+    if "@" in parts.netloc or parts.query or parts.fragment or not _GEOCODING_PATH_PREFIX.fullmatch(path_prefix):
         logger.warning(
-            "geocoding.uri must be scheme://host[:port] with no userinfo, path, query or fragment; reverse geocoding is disabled"
+            "geocoding.uri must be scheme://host[:port][/path] with a plain path and no userinfo, query or fragment; "
+            "reverse geocoding is disabled"
         )
+        return NullGeocoding()
+    if not parts.netloc:
+        logger.warning("geocoding.uri has no host; reverse geocoding is disabled")
         return NullGeocoding()
 
     service, use_https = _GEOCODING_SCHEMES[parts.scheme]
-    if service == "geocode":
-        if parts.netloc:
-            logger.warning("geocoding.uri for geocode:// takes no host; reverse geocoding is disabled")
+    if geo.credential is not None:
+        rejection = credential_rejection_reason(geo.credential, use_https=use_https)
+        if rejection is not None:
+            logger.warning("geocoding.credential %s; reverse geocoding is disabled", rejection)
             return NullGeocoding()
-        if not geo.api_key:
-            logger.warning("geocoding.uri is geocode:// but no geocoding.api_key is set; reverse geocoding is disabled")
-            return NullGeocoding()
-        # Fixed, vendor-operated host — nothing operator-supplied to validate.
-        base_url = "https://geocode.maps.co/reverse"
-        api_key = geo.api_key
-    else:
-        if not parts.netloc:
-            logger.warning("geocoding.uri has no host; reverse geocoding is disabled")
-            return NullGeocoding()
-        # Logs its own reason when it rejects the host.
-        resolved, reason = resolve_reverse_endpoint(
-            parts.netloc, use_https=use_https, allowed_hosts=settings.network.ssrf_allowed_hosts
-        )
-        if resolved is None:
-            if retry_unresolved and network.is_unresolvable(reason):
-                raise TransientBuildError("geocoding host could not be resolved")
-            return NullGeocoding()
-        base_url = resolved
-        api_key = None
 
-    logger.info("Reverse geocoding enabled via %s (%s), rate limit %s/s", service, base_url, geo.rate_limit)
+    # Logs its own reason when it rejects the host.
+    base_url, reason = resolve_reverse_endpoint(
+        parts.netloc,
+        use_https=use_https,
+        path_prefix=path_prefix,
+        allowed_hosts=settings.network.ssrf_allowed_hosts,
+    )
+    if base_url is None:
+        if retry_unresolved and network.is_unresolvable(reason):
+            raise TransientBuildError("geocoding host could not be resolved")
+        return NullGeocoding()
+
+    # The host without the path, which may carry an access token.
+    logger.info("Reverse geocoding enabled via %s (%s), rate limit %s/s", service, parts.netloc, geo.rate_limit)
     return HttpGeocoding(
         service,
         base_url,
         state=state,
         clock=clock,
-        api_key=api_key,
+        credential=geo.credential,
         min_interval_seconds=min_interval,
         user_agent=geo.user_agent,
     )

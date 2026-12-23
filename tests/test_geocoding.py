@@ -39,6 +39,7 @@ from jasil.backends.geocoding_http import (
 )
 from jasil.backends.state_memory import MemoryState
 from jasil.providers import GeocodedPlace, GeocodingOutcome, GeocodingProvider, StateBackendUnavailableError
+from jasil.settings import GeocodingCredential
 from jasil.testing import FixedClock
 
 # Windows: shutdown() does not wake a thread blocked in recv(), so the watchdog cannot interrupt a read there; only the per-read timeout bounds one.
@@ -119,6 +120,18 @@ class TestEndpointConstruction:
         assert resolve_reverse_endpoint("geo.example.com:8080", use_https=True)[0] == (
             "https://geo.example.com:8080/reverse"
         )
+
+    @pytest.mark.parametrize(
+        ("address", "use_https", "scheme"), [(PUBLIC_IP, True, "https"), (PRIVATE_IP, False, "http")]
+    )
+    def test_a_path_prefix_goes_before_the_reverse_path(self, resolves_to, address, use_https, scheme):
+        resolves_to(address)
+
+        endpoint = resolve_reverse_endpoint(
+            "geo.test", use_https=use_https, path_prefix="/v1/photon", allowed_hosts=["10.0.0.0/8"]
+        )[0]
+
+        assert endpoint == f"{scheme}://geo.test/v1/photon/reverse"
 
     def test_http_to_a_public_host_is_refused(self, resolves_to, caplog):
         """Cleartext would expose the coordinates on the internet; it is for a private instance only."""
@@ -220,16 +233,41 @@ class TestUrlBuilding:
 
         assert backend._build_url(38.7, -9.1) == f"https://geo.test/reverse?{expected}"
 
-    def test_the_api_key_is_sent_where_one_is_required(self):
-        backend = _geocoder("geocode", "https://geo.test/reverse", api_key="secret")
 
-        assert "api_key=secret" in backend._build_url(38.7, -9.1)
+class TestTheCredential:
+    @staticmethod
+    def _send(credential, service="photon"):
+        responses.add(responses.GET, URL, json={})
+        _geocoder(service, credential=credential).reverse(38.7, -9.1)
+        return responses.calls[0].request
 
-    def test_a_missing_api_key_still_produces_a_url(self):
-        """The container refuses this combination; the backend must not crash on it."""
-        backend = _geocoder("geocode", "https://geo.test/reverse")
+    @responses.activate
+    @pytest.mark.parametrize("service", ["nominatim", "photon"])
+    def test_a_header_credential_is_sent_only_in_its_header(self, service):
+        request = self._send(GeocodingCredential("header", "X-Api-Key", "secret"), service)
 
-        assert "api_key=" in backend._build_url(38.7, -9.1)
+        assert request.headers["X-Api-Key"] == "secret"
+        assert "secret" not in request.url
+
+    @responses.activate
+    @pytest.mark.parametrize("service", ["nominatim", "photon"])
+    def test_a_query_credential_is_sent_only_in_its_parameter(self, service):
+        request = self._send(GeocodingCredential("query", "api_key", "a&b=c"), service)
+
+        assert request.params["api_key"] == "a&b=c"
+        assert request.params["lat"] == "38.7"
+        assert "a&b=c" not in str(request.headers)
+
+    @responses.activate
+    def test_a_netrc_entry_does_not_replace_the_authorization_header(self, monkeypatch, tmp_path):
+        """``requests`` writes a netrc login over an ``Authorization`` header passed as a plain header."""
+        netrc = tmp_path / "netrc"
+        netrc.write_text("machine geo.test login someone password else\n")
+        monkeypatch.setenv("NETRC", str(netrc))
+
+        request = self._send(GeocodingCredential("header", "Authorization", "Bearer secret"))
+
+        assert request.headers["Authorization"] == "Bearer secret"
 
 
 class TestResponseParsing:
@@ -458,22 +496,24 @@ class TestFailuresNeverPropagate:
 
 
 class TestTheFailureLogIsRedacted:
-    """``requests`` puts the request URL in its error messages, and one service
-    carries the API key in that URL's query string. So neither the message nor a
-    traceback may reach the log, however useful they would be.
+    """``requests`` puts the request URL in its error messages, and a query
+    credential is part of that URL. So neither the message nor a traceback may
+    reach the log, however useful they would be.
     """
 
     @responses.activate
     @pytest.mark.parametrize("status", [401, 403, 429, 500])
-    def test_the_api_key_never_reaches_the_log(self, status, caplog):
-        backend = _geocoder("geocode", "https://geo.test/reverse", api_key="super-secret-key")
+    @pytest.mark.parametrize(("placement", "name"), [("header", "X-Api-Key"), ("query", "api_key")])
+    def test_the_credential_never_reaches_the_log(self, placement, name, status, caplog):
+        backend = _geocoder(credential=GeocodingCredential(placement, name, "super-secret-key"))
         responses.add(responses.GET, "https://geo.test/reverse", status=status, json={})
 
-        with caplog.at_level("ERROR"):
+        with caplog.at_level("DEBUG"):
             assert backend.reverse(38.7, -9.1) is None
 
+        assert "failed" in caplog.text
         assert "super-secret-key" not in caplog.text
-        assert "api_key" not in caplog.text
+        assert name not in caplog.text
 
     @responses.activate
     def test_the_status_code_survives_the_redaction(self, caplog):
@@ -723,6 +763,12 @@ class TestTheRateGate:
         upper, lower = _geocoder(base_url="https://GEO.test/reverse"), _geocoder()
 
         assert (upper._gate_key, upper._back_off_key) == (lower._gate_key, lower._back_off_key)
+
+    def test_two_paths_on_one_host_share_the_budget(self):
+        """A provider limits a host or an account, not a path."""
+        prefixed, bare = _geocoder(base_url="https://geo.test/v1/reverse"), _geocoder()
+
+        assert (prefixed._gate_key, prefixed._back_off_key) == (bare._gate_key, bare._back_off_key)
 
     @responses.activate
     def test_a_back_off_recorded_while_waiting_for_a_slot_stops_the_request(self, monkeypatch):

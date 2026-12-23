@@ -8,6 +8,36 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
+Geocoding now works with any server that speaks the Nominatim or the Photon API, including one that needs a key or serves requests under a path. **It is breaking for a host that uses geocode.maps.co**: `geocode://` and `GeocodingSettings.api_key` are removed; see **Upgrading**. No migration is added.
+
+### Added
+
+- **`jasil.settings.GeocodingCredential(placement, name, value)`** and **`GeocodingSettings.credential`**: a secret sent with every geocoding request, in a header or a query parameter of the given name. One that cannot be used, or is combined with a cleartext `+http` scheme, disables geocoding and logs why. See [Servers that need a key or a path](docs/providers-and-backends.md#servers-that-need-a-key-or-a-path).
+- **`geocoding.uri` takes a path**, such as `photon://app.chibigeo.com/v1/photon`. JASIL appends `/reverse` to it. The rate limit is still shared per service and host, whatever the path.
+
+### Changed
+
+- The startup line that reports geocoding as enabled names the host, no longer the whole URL.
+
+### Removed
+
+- **The `geocode://` scheme.** geocode.maps.co speaks the Nominatim API, so it is now `nominatim://geocode.maps.co`.
+- **`GeocodingSettings.api_key`**, replaced by `credential`.
+
+### Upgrading
+
+- **A host on geocode.maps.co** replaces `GeocodingSettings(uri="geocode://", api_key=key)` with:
+
+  ```python
+  GeocodingSettings(
+      uri="nominatim://geocode.maps.co",
+      credential=GeocodingCredential(placement="header", name="Authorization", value=f"Bearer {key}"),
+  )
+  ```
+
+  `placement="query", name="api_key", value=key` sends the key where earlier releases did. The host is now resolved and checked while the platform is built, like any other, so that needs working DNS.
+- **A host that passes `api_key` for Nominatim or Photon** drops the argument. It was ignored; a `credential` is sent to whichever server `uri` names.
+
 ## [0.32.0] - 2026-12-22
 
 This release lets a host detect a standalone worker whose loop is stuck, so an orchestrator can restart it. It is additive, and there is no migration to run.

@@ -686,7 +686,7 @@ expires keys and answers `TIME` from `time.time()`, so a test of Redis timing pa
 | Backend | Notes |
 |---|---|
 | `NullGeocoding` | Resolves nothing. Selected when geocoding is unconfigured or misconfigured. |
-| `HttpGeocoding` | Nominatim, Photon, or geocode.maps.co, chosen by the `geocoding.uri` scheme: `nominatim://`, `photon://` or `geocode://`, and `nominatim+http://` or `photon+http://` for a cleartext instance on a private network. Requires the `geocoding` extra. |
+| `HttpGeocoding` | Any server that speaks the Nominatim or the Photon API, chosen by the `geocoding.uri` scheme: `nominatim://` or `photon://`, and `nominatim+http://` or `photon+http://` for a cleartext instance on a private network. Requires the `geocoding` extra. |
 
 `reverse(latitude, longitude)` returns a `GeocodedPlace` or `None`. Its fields are
 administrative levels, filled the same way whichever service answered:
@@ -694,6 +694,30 @@ administrative levels, filled the same way whichever service answered:
 `region` (state or province), `country`, `country_code` (ISO 3166-1 alpha-2) and
 `display_name` (where the service supplies one). Map them onto your own
 vocabulary in your own code.
+
+### Servers that need a key or a path
+
+The scheme says which API the server speaks. The host, the path before `/reverse` and the
+credential are configuration, so a hosted service needs no backend of its own:
+
+```python
+from jasil.settings import GeocodingCredential, GeocodingSettings
+
+# ChibiGeo: the Photon API under a path, with the key in a header.
+chibigeo = GeocodingSettings(
+    uri="photon://app.chibigeo.com/v1/photon",
+    credential=GeocodingCredential(placement="header", name="X-Api-Key", value=api_key),
+)
+
+# geocode.maps.co: the Nominatim API, with a bearer token.
+maps_co = GeocodingSettings(
+    uri="nominatim://geocode.maps.co",
+    credential=GeocodingCredential(placement="header", name="Authorization", value=f"Bearer {api_key}"),
+)
+```
+
+Use `placement="query"` for a service that takes its key only in the query string. The fields and
+what is refused are in [Configuration](configuration.md#geocodingcredential).
 
 ### Lookups that say when to retry
 
@@ -736,7 +760,7 @@ a final `GeocodingOutcome(None, None)`.
 
 `geocoding.rate_limit` is enforced by a [rate gate](#rate-gates) in the platform's
 state, under `jasil:geocoding:gate:{service}:{host}`, where host is the upstream's
-`host[:port]`, lower-cased. Every backend for the same upstream on the same state
+`host[:port]`, lower-cased, without the path. Every backend for the same upstream on the same state
 shares one budget:
 
 - With Redis state, every process on that Redis, API replicas and workers alike,
@@ -786,7 +810,7 @@ client. Each lookup reads the back-off with one `index_range`, again after any
 wait for its slot.
 
 Geocoding is the one capability that never fails startup: an unsupported
-scheme, a missing API key, or a host that fails SSRF validation disables the
+scheme, an unusable credential, or a host that fails SSRF validation disables the
 capability and logs why, rather than preventing the application from starting.
 "Disabled" is an explicit backend so callers never branch on whether the
 capability exists.
