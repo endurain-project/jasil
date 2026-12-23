@@ -141,6 +141,12 @@ docs = [
     "mkdocs-material>=9.8.2",
     "mkdocstrings[python]>=1.0.8",
 ]
+# The tools the publish workflow runs on a build. Kept apart from ``dev``, which no release needs them for; the
+# lockfile pins them with everything they pull in, and Dependabot moves them.
+release = [
+    "cyclonedx-bom>=9.0.2",
+    "twine>=7.0.0",
+]
 
 [tool.uv]
 # A floor plus a minor-series ceiling rather than an exact pin: an exact

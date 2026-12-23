@@ -87,8 +87,10 @@ jobs:
       - name: Build sdist and wheel
         run: uv build --no-sources
 
+      # The release tools come from the lockfile, in an environment of their own
+      # that leaves the synced one alone.
       - name: Verify package metadata renders on PyPI
-        run: uvx twine check --strict dist/*
+        run: uv run --isolated --frozen --only-group release twine check --strict dist/*
 
       # Prove the wheel is self-contained: install it into a clean environment
       # with no dev groups and no optional extras, then import and assemble it
@@ -110,7 +112,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-metadata
-          uvx --from cyclonedx-bom cyclonedx-py environment "$RUNNER_TEMP/smoke" \
+          uv run --isolated --frozen --only-group release \
+            cyclonedx-py environment "$RUNNER_TEMP/smoke" \
             --output-format json --output-file release-metadata/jasil-sbom.cdx.json
 
       - name: Generate checksums
