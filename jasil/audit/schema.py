@@ -97,7 +97,7 @@ class AuditFilters(BaseModel):
 
     The time range is always bounded: ``to_ts`` defaults to now and ``from_ts`` to 24 hours before
     ``to_ts``, and :func:`jasil.audit.list_entries` refuses a range longer than 31 days, so the database
-    can prune partitions.
+    can prune partitions. A name that is not one of these filters is refused, never ignored.
 
     Attributes:
         action_ids: Match any of these action ids.
@@ -117,6 +117,8 @@ class AuditFilters(BaseModel):
         from_ts: Earliest ``occurred_at``, inclusive.
         to_ts: Latest ``occurred_at``, inclusive.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     action_ids: list[str] | None = None
     categories: list[str] | None = None
