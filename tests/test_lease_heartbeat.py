@@ -25,7 +25,7 @@ from jasil.events import new_event
 from jasil.jobs import LeaseLostError, raise_if_lease_lost
 from jasil.jobs import lease_lost as public_lease_lost
 from jasil.jobs.heartbeat import LeaseKeeper
-from jasil.jobs.models import JobWorker, ProcessingJob
+from jasil.jobs.models import JobAttempt, JobWorker, ProcessingJob
 from jasil.jobs.registry import JobHandlerRegistry
 from jasil.jobs.runner import JobRunner
 from jasil.jobs.worker import WorkerHeartbeat, WorkerTelemetry, run_worker
@@ -876,6 +876,63 @@ class _RenewsAfterTheFirstRead:
 
     def __getattr__(self, name):
         return getattr(self._session, name)
+
+
+class _AbandonsAfterTheAttemptIsRead:
+    """A session after whose first read of the attempt the heartbeat, on a session of its own, closes it as abandoned.
+
+    The heartbeat waits for a row the outcome write has locked; here it skips one, so that the test cannot block.
+    """
+
+    def __init__(self, session, session_factory, job):
+        self._session, self._session_factory, self._job = session, session_factory, job
+        self.reached = False
+
+    def execute(self, statement, *args, **kwargs):
+        result = self._session.execute(statement, *args, **kwargs)
+        if self.reached or not (statement.is_select and JobAttempt.__table__ in statement.get_final_froms()):
+            return result
+        self.reached = True
+        result = result.freeze()()
+        with self._session_factory() as heartbeat:
+            free = select(JobAttempt.id).where(JobAttempt.job_id == self._job.id).with_for_update(skip_locked=True)
+            if heartbeat.scalar(free) is not None:
+                jobs_crud.close_attempts(
+                    {self._job.id: self._job.attempts},
+                    worker_id="w1",
+                    outcome=jobs_crud.OUTCOME_ABANDONED,
+                    now=T0 + timedelta(seconds=INTERVAL),
+                    db=heartbeat,
+                )
+        return result
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
+
+
+class TestAnOutcomeIsRecordedWhileTheHeartbeatAbandons:
+    """MariaDB 11.8 refuses to write a row that changed since the transaction read it (error 1020)."""
+
+    @pytest.mark.parametrize(
+        ("record", "outcome"),
+        [
+            (jobs_crud.mark_job_completed, "completed"),
+            (
+                lambda job, **claim: jobs_crud.mark_job_failed(job, "x", base_seconds=1, max_seconds=1, **claim),
+                "failed",
+            ),
+        ],
+        ids=["completed", "failed"],
+    )
+    def test_the_handlers_own_result_replaces_abandoned(self, db, session_factory, record, outcome):
+        _enqueue(db, "s")
+        (job,) = jobs_crud.claim_jobs(worker_id="w1", limit=1, lease_seconds=LEASE, now=T0, db=db)
+        racing = _AbandonsAfterTheAttemptIsRead(db, session_factory, job)
+
+        assert record(job.id, worker_id="w1", attempt=job.attempts, now=T0, db=racing)
+
+        assert racing.reached
+        assert db.scalars(select(JobAttempt.outcome).where(JobAttempt.job_id == job.id)).all() == [outcome]
 
 
 class TestAnOutcomeIsRecordedWhileTheHeartbeatRenews:

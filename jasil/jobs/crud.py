@@ -363,6 +363,7 @@ def _finish_attempt(
         )
         .order_by(JobAttempt.claimed_at.desc(), JobAttempt.id.desc())
         .limit(1)
+        .with_for_update()  # the heartbeat may close it as abandoned meanwhile; see _owned_claim
     ).scalar_one_or_none()
     if target is None:
         return
