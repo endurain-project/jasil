@@ -596,7 +596,8 @@ rows belonging to a subscriber that is genuinely registered to `default`, so
 queue isolation remains intact. Conversely, a selective `default` worker excludes
 rows of subscribers now assigned to a named queue; the two workers cannot race
 for the same row. An adopted row keeps `default` as its queue in the job, its
-attempts and the summaries.
+attempts and the summaries. In the queue rotation, adopted rows take their turn
+as `default`, oldest first, whichever queue their subscribers are assigned to.
 
 A worker claims only the jobs of subscribers registered in its own process. A job
 whose subscriber no running worker has registered (a subscriber added by a rolling
