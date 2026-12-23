@@ -352,9 +352,10 @@ file under `data_dir` can be served as an object.
 - Every local write (`save`, `save_stream`, an upload part, `complete_upload`)
     goes to a temporary file that is flushed to disk before an atomic rename
     publishes it, and the directory holding the new name is synced after, so a
-    write that returned survives a crash. A crash mid-write can leave its
-    temporary file under `.jasil-upload-sessions`; it is never listed or served,
-    and [`cleanup_uploads`](#resumable-upload-contract) removes it. If `data_dir` spans
+    write that returned survives a crash. A crash in the middle of a write or a
+    delete can leave a temporary file or directory under `.jasil-upload-sessions`;
+    it is never listed or served, and
+    [`cleanup_uploads`](#resumable-upload-contract) removes it. If `data_dir` spans
     several filesystems, a file bound for another one is staged beside the object
     instead, and a leftover there stays.
 - `open_stream` returns a read-once, non-seekable binary stream on **both**
