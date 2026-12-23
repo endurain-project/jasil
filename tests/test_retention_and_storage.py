@@ -480,6 +480,7 @@ class TestLocalStorage:
         assert storage.get("plain", key) is None
         assert storage.exists("plain", key) is False
         assert storage.stat("plain", key) is None
+        storage.delete("plain", key)
 
     def test_a_blob_round_trips(self, storage):
         storage.save("thumbnails", "1.webp", b"bytes")

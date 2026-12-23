@@ -1004,10 +1004,9 @@ class LocalStorage:
                 if stat.S_ISREG(plain_path.stat().st_mode) and not self._names_another_entry(area, key):
                     plain_path.unlink()
                     self._prune_empty_directories(plain_path.parent)
-            except (FileNotFoundError, NotADirectoryError):
-                pass
             except OSError as error:
-                raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
+                if not _is_absent(error):
+                    raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
             self._remove_opaque_object(area, key, best_effort=False)
             return
 

@@ -30,6 +30,10 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 - **Reading version 1 realtime envelopes**, which only 0.7 writes. They are logged and ignored, like any other unknown version.
 - **`JobHandlerRegistry.queue_assignments()`**, which only the removed startup step used.
 
+### Fixed
+
+- **Deleting a key too long for the filesystem from a plain storage area does nothing**, like deleting any other missing object. It raised `StorageBackendUnavailableError` marked transient, so a job that retries an outage retried it for nothing.
+
 ### Upgrading
 
 - **A host on geocode.maps.co** replaces `GeocodingSettings(uri="geocode://", api_key=key)` with:
