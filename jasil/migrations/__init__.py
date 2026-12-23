@@ -109,9 +109,7 @@ def _config(connection: Any = None) -> Any:
     config = Config()
     config.set_main_option("script_location", str(_MIGRATIONS_DIR))
     config.set_main_option("version_locations", str(_MIGRATIONS_DIR / "versions"))
-    # Alembic 1.18+ splits version_locations on the OS path separator; setting it
-    # explicitly silences the legacy-splitting warning and is ignored by older
-    # versions.
+    # Split version_locations on the OS path separator; Alembic warns when this is unset.
     config.set_main_option("path_separator", "os")
     if connection is not None:
         config.attributes["connection"] = connection

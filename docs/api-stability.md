@@ -58,9 +58,7 @@ at-most-once, unordered delivery; transport failures never raise from
 `notify`; an invalid hint raises `ValueError`; every started process
 receives every hint. The realtime wire envelope (`{"v": 2, "key", "hint"}`)
 is covered like the event envelope: a new version is added alongside, never in
-place of, the one a running replica reads. 0.8 writes version 2 and still reads
-version 1 (`{"v": 1, "user_id", "hint"}`, its `user_id` delivered as the key
-`str(user_id)`). The default 4096-byte cap may grow
+place of, the one a running replica reads. The default 4096-byte cap may grow
 but will not shrink within a minor series.
 
 `IsolationProvider.run` and its contract are covered: a module-level target and

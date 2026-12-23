@@ -308,7 +308,6 @@ def _build_storage(settings: JasilSettings, clock: ClockProvider) -> StorageProv
             rest or settings.data_dir,
             url_prefix=settings.storage.local_url_prefix,
             clock=clock,
-            legacy_layout=settings.storage.local_legacy_layout,
             plain_areas=settings.storage.local_plain_areas,
         )
     if scheme == "s3":

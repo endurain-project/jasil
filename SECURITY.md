@@ -8,8 +8,8 @@ this section will state a support window.
 
 | Version | Supported |
 |---|---|
-| `0.1.x` | Yes |
-| `< 0.1` | No |
+| Latest `0.x` release | Yes |
+| Any older release | No |
 
 ## Scope
 

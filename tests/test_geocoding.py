@@ -672,10 +672,15 @@ class TestTheWatchdog:
         theirs.close()
         reader.join(timeout=5)
 
-    @CANNOT_INTERRUPT_A_READ
-    def test_expiring_releases_a_blocked_read(self, blocked_read):
-        sock, released = blocked_read
+    @pytest.fixture
+    def deadline(self):
         deadline = geocoding_http._Deadline()
+        yield deadline
+        deadline.close()
+
+    @CANNOT_INTERRUPT_A_READ
+    def test_expiring_releases_a_blocked_read(self, blocked_read, deadline):
+        sock, released = blocked_read
         deadline.watch(sock)
 
         deadline.expire()
@@ -683,10 +688,9 @@ class TestTheWatchdog:
         assert released.wait(5)
 
     @CANNOT_INTERRUPT_A_READ
-    def test_a_socket_opened_after_the_deadline_is_shut_down_at_once(self, blocked_read):
+    def test_a_socket_opened_after_the_deadline_is_shut_down_at_once(self, blocked_read, deadline):
         """A slow connect hands its socket over only after the deadline has passed."""
         sock, released = blocked_read
-        deadline = geocoding_http._Deadline()
         deadline.expire()
 
         deadline.watch(sock)

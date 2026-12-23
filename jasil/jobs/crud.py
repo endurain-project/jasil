@@ -167,10 +167,10 @@ def claim_jobs(
         db: Active database session.
         queues: Optional non-empty queue allowlist.
         queue_cursor: Queue handled last by this worker, used for fair rotation.
-        default_queue_subscribers: Subscribers whose rows from pre-queue writers
-            may still carry the database-side ``default`` queue.
+        default_queue_subscribers: Subscribers assigned to a selected queue whose
+            rows may still carry ``default``, written before they were assigned to it.
         excluded_default_queue_subscribers: Registered subscribers assigned to
-            unselected queues. When ``default`` is selected, their legacy rows
+            unselected queues. When ``default`` is selected, their ``default`` rows
             must remain available to the worker for their assigned queue.
         subscribers: Optional allowlist of subscriber ids, applied on top of every
             queue rule. A worker passes the subscribers it has a handler for, so
@@ -197,22 +197,22 @@ def claim_jobs(
         filters.append(ProcessingJob.subscriber_id.in_(allowed_subscribers))
     if selected_queues is not None:
         queue_filter = ProcessingJob.queue.in_(selected_queues)
-        legacy_subscribers = tuple(dict.fromkeys(default_queue_subscribers or ()))
-        excluded_legacy_subscribers = tuple(dict.fromkeys(excluded_default_queue_subscribers or ()))
-        if DEFAULT_QUEUE in selected_queues and excluded_legacy_subscribers:
+        adopted_subscribers = tuple(dict.fromkeys(default_queue_subscribers or ()))
+        excluded_subscribers = tuple(dict.fromkeys(excluded_default_queue_subscribers or ()))
+        if DEFAULT_QUEUE in selected_queues and excluded_subscribers:
             queue_filter = and_(
                 queue_filter,
                 or_(
                     ProcessingJob.queue != DEFAULT_QUEUE,
-                    ProcessingJob.subscriber_id.not_in(excluded_legacy_subscribers),
+                    ProcessingJob.subscriber_id.not_in(excluded_subscribers),
                 ),
             )
-        elif legacy_subscribers and DEFAULT_QUEUE not in selected_queues:
+        elif adopted_subscribers and DEFAULT_QUEUE not in selected_queues:
             queue_filter = or_(
                 queue_filter,
                 and_(
                     ProcessingJob.queue == DEFAULT_QUEUE,
-                    ProcessingJob.subscriber_id.in_(legacy_subscribers),
+                    ProcessingJob.subscriber_id.in_(adopted_subscribers),
                 ),
             )
         filters.append(queue_filter)
@@ -264,45 +264,6 @@ def claim_jobs(
     )
     position = {job_id: index for index, job_id in enumerate(job_ids)}
     return sorted(claimed, key=lambda job: position[job.id])
-
-
-def backfill_legacy_queues(assignments: dict[str, str], *, db: Session) -> int:
-    """Move pending ``default`` rows to the queue their subscriber is assigned to.
-
-    Rows written before named queues existed (or by an older writer) carry the
-    database default. Retagging them once, from the registry, lets claims filter
-    on ``queue`` alone instead of patching those rows in the hot path. Only
-    ``pending`` rows move: a claimed row already has an attempt history that names
-    its queue. Commits.
-
-    Args:
-        assignments: ``{subscriber_id: queue}`` of the registered subscribers.
-        db: Active database session.
-
-    Returns:
-        The number of rows retagged.
-    """
-    by_queue: dict[str, list[str]] = defaultdict(list)
-    for subscriber_id, queue in assignments.items():
-        if queue != DEFAULT_QUEUE:
-            by_queue[queue].append(subscriber_id)
-    moved = 0
-    for queue, subscriber_ids in by_queue.items():
-        result = cast(
-            CursorResult[Any],
-            db.execute(
-                update(ProcessingJob)
-                .where(
-                    ProcessingJob.status == STATUS_PENDING,
-                    ProcessingJob.queue == DEFAULT_QUEUE,
-                    ProcessingJob.subscriber_id.in_(subscriber_ids),
-                )
-                .values(queue=queue)
-            ),
-        )
-        moved += result.rowcount
-    db.commit()
-    return moved
 
 
 def _open_attempts(job_ids: list[str], *, worker_id: str, now: datetime, db: Session) -> None:

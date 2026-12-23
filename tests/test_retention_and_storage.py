@@ -471,27 +471,15 @@ class TestLocalStorage:
     def storage(self, tmp_path):
         return LocalStorage(str(tmp_path), clock=SystemClock(), url_prefix="/media")
 
-    @pytest.fixture
-    def legacy_storage(self, tmp_path):
-        return LocalStorage(str(tmp_path), clock=SystemClock(), url_prefix="/media", legacy_layout=True)
-
-    def test_a_key_component_too_long_for_the_filesystem_is_simply_absent_from_the_legacy_layout(
-        self, legacy_storage, tmp_path, caplog
-    ):
-        """No file can have that name, so probing for a legacy copy is not an outage."""
-        (tmp_path / "thumbnails").mkdir()  # the filesystem only reports a long name inside an existing directory
+    def test_a_key_component_too_long_for_the_filesystem_is_simply_absent_from_a_plain_area(self, tmp_path):
+        """No file can have that name, so looking for one is not an outage."""
+        storage = LocalStorage(str(tmp_path), clock=SystemClock(), plain_areas=frozenset({"plain"}))
+        (tmp_path / "plain").mkdir()  # the filesystem only reports a long name inside an existing directory
         key = "x" * 300
 
-        assert legacy_storage.get("thumbnails", key) is None
-        assert legacy_storage.exists("thumbnails", key) is False
-        assert legacy_storage.stat("thumbnails", key) is None
-        legacy_storage.delete("thumbnails", key)
-
-        legacy_storage.save("thumbnails", key, b"bytes")
-        assert legacy_storage.get("thumbnails", key) == b"bytes"
-        legacy_storage.delete("thumbnails", key)
-        assert legacy_storage.get("thumbnails", key) is None
-        assert "Failed to remove" not in caplog.text
+        assert storage.get("plain", key) is None
+        assert storage.exists("plain", key) is False
+        assert storage.stat("plain", key) is None
 
     def test_a_blob_round_trips(self, storage):
         storage.save("thumbnails", "1.webp", b"bytes")
@@ -1056,24 +1044,7 @@ class TestLocalStorage:
 
         assert isinstance(excinfo.value.__cause__, OSError)
 
-    def test_a_legacy_object_remains_readable_and_visible(self, legacy_storage, tmp_path):
-        storage = legacy_storage
-        legacy_path = tmp_path / "thumbnails" / "legacy.webp"
-        legacy_path.parent.mkdir()
-        legacy_path.write_bytes(b"legacy")
-
-        metadata = storage.stat("thumbnails", "legacy.webp")
-        plan = storage.serve("thumbnails", "legacy.webp")
-
-        assert storage.get("thumbnails", "legacy.webp") == b"legacy"
-        assert storage.exists("thumbnails", "legacy.webp") is True
-        assert metadata is not None
-        assert metadata.size == 6
-        assert plan == ServeFile(legacy_path)
-        assert storage.url("thumbnails", "legacy.webp") == "/media/thumbnails/legacy.webp"
-        assert storage.list_keys("thumbnails") == ["legacy.webp"]
-
-    def test_the_flat_layout_is_ignored_unless_enabled(self, storage, tmp_path):
+    def test_a_file_outside_the_plain_areas_is_not_an_object(self, storage, tmp_path):
         """A file the host keeps under ``base_dir`` must not be servable as an object."""
         stray = tmp_path / "thumbnails" / "stray.webp"
         stray.parent.mkdir()
@@ -1086,7 +1057,7 @@ class TestLocalStorage:
         with pytest.raises(FileNotFoundError):
             storage.open_stream("thumbnails", "stray.webp")
 
-    def test_deleting_never_touches_the_flat_layout_unless_enabled(self, storage, tmp_path):
+    def test_deleting_never_touches_a_file_outside_the_plain_areas(self, storage, tmp_path):
         stray = tmp_path / "thumbnails" / "stray.webp"
         stray.parent.mkdir()
         stray.write_bytes(b"not an object")
@@ -1097,82 +1068,12 @@ class TestLocalStorage:
         assert stray.read_bytes() == b"not an object"
         assert storage.get("thumbnails", "stray.webp") == b"current"
 
-    def test_overwriting_a_legacy_object_migrates_it_to_the_versioned_layout(self, legacy_storage, tmp_path):
-        storage = legacy_storage
-        legacy_path = tmp_path / "thumbnails" / "legacy.webp"
-        legacy_path.parent.mkdir()
-        legacy_path.write_bytes(b"legacy")
-
-        storage.save("thumbnails", "legacy.webp", b"current")
-
-        assert legacy_path.exists() is False
-        assert storage._resolve("thumbnails", "legacy.webp").read_bytes() == b"current"
-        assert storage.get("thumbnails", "legacy.webp") == b"current"
-
-    def test_a_legacy_cleanup_failure_does_not_hide_the_committed_replacement(
-        self,
-        legacy_storage,
-        tmp_path,
-        monkeypatch,
-        caplog,
-    ):
-        storage = legacy_storage
-        legacy_path = tmp_path / "thumbnails" / "legacy.webp"
-        legacy_path.parent.mkdir()
-        legacy_path.write_bytes(b"legacy")
-        original_unlink = Path.unlink
-
-        def fail_legacy_unlink(path, *args, **kwargs):
-            if path == legacy_path:
-                raise OSError("storage unavailable")
-            return original_unlink(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "unlink", fail_legacy_unlink)
-
-        with caplog.at_level("WARNING"):
-            storage.save("thumbnails", "legacy.webp", b"current")
-
-        assert storage.get("thumbnails", "legacy.webp") == b"current"
-        assert legacy_path.read_bytes() == b"legacy"
-        assert "Failed to remove" in caplog.text
-
     def test_pruning_tolerates_an_unresolvable_storage_root(self, storage):
         unavailable_base = Mock()
         unavailable_base.resolve.side_effect = OSError("storage unavailable")
         storage._base = unavailable_base
 
         storage._prune_empty_directories(Path("unused"))
-
-    def test_prefix_deletion_counts_duplicate_legacy_and_current_objects_once(self, legacy_storage, tmp_path):
-        storage = legacy_storage
-        storage.save("thumbnails", "release/a.webp", b"current")
-        legacy_path = tmp_path / "thumbnails" / "release" / "a.webp"
-        legacy_path.parent.mkdir(parents=True)
-        legacy_path.write_bytes(b"legacy")
-        (legacy_path.parent / "b.webp").write_bytes(b"legacy-only")
-
-        assert storage.delete_prefix("thumbnails", "release") == 2
-        assert storage.list_keys("thumbnails") == []
-
-    @pytest.mark.parametrize("legacy_parent", [True, False])
-    def test_legacy_and_current_objects_can_form_one_logical_tree(
-        self, legacy_storage, tmp_path, legacy_parent, caplog
-    ):
-        storage = legacy_storage
-        legacy_key = "release/1" if legacy_parent else "release/1/archive.bin"
-        current_key = "release/1/archive.bin" if legacy_parent else "release/1"
-        legacy_path = tmp_path / "packages" / legacy_key
-        legacy_path.parent.mkdir(parents=True)
-        legacy_path.write_bytes(b"legacy")
-
-        with caplog.at_level("WARNING"):
-            storage.save("packages", current_key, b"current")
-
-        assert storage.get("packages", legacy_key) == b"legacy"
-        assert storage.get("packages", current_key) == b"current"
-        assert storage.list_keys("packages", "release/1") == ["release/1", "release/1/archive.bin"]
-        assert caplog.text == ""
-        assert storage.delete_prefix("packages", "release/1") == 2
 
     def test_a_resumable_upload_survives_backend_instances_and_commits_atomically(self, storage, tmp_path):
         storage.save("packages", "release.bin", b"previous")
@@ -1626,7 +1527,7 @@ class TestLocalStorage:
         assert metadata.content_type is None
         assert metadata.etag is None
 
-    def test_delete_prefix_ignores_a_flat_layout_symlink_when_the_layout_is_off(self, storage, tmp_path):
+    def test_delete_prefix_ignores_a_symlink_outside_the_plain_areas(self, storage, tmp_path):
         storage.save("archive", "keep.webp", b"keep")
         source_area = tmp_path / "thumbnails"
         source_area.mkdir()
@@ -1642,20 +1543,17 @@ class TestLocalStorage:
         assert storage.stat("thumbnails", "directory") is None
 
     @pytest.mark.parametrize("operation", ["stat", "serve", "delete_prefix"])
-    def test_object_inspection_failures_are_provider_neutral(self, storage, legacy_storage, monkeypatch, operation):
-        if operation == "delete_prefix":
-            # The flat layout is only consulted, and so only fails, when it is on.
-            storage = legacy_storage
+    def test_object_inspection_failures_are_provider_neutral(self, storage, monkeypatch, operation):
         unavailable_path = Mock()
         unavailable_path.stat.side_effect = OSError("storage unavailable")
         unavailable_path.open.side_effect = OSError("storage unavailable")
         if operation == "delete_prefix":
 
-            def fail_to_resolve_legacy(_area, _key):
+            def fail_to_resolve_area(_area):
                 error = OSError("storage unavailable")
                 raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
 
-            monkeypatch.setattr(storage, "_resolve_legacy", fail_to_resolve_legacy)
+            monkeypatch.setattr(storage, "_resolve_area", fail_to_resolve_area)
         else:
             monkeypatch.setattr(storage, "_resolve", lambda _area, _key: unavailable_path)
 
@@ -1757,15 +1655,15 @@ class TestLocalStorage:
         assert (tmp_path / "thumbnails").exists() is False
         assert tmp_path.is_dir()
 
-    def test_delete_prefix_refuses_a_symlink_into_another_area(self, legacy_storage, tmp_path):
-        storage = legacy_storage
+    def test_delete_prefix_refuses_a_symlink_into_another_area(self, tmp_path):
+        storage = LocalStorage(str(tmp_path), clock=SystemClock(), plain_areas=frozenset({"plain"}))
         storage.save("archive", "keep.webp", b"keep")
-        source_area = tmp_path / "thumbnails"
+        source_area = tmp_path / "plain"
         source_area.mkdir()
         (source_area / "linked").symlink_to(tmp_path / "archive", target_is_directory=True)
 
         with pytest.raises(ValueError, match="symbolic link"):
-            storage.delete_prefix("thumbnails", "linked")
+            storage.delete_prefix("plain", "linked")
 
         assert storage.get("archive", "keep.webp") == b"keep"
 
@@ -1983,15 +1881,6 @@ class TestLocalStorageFailedWrites:
 
 
 class TestLocalStorageListingGuards:
-    def test_a_symlink_loop_in_a_legacy_area_does_not_break_listing(self, tmp_path):
-        storage = LocalStorage(str(tmp_path), clock=SystemClock(), legacy_layout=True)
-        area = tmp_path / "leg"
-        area.mkdir()
-        (area / "ok.txt").write_bytes(b"x")
-        (area / "loop").symlink_to("loop")
-
-        assert storage.list_keys("leg") == ["ok.txt"]
-
     def test_a_symlink_loop_in_a_plain_area_does_not_break_listing(self, tmp_path):
         storage = LocalStorage(str(tmp_path), clock=SystemClock(), plain_areas=frozenset({"plain"}))
         area = tmp_path / "plain"
@@ -2063,21 +1952,6 @@ class TestLocalStorageNameAliases:
         with pytest.raises(StorageKeyConflictError, match="another spelling"):
             storage.url(self.AREA, "ALICE/Report.pdf")
 
-    def test_a_legacy_object_is_not_reached_through_another_spelling(self, tmp_path):
-        if not _folds(tmp_path, "probe", "PROBE"):
-            pytest.skip("the filesystem keeps names that differ in case apart, so they cannot alias")
-        storage = LocalStorage(str(tmp_path / "data"), clock=SystemClock(), legacy_layout=True)
-        legacy = tmp_path / "data" / "avatars" / "alice"
-        legacy.mkdir(parents=True)
-        (legacy / "me.png").write_bytes(b"alice")
-
-        assert storage.get("avatars", "ALICE/me.png") is None
-        storage.save("avatars", "ALICE/me.png", b"mallory")
-        storage.delete("avatars", "Alice/me.png")
-
-        assert storage.get("avatars", "alice/me.png") == b"alice"
-        assert storage.get("avatars", "ALICE/me.png") == b"mallory"
-
     def test_a_key_in_another_unicode_normalization_is_another_key(self, tmp_path):
         composed, decomposed = "café.txt", "café.txt"
         if not _folds(tmp_path, composed, decomposed):
@@ -2117,19 +1991,6 @@ class TestLocalStorageSpellingCheckFailures:
         self._failing_listdir(monkeypatch, FileNotFoundError("gone"))
 
         assert storage.exists("plain", "a/b.txt")
-
-    def test_a_legacy_copy_that_cannot_be_checked_does_not_fail_the_committed_write(
-        self, tmp_path, monkeypatch, caplog
-    ):
-        storage = LocalStorage(str(tmp_path), clock=SystemClock(), legacy_layout=True)
-        (tmp_path / "avatars").mkdir()
-        (tmp_path / "avatars" / "me.png").write_bytes(b"old")
-        self._failing_listdir(monkeypatch, PermissionError("denied"))
-
-        storage.save("avatars", "me.png", b"new")
-
-        assert "Failed to remove a migrated legacy local storage object" in caplog.text
-        assert (tmp_path / "avatars" / "me.png").read_bytes() == b"old"
 
 
 class TestLocalStorageConcurrentDelete:

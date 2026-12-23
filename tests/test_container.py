@@ -123,20 +123,18 @@ class TestStorageResolution:
 
 
 class TestLocalStorageSettings:
-    def test_the_defaults_serve_from_the_root_with_no_flat_layout(self, tmp_path):
+    def test_the_defaults_serve_from_the_root_with_no_plain_area(self, tmp_path):
         storage = container._build_storage(_settings(data_dir=str(tmp_path)), SystemClock())
 
         assert storage._url_prefix == ""
-        assert storage._legacy_layout is False
         assert storage._plain_areas == frozenset()
 
-    def test_the_configured_prefix_and_layout_reach_the_backend(self, tmp_path):
+    def test_the_configured_prefix_and_plain_areas_reach_the_backend(self, tmp_path):
         storage = container._build_storage(
             _settings(
                 data_dir=str(tmp_path),
                 storage=settings.StorageSettings(
                     local_url_prefix="/media/",
-                    local_legacy_layout=True,
                     local_plain_areas=frozenset({"activity_files"}),
                 ),
             ),
@@ -144,7 +142,6 @@ class TestLocalStorageSettings:
         )
 
         assert storage._url_prefix == "/media"
-        assert storage._legacy_layout is True
         assert storage._plain_areas == frozenset({"activity_files"})
         assert storage.url("avatars", "1.webp").startswith("/media/")
 

@@ -92,11 +92,8 @@ class LocalStorage:
     escape the base directory.
 
     The flat layout is opt-in. ``plain_areas`` deliberately exposes every regular
-    file in the selected area. For other areas, objects written by JASIL 0.3 and
-    earlier, and by the application JASIL was extracted from, sit at
-    ``{base_dir}/{area}/{key}``; ``legacy_layout=True`` makes those objects
-    readable, listed and deletable, and migrates them to the versioned layout when
-    overwritten. Off (the default), those other directories are never consulted.
+    file in the selected area. ``{base_dir}/{area}`` is never consulted for any
+    other area, so a file the host keeps there is not served as an object.
 
     **:meth:`url` cannot enforce response controls.** It returns a plain path for
     the host's own web server to serve, and JASIL neither runs that server nor
@@ -106,9 +103,6 @@ class LocalStorage:
     Args:
         base_dir: Absolute storage root every area subdirectory lives under.
         url_prefix: URL path prefix returned by :meth:`url` (default: root).
-        legacy_layout: Also read, list and delete objects in the flat
-            ``{base_dir}/{area}/{key}`` layout for areas not selected by
-            ``plain_areas`` (see above).
         plain_areas: Areas whose objects use the readable
             ``{base_dir}/{area}/{key}`` layout. A key cannot coexist with its
             descendants in these areas, nor with a key the filesystem stores
@@ -125,13 +119,11 @@ class LocalStorage:
         url_prefix: str = "",
         *,
         clock: ClockProvider,
-        legacy_layout: bool = False,
         plain_areas: frozenset[str] = frozenset(),
     ) -> None:
         self._base = Path(base_dir)
         self._clock = clock
         self._url_prefix = url_prefix.rstrip("/")
-        self._legacy_layout = legacy_layout
         self._plain_areas = plain_areas
         self._warned_about_delivery_controls = False
 
@@ -140,8 +132,7 @@ class LocalStorage:
         area: str,
         key: str | None = None,
         *,
-        legacy: bool = False,
-        object_file: bool = False,
+        plain: bool = False,
     ) -> Path:
         check_area(area)
         if key is not None:
@@ -149,20 +140,16 @@ class LocalStorage:
         try:
             base = self._base.resolve()
             requested = base
-            if not legacy:
+            if not plain:
                 requested = requested / _OBJECTS_DIRECTORY / _OBJECTS_LAYOUT_VERSION / _OBJECT_AREAS_DIRECTORY
                 area_digest = _path_digest(area)
                 requested = requested / area_digest[:2] / area_digest[2:]
                 requested /= _OBJECT_KEYS_DIRECTORY
                 if key is not None:
                     key_digest = _path_digest(key)
-                    requested = requested / key_digest[:2] / key_digest[2:]
-                    if object_file:
-                        requested /= _OBJECT_PAYLOAD_FILE
+                    requested = requested / key_digest[:2] / key_digest[2:] / _OBJECT_PAYLOAD_FILE
             else:
                 requested /= area
-                if key is not None:
-                    requested /= key
             candidate = requested.resolve()
         except RuntimeError as error:
             raise ValueError(f"Storage path contains a symbolic link loop: {area}/{key or ''!r}") from error
@@ -176,13 +163,10 @@ class LocalStorage:
 
     def _resolve(self, area: str, key: str) -> Path:
         """Resolve a logical object address into the versioned local layout."""
-        return self._resolve_storage_path(area, key, object_file=True)
+        return self._resolve_storage_path(area, key)
 
-    def _resolve_area(self, area: str, *, legacy: bool = False) -> Path:
-        return self._resolve_storage_path(area, legacy=legacy)
-
-    def _resolve_legacy(self, area: str, key: str) -> Path:
-        return self._resolve_storage_path(area, key, legacy=True)
+    def _resolve_area(self, area: str, *, plain: bool = False) -> Path:
+        return self._resolve_storage_path(area, plain=plain)
 
     def _resolve_plain(self, area: str, key: str) -> Path:
         check_area(area)
@@ -246,7 +230,7 @@ class LocalStorage:
     def _names_another_entry(self, area: str, key: str) -> bool:
         """Whether the flat-layout path of ``area``/``key`` reaches an existing entry whose name is spelled differently.
 
-        The plain and legacy layouts map a key straight to a path, and a filesystem that folds letter case or
+        The plain layout maps a key straight to a path, and a filesystem that folds letter case or
         Unicode normalization (macOS, Windows), or keeps other names for an entry (Windows short names), opens
         one file for two keys that S3 keeps apart. Every component of the path that exists must therefore be
         listed by its parent exactly as the area and key spell it. The spelling is taken from them, not from a
@@ -280,7 +264,7 @@ class LocalStorage:
         """Reject spelling and file/directory conflicts across plain and opaque objects."""
         if self._names_another_entry(area, key):
             raise self._spelling_conflict(area, key)
-        area_path = self._resolve_area(area, legacy=True)
+        area_path = self._resolve_area(area, plain=True)
         current = area_path
         try:
             for segment in key.split("/")[:-1]:
@@ -430,7 +414,6 @@ class LocalStorage:
             self._remove_opaque_object(area, key, best_effort=True)
         else:
             self._write_object_identities(area, key, self._resolve(area, key))
-            self._remove_legacy_object(area, key)
 
     def _remove_opaque_object(self, area: str, key: str, *, best_effort: bool) -> None:
         try:
@@ -502,30 +485,7 @@ class LocalStorage:
             plain_path = self._resolve_plain(area, key)
             if self._is_regular_file(plain_path) and not self._names_another_entry(area, key):
                 return plain_path
-        path = self._current_object_path(area, key)
-        if path is not None:
-            return path
-        if area in self._plain_areas or not self._legacy_layout:
-            return None
-        legacy_path = self._resolve_legacy(area, key)
-        if self._is_regular_file(legacy_path) and not self._names_another_entry(area, key):
-            return legacy_path
-        return None
-
-    def _remove_legacy_object(self, area: str, key: str) -> None:
-        if not self._legacy_layout:
-            return
-        path = self._resolve_legacy(area, key)
-        try:
-            if stat.S_ISREG(path.stat().st_mode) and not self._names_another_entry(area, key):
-                path.unlink()
-                self._prune_empty_directories(path.parent)
-        except OSError as error:
-            if not _is_absent(error):
-                logger.warning("Failed to remove a migrated legacy local storage object")
-        except StorageBackendUnavailableError:
-            # The new object is already committed; failing now would report a write that succeeded.
-            logger.warning("Failed to remove a migrated legacy local storage object")
+        return self._current_object_path(area, key)
 
     def _prune_empty_directories(self, directory: Path) -> None:
         try:
@@ -1059,16 +1019,6 @@ class LocalStorage:
                 self._prune_empty_directories(current_path.parent)
             except OSError as error:
                 raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
-        if not self._legacy_layout:
-            return
-        legacy_path = self._resolve_legacy(area, key)
-        try:
-            if stat.S_ISREG(legacy_path.stat().st_mode) and not self._names_another_entry(area, key):
-                legacy_path.unlink()
-                self._prune_empty_directories(legacy_path.parent)
-        except OSError as error:
-            if not _is_absent(error):
-                raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
 
     def delete_prefix(self, area: str, prefix: str) -> int:
         """Delete the object at ``prefix`` and every object under ``prefix/``, one at a time."""
@@ -1076,8 +1026,6 @@ class LocalStorage:
         check_segment(prefix, "prefix")
         if area in self._plain_areas:
             self._resolve_plain(area, prefix)
-        elif self._legacy_layout:
-            self._resolve_legacy(area, prefix)
         descendant_prefix = f"{prefix}/"
         keys = [key for key, _ in self.iter_objects(area, prefix) if key == prefix or key.startswith(descendant_prefix)]
         for key in keys:
@@ -1152,7 +1100,7 @@ class LocalStorage:
             raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
 
     def iter_objects(self, area: str, prefix: str = "") -> Iterator[tuple[str, float]]:
-        """Lazily yield ``(key, modified_epoch)`` from the plain, opaque and, when enabled, legacy layouts.
+        """Lazily yield ``(key, modified_epoch)`` from the plain and opaque layouts.
 
         Each key is yielded once; temporary files and symlinks that leave the area are skipped.
         """
@@ -1163,7 +1111,7 @@ class LocalStorage:
         def objects() -> Iterator[tuple[str, float]]:
             seen: set[str] = set()
             if area in self._plain_areas:
-                plain_area = self._resolve_area(area, legacy=True)
+                plain_area = self._resolve_area(area, plain=True)
                 try:
                     if stat.S_ISDIR(plain_area.stat().st_mode):
                         for candidate in plain_area.rglob("*"):
@@ -1198,38 +1146,6 @@ class LocalStorage:
                 if key not in seen:
                     seen.add(key)
                     yield key, modified_epoch
-
-            if not self._legacy_layout or area in self._plain_areas:
-                return
-            legacy_area = self._resolve_area(area, legacy=True)
-            try:
-                if not stat.S_ISDIR(legacy_area.stat().st_mode):
-                    return
-                for candidate in legacy_area.rglob("*"):
-                    if candidate.is_symlink():
-                        continue
-                    resolved = candidate.resolve()
-                    if resolved != candidate or not resolved.is_relative_to(legacy_area):
-                        continue
-                    try:
-                        metadata = resolved.stat()
-                    except FileNotFoundError:
-                        continue
-                    if not stat.S_ISREG(metadata.st_mode):
-                        continue
-                    key = candidate.relative_to(legacy_area).as_posix()
-                    if not key.startswith(prefix):
-                        continue
-                    try:
-                        if self._current_object_path(area, key) is not None:
-                            continue
-                    except ValueError:
-                        continue
-                    yield key, metadata.st_mtime
-            except FileNotFoundError:
-                return
-            except OSError as error:
-                raise StorageBackendUnavailableError("Local storage backend is unavailable") from error
 
         return objects()
 

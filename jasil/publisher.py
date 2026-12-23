@@ -122,14 +122,7 @@ def _stage_in_outbox(
     # The row goes in first: a reused id writes nothing, and then records nothing either. Both are flushed before
     # the commit so they land together, or stay together in the caller's transaction.
     if jobs_outbox.add_to_outbox(event, now=now, db=db, commit=False) is not None and recorder is not None:
-        # Prefer the session-aware method so the queued row rides the caller's
-        # transaction; third-party recorders that lack it keep the legacy
-        # own-session write.
-        record_in = getattr(recorder, "record_queued_in", None)
-        if record_in is not None:
-            record_in(event, db)
-        else:
-            recorder.record_queued(event)
+        recorder.record_queued_in(event, db)
     commit_or_flush(db, commit)
 
 

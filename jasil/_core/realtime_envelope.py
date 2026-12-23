@@ -8,11 +8,7 @@ nothing leaves the process — so a hint that is not JSON, or is too large, fail
 in a local test exactly as it would against Redis, and the handler receives the
 same decoded value (tuples as lists, keys as strings) either way.
 
-Only version 2 is written. Version 1 (``{"v": 1, "user_id": <int>, "hint":
-{...}}``, JASIL 0.7) is still read, its ``user_id`` arriving as the key
-``str(user_id)``, so hints from 0.7 replicas still arrive during a rolling
-upgrade (0.7 ignores version 2, so the reverse direction is lost until the
-rollout finishes). Any other version is logged and ignored.
+Only version 2 is written and read. Any other version is logged and ignored.
 
 Validation failures are programmer errors and raise ``ValueError``;
 :func:`decode` never raises, because what arrives on a shared channel is not
@@ -30,7 +26,6 @@ from jasil._core.json_ids import stringify_uuids
 __all__ = [
     "DEFAULT_MAX_ENVELOPE_BYTES",
     "ENVELOPE_VERSION",
-    "LEGACY_ENVELOPE_VERSION",
     "MAX_KEY_LENGTH",
     "HintHandlers",
     "decode",
@@ -39,12 +34,8 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-#: The envelope version this build writes.
+#: The envelope version this build writes and reads.
 ENVELOPE_VERSION = 2
-
-#: The previous envelope version, written by 0.7. Still read, so the hints a 0.7
-#: process publishes during a rolling upgrade are not lost.
-LEGACY_ENVELOPE_VERSION = 1
 
 #: Cap on the length of a hint key, in characters (code points, not bytes).
 #: Re-exported publicly as ``jasil.providers.MAX_REALTIME_KEY_LENGTH``.
@@ -127,20 +118,11 @@ def decode(raw: str | bytes, *, max_bytes: int = DEFAULT_MAX_ENVELOPE_BYTES) -> 
         logger.warning("Ignoring a realtime hint whose envelope is not an object")
         return None
     version = envelope.get("v")
-    if type(version) is int and version == ENVELOPE_VERSION:
-        key = envelope.get("key")
-        key_ok = isinstance(key, str) and _key_problem(key) is None
-    elif type(version) is int and version == LEGACY_ENVELOPE_VERSION:
-        user_id = envelope.get("user_id")
-        # ``bool`` is an ``int`` subclass; ``True`` was never a user id.
-        key = str(user_id) if isinstance(user_id, int) and not isinstance(user_id, bool) else None
-        # A v1 id is already a validated int; the v2 key cap does not apply to it.
-        key_ok = key is not None
-    else:
+    if type(version) is not int or version != ENVELOPE_VERSION:
         logger.warning("Ignoring a realtime hint with unsupported envelope version %r", version)
         return None
-    hint = envelope.get("hint")
-    if not key_ok or not isinstance(key, str) or not isinstance(hint, dict) or not _encodes(hint):
+    key, hint = envelope.get("key"), envelope.get("hint")
+    if not isinstance(key, str) or _key_problem(key) or not isinstance(hint, dict) or not _encodes(hint):
         logger.warning("Ignoring a malformed realtime hint envelope")
         return None
     return key, hint

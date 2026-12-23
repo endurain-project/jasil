@@ -57,7 +57,7 @@ class RecordingRecorder:
     def record_published(self, event):
         self.published.append(event)
 
-    def record_queued(self, event):  # pragma: no cover - the bus never queues
+    def record_queued_in(self, event, db):  # pragma: no cover - the bus never queues
         raise AssertionError("the bus must not record 'queued'")
 
     def track(self, event, *, worker_id, handler_name, record_processing=True):

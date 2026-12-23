@@ -589,13 +589,14 @@ jobs_service.run_job_worker(stop=stop, on_tick=on_tick)
 JASIL ships no probe endpoint and no threshold; the host owns both. `on_tick` is not
 available on `start_job_worker()`.
 
-During a rolling upgrade, an old relay can still write the database-side
-`default` queue. A selective new worker also adopts those legacy rows when the
-subscriber is now registered to one of its selected queues. It does not adopt
+While a deploy moves a subscriber from `default` to a named queue, a relay still
+running the old code writes its jobs to `default`. A selective worker also adopts
+those rows when the subscriber is now registered to one of its selected queues. It does not adopt
 rows belonging to a subscriber that is genuinely registered to `default`, so
-queue isolation remains intact while old writers drain. Conversely, a selective
-`default` worker excludes legacy rows for subscribers now assigned to a named
-queue; the two workers cannot race for the same compatibility row.
+queue isolation remains intact. Conversely, a selective `default` worker excludes
+rows of subscribers now assigned to a named queue; the two workers cannot race
+for the same row. An adopted row keeps `default` as its queue in the job, its
+attempts and the summaries.
 
 A worker claims only the jobs of subscribers registered in its own process. A job
 whose subscriber no running worker has registered (a subscriber added by a rolling
@@ -604,13 +605,12 @@ backlog in the jobs summary until a worker that registered it runs; it is not
 dead-lettered. Registrations are read on every claim, so a subscriber registered
 after the worker started is picked up on its next batch.
 
-The legacy `default` routing rules above are decided from the same registrations,
+The `default` routing rules above are decided from the same registrations,
 so register every durable subscriber, even those the worker will not consume,
 before it starts: a selective worker that has not registered a subscriber cannot
-tell that a legacy `default` row belongs to another queue, and leaves it pending
-for the worker that can. The one-time retag of legacy rows runs on the worker's
-first batch, so register subscribers before starting the worker. Alternatively,
-let the `default` queue drain before rolling out.
+tell that a `default` row belongs to another queue, and leaves it pending
+for the worker that can. Alternatively, let the `default` queue drain before
+rolling out.
 
 The relay and reaper may run on every API replica. Their locking and the
 idempotent `(event_id, subscriber_id)` fan-out make a single-runner lock

@@ -141,7 +141,6 @@ class JobRunner:
         # The dependencies this worker has warned are down, so one outage logs one warning, not one per job.
         self._outages: set[str] = set()
         self._queues = normalize_queue_selector(queues)
-        self._legacy_queues_backfilled = False
         self._queue_cursor: str | None = None
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._leases = LeaseKeeper(
@@ -194,8 +193,7 @@ class JobRunner:
             The number of jobs processed in this batch (0 when none were due).
         """
         now = self._clock.now()
-        self._backfill_legacy_queues()
-        default_subscribers, excluded_subscribers = self._legacy_routing()
+        default_subscribers, excluded_subscribers = self._default_queue_routing()
         with self._session_factory() as db:
             claimed = jobs_crud.claim_jobs(
                 worker_id=self._worker_id,
@@ -269,7 +267,7 @@ class JobRunner:
             logger.warning("Durable job has a non-conforming queue name; restarting queue rotation")
             return None
 
-    def _legacy_routing(self) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
+    def _default_queue_routing(self) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
         """Subscribers whose ``default``-queue rows this worker adopts or leaves.
 
         Read from the registry on every claim, so a subscriber registered after
@@ -279,23 +277,6 @@ class JobRunner:
             return None, None
         selected = self._registry.subscriber_ids_for_queues(self._queues)
         return selected, tuple(sorted(self._registry.subscriber_ids().difference(selected)))
-
-    def _backfill_legacy_queues(self) -> None:
-        """Retag pending ``default`` rows to their subscribers' queues, once.
-
-        Best-effort: a failure is retried on the next batch and never stops a claim.
-        """
-        if self._legacy_queues_backfilled:
-            return
-        try:
-            with self._session_factory() as db:
-                moved = jobs_crud.backfill_legacy_queues(self._registry.queue_assignments(), db=db)
-        except Exception as error:
-            log_failure(logger, "Durable job queue backfill failed; will retry", error, level=logging.WARNING)
-            return
-        self._legacy_queues_backfilled = True
-        if moved:
-            logger.info("Moved %d pending durable job(s) to their subscribers' queues", moved)
 
     def _still_held(self, job: ClaimedJob) -> bool:
         """Renew the held leases; False when ``job`` is no longer this worker's.

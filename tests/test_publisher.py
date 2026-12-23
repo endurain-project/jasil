@@ -47,15 +47,6 @@ class ExplodingBus:
 
 class RecordingRecorder:
     def __init__(self) -> None:
-        self.queued: list = []
-
-    def record_queued(self, event) -> None:
-        self.queued.append(event)
-
-
-class SessionAwareRecorder(RecordingRecorder):
-    def __init__(self) -> None:
-        super().__init__()
         self.staged: list = []
 
     def record_queued_in(self, event, db) -> None:
@@ -131,7 +122,8 @@ class TestDurableRouting:
 
     def test_a_durable_event_is_recorded_as_queued(self, platform, db, monkeypatch):
         """The outbox path bypasses the bus, which is what normally records the
-        lifecycle, so the dashboard would go dark without this."""
+        lifecycle, so the dashboard would go dark without this. The row must
+        ride the caller's transaction, not its own."""
         recorder = RecordingRecorder()
         monkeypatch.setattr(runtime, "_active_platform", FakePlatform(recorder=recorder))
         _enable_durable_jobs()
@@ -139,19 +131,7 @@ class TestDurableRouting:
 
         publisher.publish("activity.created", {"id": 1}, source="test", db=db)
 
-        assert len(recorder.queued) == 1
-
-    def test_a_session_aware_recorder_stages_on_the_callers_session(self, platform, db, monkeypatch):
-        """The queued row must ride the caller's transaction, not its own."""
-        recorder = SessionAwareRecorder()
-        monkeypatch.setattr(runtime, "_active_platform", FakePlatform(recorder=recorder))
-        _enable_durable_jobs()
-        jobs_registry.registry.register("activity.created", "s", lambda _e: None)
-
-        publisher.publish("activity.created", {"id": 1}, source="test", db=db)
-
         assert [staged_db for _event, staged_db in recorder.staged] == [db]
-        assert recorder.queued == []
 
     def test_durable_delivery_needs_a_session(self, platform, db):
         _enable_durable_jobs()
@@ -1013,22 +993,13 @@ class TestARepeatedEventIdIsIdempotent:
         assert db.query(EventOutbox).count() == 1
 
     def test_the_queued_record_is_written_once(self, db, monkeypatch):
-        recorder = SessionAwareRecorder()
-        monkeypatch.setattr(runtime, "_active_platform", FakePlatform(recorder=recorder))
-
-        for _ in range(2):
-            publisher.publish_on_commit("activity.created", {}, source="test", db=db, event_id="evt-1")
-
-        assert len(recorder.staged) == 1
-
-    def test_a_legacy_recorder_is_called_once(self, db, monkeypatch):
         recorder = RecordingRecorder()
         monkeypatch.setattr(runtime, "_active_platform", FakePlatform(recorder=recorder))
 
         for _ in range(2):
             publisher.publish_on_commit("activity.created", {}, source="test", db=db, event_id="evt-1")
 
-        assert len(recorder.queued) == 1
+        assert len(recorder.staged) == 1
 
     def test_the_real_event_log_has_one_queued_row(self, db, monkeypatch):
         monkeypatch.setattr(runtime, "_active_platform", FakePlatform(recorder=EventLogRecorder(ClockForRecorder())))

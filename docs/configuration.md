@@ -140,8 +140,7 @@ Settings of the `local://` backend; `s3://` takes none.
 | Field | Default | Meaning |
 |---|---|---|
 | `local_url_prefix` | `""` | URL path prefix of the links `local://` builds, for a host serving the data directory under a path such as `/media`. |
-| `local_legacy_layout` | `False` | Also read, list and delete older flat-layout objects in areas not selected by `local_plain_areas`. Off, those directories are never consulted, so other files under `data_dir` cannot be served as objects. |
-| `local_plain_areas` | `frozenset()` | Areas intentionally stored as browsable files at `{data_dir}/{area}/{key}`. Other areas stay in the private hashed layout. Ignored for `s3://`. |
+| `local_plain_areas` | `frozenset()` | Areas intentionally stored as browsable files at `{data_dir}/{area}/{key}`. Other areas stay in the private hashed layout, and other files under `data_dir` cannot be served as objects. Ignored for `s3://`. |
 
 ### `MailSettings`
 

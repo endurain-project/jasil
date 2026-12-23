@@ -386,13 +386,6 @@ class TestRecorder:
 
         assert _row(db, event.event_id).status == "published"
 
-    def test_it_records_a_durable_queueing(self, recorder, db):
-        event = _event()
-
-        recorder.record_queued(event)
-
-        assert _row(db, event.event_id).status == "queued"
-
     def test_a_session_staged_queueing_rolls_back_with_the_caller(self, recorder, db):
         event = _event()
         # A caller always has a domain write in flight; on SQLite the savepoint
@@ -577,12 +570,6 @@ class TestRecorderNeverBreaksProcessing:
             broken.record_published(_event())
 
         assert "record_published failed" in caplog.text
-
-    def test_a_failed_queue_write_is_swallowed(self, broken, caplog):
-        with caplog.at_level("WARNING"):
-            broken.record_queued(_event())
-
-        assert "record_queued failed" in caplog.text
 
     def test_tracking_still_runs_the_handlers(self, broken, caplog):
         """The work must happen even when nothing can be recorded about it."""

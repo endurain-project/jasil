@@ -53,8 +53,6 @@ postgres = [
     "psycopg[binary]>=3.3.10",
 ]
 # Durable jobs: the outbox relay and lease-expiry schedules.
-# The tested floor remains above 3.10.1, whose package-scope ``pkg_resources``
-# import fails on Python 3.12+ environments without setuptools.
 jobs = [
     "apscheduler>=3.11.3",
 ]
@@ -135,7 +133,6 @@ test-db = [
     "pymysql>=1.2.4",
 ]
 dev = [
-    "hatch>=1.18.2",
     {include-group = "lint"},
     {include-group = "test"},
     {include-group = "typecheck"},
@@ -157,10 +154,6 @@ docs = [
 # this floor above the uv that Dependabot bundles silently stops all dependency
 # updates, security ones included. Check what it supports before raising it.
 required-version = ">=0.13.7,<0.15"
-# The locked `uv` is a transitive dependency of hatch, separate from the uv that
-# runs the build. Keep it within the series `required-version` allows, so the
-# lock never jumps a minor series on an unrelated upgrade.
-constraint-dependencies = ["uv<0.15"]
 # Supply-chain cooldown: refuse dependency versions published in the last 7
 # days, so a compromised release has time to be caught before it can enter a
 # build.
@@ -196,22 +189,6 @@ include = [
     "README.md",
     "SECURITY.md",
 ]
-
-[tool.hatch.envs.default]
-type = "virtual"
-path = ".venv"
-
-[tool.hatch.envs.default.scripts]
-lint = "ruff check . --fix"
-format = "ruff format ."
-lint-check = "ruff check ."
-format-check = "ruff format --check ."
-lint-imports = "lint-imports"
-test = "pytest"
-typecheck = "mypy"
-typecheck-ty = "ty check"
-validate = ["lint", "format", "test", "typecheck"]
-check = ["lint-check", "format-check", "lint-imports", "test", "typecheck"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

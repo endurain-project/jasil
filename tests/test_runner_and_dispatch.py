@@ -546,7 +546,7 @@ class TestJobRunner:
         db.rollback()
         assert db.query(ProcessingJob).filter_by(queue="intake", status=jobs_crud.STATUS_PENDING).count() == 1
 
-    def test_a_selective_runner_adopts_only_its_subscribers_legacy_default_rows(
+    def test_a_selective_runner_adopts_only_its_subscribers_default_rows(
         self,
         registry,
         clock,
@@ -592,18 +592,9 @@ class TestJobRunner:
         assert campaign_runner.run_once() == 1
         assert seen == [2, 1]
 
-    def test_a_legacy_default_row_is_retagged_to_its_subscribers_queue(self, registry, clock, session_factory, db):
-        registry.register("activity.created", "campaign-handler", lambda _event: None, queue="campaign")
-        self._enqueue(db, subscriber="campaign-handler")
-        runner = self._selective_runner(registry, clock, session_factory, ("campaign",))
-
-        assert runner.run_once() == 1
-
-        assert stored_job(db).queue == "campaign"
-
     def test_a_subscriber_registered_after_the_runner_was_built_is_routed(self, registry, clock, session_factory, db):
         runner = self._selective_runner(registry, clock, session_factory, ("campaign",))
-        assert runner.run_once() == 0  # the backfill has already run against an empty registry
+        assert runner.run_once() == 0
         seen = []
         registry.register("activity.created", "late-handler", seen.append, queue="campaign")
         self._enqueue(db, subscriber="late-handler")
@@ -900,7 +891,7 @@ class TestInProcessBusRecording:
         def record_published(self, event):
             self.published.append(event)
 
-        def record_queued(self, event):  # pragma: no cover - the bus never queues
+        def record_queued_in(self, event, db):  # pragma: no cover - the bus never queues
             raise AssertionError("the bus must not record 'queued'")
 
         def track(self, event, *, worker_id, handler_name, record_processing=True):

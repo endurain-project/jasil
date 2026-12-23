@@ -1,11 +1,10 @@
 """Helpers for writing event-bus subscribers.
 
-Every domain subscriber in the codebase is written twice: a raising core (the
-durable-job handler, so the runner can retry and eventually dead-letter) and a
-swallowing wrapper (the bus subscriber, so a derived-work failure never breaks
-the producing request). :func:`best_effort` is that wrapper, defined once here
-instead of being copy-pasted per subsystem — which previously meant each copy
-could drift in what it logged and which exceptions it caught.
+A domain subscriber has two forms: a raising core (the durable-job handler, so
+the runner can retry and eventually dead-letter) and a swallowing wrapper (the
+bus subscriber, so a derived-work failure never breaks the producing request).
+:func:`best_effort` is that wrapper, so every subscriber logs and catches the
+same way.
 """
 
 import functools

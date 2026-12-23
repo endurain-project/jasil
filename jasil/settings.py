@@ -433,11 +433,6 @@ class StorageSettings:
         local_url_prefix: URL path prefix of the links ``local://`` builds, for a
             host that serves the data directory under a path such as ``/media``.
             Empty serves from the root. Ignored for ``s3://``.
-        local_legacy_layout: Also read, list and delete objects in the flat
-            ``{data_dir}/{area}/{key}`` layout written by JASIL 0.3 and earlier
-            and by the application JASIL was extracted from. Off by default, so
-            files in other non-opted-in areas are not served as objects. Ignored
-            for ``s3://``.
         local_plain_areas: Areas stored directly under ``data_dir`` as
             ``{data_dir}/{area}/{key}`` for human browsing. Opaque-layout objects
             in these areas remain readable until overwritten or deleted. Ignored
@@ -445,7 +440,6 @@ class StorageSettings:
     """
 
     local_url_prefix: str = ""
-    local_legacy_layout: bool = False
     local_plain_areas: frozenset[str] = frozenset()
 
 
