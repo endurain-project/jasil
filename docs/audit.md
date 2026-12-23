@@ -801,7 +801,9 @@ their locks with `SHA2` instead; nothing else about them changes.
   floor cannot be read, or the drop procedure is missing (for example after a run that failed while creating it),
   the revision stops before changing anything: recreate the procedure with the floor you want using
   `retention_floor_sql`, then upgrade again.
-- Dropping a procedure removes its `EXECUTE` grants, so run `grants_sql` for the maintenance role again.
+- Dropping a procedure removes its `EXECUTE` grants, so run `grants_sql` for the runtime and maintenance roles again,
+  right after the migration. Until then `ensure_partitions()` raises and maintenance logs an error for its partitions
+  and retention steps on every pass (`execute command denied`), and no partition is created.
 - A database whose routines are not installed — a plain log table, an adopted schema — is left as it is.
 - It cannot be rendered as SQL (`--sql`) for MySQL or MariaDB: whether the routines are installed is something only
   a live server can answer.

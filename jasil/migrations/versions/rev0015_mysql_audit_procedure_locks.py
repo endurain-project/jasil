@@ -13,7 +13,7 @@ hold a lower one: when it cannot be read from the body, or that procedure is mis
 changing anything, until the procedure is recreated with ``retention_floor_sql``.
 
 Dropping a procedure removes the ``EXECUTE`` grants on it, so run ``jasil.audit.grants_sql`` for the
-maintenance role again. DDL commits on these servers, so a run that fails part-way can leave one procedure
+runtime and maintenance roles again. DDL commits on these servers, so a run that fails part-way can leave one procedure
 missing; running it again recreates both. A run that fails between dropping and creating the drop procedure
 has lost its floor, so the next one stops until the procedure is recreated as above.
 

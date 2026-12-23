@@ -325,7 +325,7 @@ _ROUTINES: dict[str, ModuleType] = {"postgresql": audit_pg, "mysql": audit_mysql
 
 
 def _partition_routines(db: Session) -> ModuleType | None:
-    """The DDL module whose partition routines the database has installed, or None for a plain table.
+    """The DDL module whose routines manage the log's partitions, or None for a plain table.
 
     A schema built by ``create_all`` (or on SQLite) is a plain table: there are no partitions to manage, and
     retention is a ``DELETE``. A PostgreSQL, MySQL or MariaDB schema that is plain is logged once, because it
@@ -335,7 +335,7 @@ def _partition_routines(db: Session) -> ModuleType | None:
     routines = _ROUTINES.get(db.get_bind(**_on_audit_tables()).dialect.name)
     if routines is None:
         return None
-    if db.scalar(text(routines.INSTALLED_SQL), bind_arguments=_on_audit_tables()) is not None:
+    if db.scalar(text(routines.MANAGED_SQL), bind_arguments=_on_audit_tables()) is not None:
         return routines
     if not _warned_plain:
         logger.warning(

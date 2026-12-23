@@ -44,14 +44,24 @@ INSTANCE = "jasil_instance"
 ENSURE_PROCEDURE = "jasil_audit_ensure_partitions"
 DROP_PROCEDURE = "jasil_audit_drop_partitions"
 TRIGGERS = (f"{LOG}_no_update", f"{LOG}_no_delete")
-#: Maintenance's statements: whether the routines are installed, create partitions, drop them (``prune_at`` may be
-#: NULL, which stamps the prune row with the server's clock), and the UTC clock the retention floor is measured on.
-#: ``information_schema.ROUTINES`` lists only the routines an account may run, and the runtime account may run only
-#: the ensure procedure, so either one being listed means they are installed.
+#: Whether a procedure is installed that this account may run: ``information_schema.ROUTINES`` hides the others, so
+#: only an account that owns the procedures, as a migration does, can read an empty answer as "not installed".
 INSTALLED_SQL = (
     "SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE() "
     "AND ROUTINE_NAME IN ('jasil_audit_ensure_partitions', 'jasil_audit_drop_partitions') "
     "AND ROUTINE_TYPE = 'PROCEDURE' LIMIT 1"
+)
+#: Maintenance's statements: whether partitions are managed here, create them, drop them (``prune_at`` may be NULL,
+#: which stamps the prune row with the server's clock), and the UTC clock the retention floor is measured on.
+#: A partitioned log counts without a visible procedure: calling it then fails and names the missing ``EXECUTE``
+#: grant, where taking the log for a plain table would create no partition and say nothing. A visible procedure
+#: counts without partitions: ``rev0008`` failed part-way, and the call says so.
+MANAGED_SQL = (
+    "SELECT 1 FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA = DATABASE() "
+    "AND TABLE_NAME = 'jasil_audit_log' AND PARTITION_NAME IS NOT NULL "
+    "UNION SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE() "
+    "AND ROUTINE_NAME IN ('jasil_audit_ensure_partitions', 'jasil_audit_drop_partitions') "
+    "AND ROUTINE_TYPE = 'PROCEDURE'"
 )
 #: The body of the drop procedure, which declares the retention floor it was created with.
 DROP_BODY_SQL = (
@@ -279,8 +289,8 @@ def procedures_ddl(schema: str, floor_days: int) -> list[str]:
     """Return the statements that recreate the two partition procedures, one at a time.
 
     MySQL has no ``CREATE OR REPLACE PROCEDURE``, so this is DROP then CREATE; dropping a procedure removes
-    the ``EXECUTE`` grants on it, so run :func:`jasil.audit.grants_sql` for the maintenance role again
-    afterwards. Migration ``rev0015`` uses this to replace the procedures whose lock names called MD5().
+    the ``EXECUTE`` grants on it, so run :func:`jasil.audit.grants_sql` for the runtime and maintenance roles
+    again afterwards. Migration ``rev0015`` uses this to replace the procedures whose lock names called MD5().
 
     Each procedure is dropped and recreated before the other is touched: DDL commits statement by statement,
     so a run that fails still leaves one of them, by which the next run knows the routines are installed. The

@@ -8,7 +8,7 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
-Geocoding now works with any server that speaks the Nominatim, Photon or Pelias API, including one that needs a key or serves requests under a path. **It is breaking for a host that uses geocode.maps.co**: `geocode://` and `GeocodingSettings.api_key` are removed; see **Upgrading**. It also removes compatibility code for 0.8 and older releases, which is breaking only for a host that still uses `local_legacy_layout`, supplies its own event recorder, calls `JobHandlerRegistry.queue_assignments()`, or runs 0.7 processes. No migration is added.
+Geocoding now works with any server that speaks the Nominatim, Photon or Pelias API, including one that needs a key or serves requests under a path. **It is breaking for a host that uses geocode.maps.co**: `geocode://` and `GeocodingSettings.api_key` are removed; see **Upgrading**. It also removes compatibility code for 0.8 and older releases, which is breaking only for a host that still uses `local_legacy_layout`, supplies its own event recorder, calls `JobHandlerRegistry.queue_assignments()`, or runs 0.7 processes. **On MySQL and MariaDB**, `postgres-advisory://` now stops the startup, and a host with separate database roles must check its audit grants, whether or not it upgrades; see the first two items of **Upgrading**. No migration is added.
 
 ### Added
 
@@ -20,7 +20,7 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 ### Changed
 
 - The startup line that reports geocoding as enabled names the host, no longer the whole URL.
-- **`postgres-advisory://` on a database other than PostgreSQL stops `build_platform` with a `ValueError`.** The platform was built, and then every retention prune and audit maintenance run failed when it took the lock; see **Upgrading**.
+- **BREAKING: `postgres-advisory://` on a database other than PostgreSQL stops `build_platform` with a `ValueError`.** The platform was built, and then every retention prune and audit maintenance run failed when it took the lock; see **Upgrading**.
 - **BREAKING: `EventRecorder.record_queued_in(event, db)` is a required method of the protocol** and replaces `record_queued(event)`, which is removed. It stages the `queued` row on the caller's session. It was optional, and the publisher fell back to `record_queued` without it.
 - **A pending job that a selective worker takes from the `default` queue keeps `default` as its queue.** The worker still adopts the `default` rows of its subscribers on every claim, but no longer moves them to the subscriber's queue once at startup, so the job, its attempts and the summaries show `default`, and the adopted rows of all its queues share one turn in the queue rotation.
 
@@ -35,10 +35,15 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 ### Fixed
 
 - **Deleting a key too long for the filesystem from a plain storage area does nothing**, like deleting any other missing object. It raised `StorageBackendUnavailableError` marked transient, so a job that retries an outage retried it for nothing.
+- **On MySQL and MariaDB, audit maintenance no longer takes a partitioned log for a plain table when its account lost the `EXECUTE` grants**, as it does when `rev0015` recreates the procedures. `ensure_partitions()` returned without creating a partition, and each retention pass recorded an `audit.retention.prune` entry for a prune that then failed. Both now fail with the server's `execute command denied`.
 
 ### Upgrading
 
-- **A host on MySQL or MariaDB that sets `lock_uri="postgres-advisory://"`** changes it to `mysql-named://`. Its scheduled retention and audit maintenance have not run so far, so the first run may have a backlog to delete; if audit partitions ran out meanwhile, call `jasil.audit.ensure_partitions()` at startup, before anything writes an audit row.
+- **A host on MySQL or MariaDB that gives its accounts the grants of `jasil.audit.grants_sql`** runs those statements again, as the owner of the tables, if it has not since migration `rev0015` (0.30.0). Do it now, on the release you run: it needs no upgrade. `rev0015` recreates the audit procedures, which removes the `EXECUTE` grants of both the runtime and the maintenance role, and the notes of 0.30.0 named only the maintenance role. No migration can restore them, because the server keeps no record of who held them.
+  - Without them, 0.30 to 0.32 create no audit partitions and say so only with the warning `jasil_audit_log is a plain table`. `get_audit_health()["furthest_partition_date"]` stops advancing, and audited writes fail once that day has passed, 7 days after the last partition was created by default.
+  - From this release `ensure_partitions()` raises instead, so a host that calls it at startup does not start until the grants are back. As before, call it as the maintenance role or the owner of the tables: the runtime role may not update `jasil_instance`.
+  - Not affected: PostgreSQL, SQLite, and accounts that own the procedures or hold `EXECUTE` on the whole database.
+- **A host on MySQL or MariaDB that sets `lock_uri="postgres-advisory://"`** changes it to `mysql-named://`, or it does not start. Its scheduled retention and audit maintenance have not run so far, so the first run may have a backlog to delete; if audit partitions ran out meanwhile, call `jasil.audit.ensure_partitions()` at startup, before anything writes an audit row.
 - **A host on geocode.maps.co** replaces `GeocodingSettings(uri="geocode://", api_key=key)` with:
 
   ```python
