@@ -670,7 +670,11 @@ def mark_job_completed(
 
 
 def _owned_claim(job_id: str, *, worker_id: str, attempt: int) -> tuple[Any, ...]:
-    """Match one exact claim generation so a stale worker cannot finalize its replacement."""
+    """Match one exact claim generation so a stale worker cannot finalize its replacement.
+
+    A caller that reads the claim before it writes locks the row (``FOR UPDATE``). The heartbeat may renew the
+    lease in between, and MariaDB 11.8 refuses to write a row that changed after the transaction read it.
+    """
     return (
         ProcessingJob.id == job_id,
         ProcessingJob.status == STATUS_CLAIMED,
@@ -725,9 +729,9 @@ def mark_job_failed(
     truncated = fit_length(error_message, MAX_STORED_ERROR_LENGTH)
     status = ""
     attempt_state = db.execute(
-        select(
-            ProcessingJob.attempts, ProcessingJob.deferrals, ProcessingJob.budget_offset, ProcessingJob.max_attempts
-        ).where(*ownership)
+        select(ProcessingJob.attempts, ProcessingJob.deferrals, ProcessingJob.budget_offset, ProcessingJob.max_attempts)
+        .where(*ownership)
+        .with_for_update()
     ).one_or_none()
     if attempt_state is not None:
         # A deferred claim is not an attempt, and the claims up to the last
@@ -836,7 +840,9 @@ def mark_job_deferred(
     ownership = _owned_claim(job_id, worker_id=worker_id, attempt=attempt)
     truncated = fit_length(reason, MAX_STORED_ERROR_LENGTH)
     status = ""
-    counts = db.execute(select(ProcessingJob.deferrals, ProcessingJob.outage_deferrals).where(*ownership)).one_or_none()
+    counts = db.execute(
+        select(ProcessingJob.deferrals, ProcessingJob.outage_deferrals).where(*ownership).with_for_update()
+    ).one_or_none()
     if counts is not None:
         deferrals, outage_deferrals = counts
         if outage_since is None and deferrals - outage_deferrals >= max_deferrals:
@@ -930,7 +936,9 @@ def mark_job_continued(
     ownership = _owned_claim(job_id, worker_id=worker_id, attempt=attempt)
     truncated = fit_length(reason, MAX_STORED_ERROR_LENGTH)
     status = ""
-    continuations = db.execute(select(ProcessingJob.continuations).where(*ownership)).scalar_one_or_none()
+    continuations = db.execute(
+        select(ProcessingJob.continuations).where(*ownership).with_for_update()
+    ).scalar_one_or_none()
     if continuations is not None:
         if continuations >= max_continuations:
             db.rollback()  # nothing was written; end the read transaction

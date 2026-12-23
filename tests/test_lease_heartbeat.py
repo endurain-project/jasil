@@ -12,7 +12,7 @@ import threading
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 import jasil.container as container
 import jasil.jobs._worker_registry as worker_registry
@@ -844,6 +844,71 @@ class TestTheReaperDoesNotRequeueARenewedLease:
 
         assert reclaimed == 1
         assert db.get(ProcessingJob, job.id).status == jobs_crud.STATUS_PENDING
+
+
+class _RenewsAfterTheFirstRead:
+    """A session after whose first read the worker's heartbeat, on a session of its own, renews the lease.
+
+    The heartbeat waits for a row the outcome write has locked; here it skips one, so that the test cannot block.
+    """
+
+    def __init__(self, session, session_factory, job):
+        self._session, self._session_factory, self._job = session, session_factory, job
+        self._read = False
+
+    def execute(self, *args, **kwargs):
+        result = self._session.execute(*args, **kwargs)
+        if self._read:
+            return result
+        self._read = True
+        result = result.freeze()()
+        with self._session_factory() as heartbeat:
+            free = select(ProcessingJob.id).where(ProcessingJob.id == self._job.id).with_for_update(skip_locked=True)
+            if heartbeat.scalar(free) is not None:
+                jobs_crud.renew_leases(
+                    {self._job.id: self._job.attempts},
+                    worker_id="w1",
+                    lease_seconds=LEASE,
+                    now=T0 + timedelta(seconds=INTERVAL),
+                    db=heartbeat,
+                )
+        return result
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
+
+
+class TestAnOutcomeIsRecordedWhileTheHeartbeatRenews:
+    """MariaDB 11.8 refuses to write a row that changed since the transaction read it (error 1020)."""
+
+    @pytest.mark.parametrize(
+        ("record", "status"),
+        [
+            (
+                lambda job, **claim: jobs_crud.mark_job_failed(job, "x", base_seconds=1, max_seconds=1, **claim),
+                jobs_crud.STATUS_PENDING,
+            ),
+            (
+                lambda job, **claim: jobs_crud.mark_job_deferred(job, "x", retry_at=T0, max_deferrals=5, **claim),
+                jobs_crud.STATUS_DEFERRED,
+            ),
+            (
+                lambda job, **claim: jobs_crud.mark_job_continued(
+                    job, "x", available_at=T0, max_continuations=5, **claim
+                ),
+                jobs_crud.STATUS_CONTINUED,
+            ),
+        ],
+        ids=["failed", "deferred", "continued"],
+    )
+    def test_the_outcome_lands(self, db, session_factory, record, status):
+        _enqueue(db, "s")
+        (job,) = jobs_crud.claim_jobs(worker_id="w1", limit=1, lease_seconds=LEASE, now=T0, db=db)
+        racing = _RenewsAfterTheFirstRead(db, session_factory, job)
+
+        assert record(job.id, worker_id="w1", attempt=job.attempts, now=T0, db=racing) == status
+
+        assert _job(db, "s").status == jobs_crud.STATUS_PENDING
 
 
 class TestLeaseLostSignal:
