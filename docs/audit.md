@@ -692,9 +692,9 @@ while page.next_cursor is not None:
 | `verify_checkpoints(public_key, from_ts, to_ts)` | A `VerificationReport` |
 
 Filters: `action_ids`, `categories`, `severities`, `outcomes`, `app_names`, `actor_id`, `actor_type`, `target_type`, `target_id`,
-`target_owner_id`, `request_id`, `event_id`, `source`, `scope`, `from_ts`, `to_ts` (both inclusive). `AuditFilters` refuses
-any other name with a Pydantic `ValidationError`. Pagination is keyset
-over `(occurred_at, id)`, never offset. The time range is **always bounded** so partition pruning applies: it
+`target_owner_id`, `request_id`, `event_id`, `source`, `scope`, `from_ts`, `to_ts` (both inclusive). Every text filter matches
+the exact value, on every database: case, accents and trailing spaces count. `AuditFilters` refuses any other
+name with a Pydantic `ValidationError`. Pagination is keyset over `(occurred_at, id)`, never offset. The time range is **always bounded** so partition pruning applies: it
 defaults to the 24 hours before `to_ts`, which defaults to now, and may cover at most 31 days (`summary(hours)`
 takes 1 to 744); an inverted or longer range raises `ValueError`, so read a longer period one range at a time.
 `limit` is 1 to 500.

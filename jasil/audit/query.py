@@ -16,10 +16,11 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.engine import ScalarResult
-from sqlalchemy.sql.elements import ColumnElement, SQLColumnExpression
+from sqlalchemy.sql.elements import SQLColumnExpression
 
 import jasil.orm as jasil_orm
-from jasil._core.listing import fetch_page, match_any, time_range
+from jasil._core.dialects import text_is_any
+from jasil._core.listing import fetch_page, time_range
 from jasil._core.timestamps import as_utc
 from jasil.audit import service
 from jasil.audit.checkpoints import verify_checkpoints
@@ -68,33 +69,35 @@ def list_entries(
     filters = filters or AuditFilters()
     from_ts, to_ts = time_range(filters.from_ts, filters.to_ts, now=service.now(), maximum=MAX_WINDOW)
 
-    conditions: list[ColumnElement[bool]] = [
-        AuditLog.occurred_at >= from_ts,
-        AuditLog.occurred_at <= to_ts,
-        *match_any(
-            (AuditLog.action_id, filters.action_ids),
-            (AuditLog.category, filters.categories),
-            (AuditLog.severity, filters.severities),
-            (AuditLog.outcome, filters.outcomes),
-            (AuditLog.app_name, filters.app_names),
+    texts: tuple[tuple[SQLColumnExpression[str | None], list[str] | None], ...] = (
+        (AuditLog.action_id, filters.action_ids),
+        (AuditLog.category, filters.categories),
+        (AuditLog.severity, filters.severities),
+        (AuditLog.outcome, filters.outcomes),
+        (AuditLog.app_name, filters.app_names),
+        *(
+            (column, None if value is None else [value])
+            for column, value in (
+                (AuditLog.actor_id, filters.actor_id),
+                (AuditLog.actor_type, filters.actor_type),
+                (AuditLog.target_type, filters.target_type),
+                (AuditLog.target_id, filters.target_id),
+                (AuditLog.target_owner_id, filters.target_owner_id),
+                (AuditLog.request_id, filters.request_id),
+                (AuditLog.event_id, filters.event_id),
+                (AuditLog.source, filters.source),
+                (AuditLog.scope, filters.scope),
+            )
         ),
-    ]
-    for column, value in (
-        (AuditLog.actor_id, filters.actor_id),
-        (AuditLog.actor_type, filters.actor_type),
-        (AuditLog.target_type, filters.target_type),
-        (AuditLog.target_id, filters.target_id),
-        (AuditLog.target_owner_id, filters.target_owner_id),
-        (AuditLog.request_id, filters.request_id),
-        (AuditLog.event_id, filters.event_id),
-        (AuditLog.source, filters.source),
-        (AuditLog.scope, filters.scope),
-    ):
-        if value is not None:
-            conditions.append(column == value)
+    )
     with jasil_orm.get_sessionmaker()() as db:
+        bind = db.get_bind(AuditLog)
         rows, next_cursor = fetch_page(
-            select(AuditLog).where(*conditions),
+            select(AuditLog).where(
+                AuditLog.occurred_at >= from_ts,
+                AuditLog.occurred_at <= to_ts,
+                *(text_is_any(column, values, bind=bind) for column, values in texts if values is not None),
+            ),
             AuditLog.occurred_at,
             AuditLog.id,
             db=db,
@@ -152,13 +155,13 @@ def summary(hours: int = 24, *, app_names: list[str] | None = None) -> AuditSumm
         raise ValueError(f"hours must be between 1 and {longest}, not {hours}")
     until = service.now()
     window = [AuditLog.occurred_at >= until - timedelta(hours=hours), AuditLog.occurred_at <= until]
-    if app_names is not None:
-        window.append(AuditLog.app_name.in_(app_names))
 
     def counts(column: SQLColumnExpression[str]) -> dict[str, int]:
         return {key: count for key, count in db.execute(select(column, func.count()).where(*window).group_by(column))}
 
     with jasil_orm.get_sessionmaker()() as db:
+        if app_names is not None:
+            window.append(text_is_any(AuditLog.app_name, app_names, bind=db.get_bind(AuditLog)))
         by_category = counts(AuditLog.category)
         by_outcome = counts(AuditLog.outcome)
         by_severity = counts(AuditLog.severity)

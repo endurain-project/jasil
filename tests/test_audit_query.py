@@ -95,6 +95,21 @@ class TestFilters:
     def test_each_filter_narrows(self, filters, expected):
         assert self._ids(**filters) == expected
 
+    @pytest.mark.parametrize("field", ["target_id", "actor_id", "scope", "app_names"])
+    def test_a_filter_matches_the_exact_text(self, audit_env, actions, field):
+        """MySQL and MariaDB compare text ignoring case, accents and, in some collations, trailing spaces."""
+        for value in ("acme", "ACME", "acmé", "acme "):
+            if field == "app_names":
+                audit_env.configure(app_name=value)
+            context = {field: value} if field in ("actor_id", "scope") else {}
+            _write(audit_env, actions["login"], context=context, **({"target_id": value} if not context else {}))
+
+        found = jasil_audit.list_entries(AuditFilters(**{field: ["acmé"] if field == "app_names" else "acmé"})).entries
+
+        assert [entry.app_name if field == "app_names" else getattr(entry, field) for entry in found] == ["acmé"]
+        if field == "app_names":
+            assert jasil_audit.summary(app_names=["acmé"]).total == 1
+
     def test_an_entry_carries_its_scope(self):
         entries = jasil_audit.list_entries().entries
 
