@@ -344,6 +344,11 @@ file under `data_dir` can be served as an object.
     `max_bytes` while reading. On a breach they raise `StorageSizeLimitError`, and
     no partial new object is visible: local disk removes its temporary file and S3
     calls `AbortMultipartUpload`. The previous object, if any, stays in place.
+- On S3, `save_stream` stores at most 78.125 GiB: it uploads in parts of 8 MiB, and
+    S3 accepts 10,000 of them. A longer stream fails only once that much has been
+    uploaded, with a `StorageBackendUnavailableError` whose `transient` is False, and
+    leaves no partial object. Use a [resumable upload](#resumable-upload-contract)
+    for a larger object, since its parts may be up to 5 GiB each.
 - Every local write (`save`, `save_stream`, an upload part, `complete_upload`)
     goes to a temporary file that is flushed to disk before an atomic rename
     publishes it, and the directory holding the new name is synced after, so a
