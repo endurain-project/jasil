@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import Connection
 from sqlalchemy.orm import Session
 
@@ -414,7 +414,8 @@ def _prepare(record: AuditRecord, settings: AuditSettings) -> AuditEntry:
             if "\x00" in value:
                 raise ValueError(f"{name} must not contain a NUL character")
     payload = action.details_model.model_validate({} if record.details is None else record.details)
-    details = payload.model_dump(mode="json") or None
+    # By the declared model, not the payload's own: an instance of a subclass would add the fields it declares.
+    details = TypeAdapter(action.details_model).dump_python(payload, mode="json") or None
     if details is not None:
         unstorable = _unstorable(details)
         if unstorable is not None:

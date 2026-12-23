@@ -10,7 +10,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from pydantic import Field, ValidationError
+from pydantic import ConfigDict, Field, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError
 
@@ -263,6 +263,17 @@ class TestDetails:
         db.commit()
 
         assert [row.details for row in _rows(db)] == [{"fields": ["a"]}, {"fields": ["b"]}]
+
+    @pytest.mark.parametrize("extra", ["ignore", "allow"])
+    def test_fields_only_a_subclass_of_the_model_declares_are_dropped(self, db, change, extra):
+        class WithPassword(ProfileChange):
+            model_config = ConfigDict(extra=extra)
+            password: str
+
+        jasil_audit.stage(db, change, details=WithPassword(fields=["a"], password="hunter2", token="t"))
+        db.commit()
+
+        assert _rows(db)[0].details == {"fields": ["a"]}
 
     def test_an_action_without_details_stores_null(self, db, audit_env):
         action = jasil_audit.get_catalog().register(

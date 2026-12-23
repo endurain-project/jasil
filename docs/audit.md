@@ -158,7 +158,8 @@ so a reader can tell shapes apart as the model evolves.
 
 **`details` carry ids and the names of the fields that changed. Never a secret, a token, a password, a key, or a
 value that would be one.** The row is meant to be read by operators, kept for months and copied to evidence
-storage. Keys the model does not declare are dropped, not stored: `AuditAction` refuses a `details_model` that sets
+storage. Keys the model does not declare are dropped, not stored, and so are the fields only a subclass of it declares
+when you pass an instance of one: `AuditAction` refuses a `details_model` that sets
 `extra="allow"`, and the default (`ignore`) and `forbid` are both accepted. As a guard against a payload that has grown
 into a data dump, a serialized payload over `audit.max_details_bytes` (4096 by default) is refused with
 `AuditDetailsError`, as is one holding a NUL character or a number that is not finite (PostgreSQL's `jsonb` rejects
