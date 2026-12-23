@@ -301,7 +301,9 @@ def _build_state(settings: JasilSettings, clock: ClockProvider) -> StateProvider
 
 def _build_storage(settings: JasilSettings, clock: ClockProvider) -> StorageProvider:
     storage_uri = settings.resolved_storage_uri
-    scheme, _, rest = storage_uri.partition("://")
+    scheme, separator, rest = storage_uri.partition("://")
+    if not separator:  # the consistency check reads no scheme from it, so ``local`` must not build either
+        raise _unsupported_scheme("storage_uri", storage_uri)
     if scheme == "local":
         # Root the backend at the configured data dir; each storage *area* is a
         # subdirectory under it.
@@ -403,7 +405,9 @@ def _build_event_recorder(settings: JasilSettings, clock: ClockProvider) -> Even
 
 def _build_lock(settings: JasilSettings) -> LockProvider:
     lock_uri = settings.resolved_lock_uri
-    scheme, _, _ = lock_uri.partition("://")
+    scheme, separator, _ = lock_uri.partition("://")
+    if not separator:  # the consistency check reads no scheme from it, so ``noop`` must not build either
+        raise _unsupported_scheme("lock_uri", lock_uri)
     if scheme == "noop":
         return NoopLock()
     if scheme == "postgres-advisory":

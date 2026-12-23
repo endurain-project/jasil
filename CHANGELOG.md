@@ -22,6 +22,7 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
 
 - The startup line that reports geocoding as enabled names the host, no longer the whole URL.
 - **BREAKING: `postgres-advisory://` on a database other than PostgreSQL stops `build_platform` with a `ValueError`.** The platform was built, and then every retention prune and audit maintenance run failed when it took the lock; see **Upgrading**.
+- **BREAKING: `storage_uri` and `lock_uri` must be written with `://`.** `storage_uri="local"` and `lock_uri="noop"` were accepted, but the startup check that refuses local storage on several nodes, or no lock across several processes, did not recognise them, so such a deployment started. A value without `://` now stops `build_platform` with a `ValueError`; see **Upgrading**.
 - **BREAKING: `EventRecorder.record_queued_in(event, db)` is a required method of the protocol** and replaces `record_queued(event)`, which is removed. It stages the `queued` row on the caller's session. It was optional, and the publisher fell back to `record_queued` without it.
 - **A pending job that a selective worker takes from the `default` queue keeps `default` as its queue.** The worker still adopts the `default` rows of its subscribers on every claim, but no longer moves them to the subscriber's queue once at startup, so the job, its attempts and the summaries show `default`, and the adopted rows of all its queues share one turn in the queue rotation.
 
@@ -48,6 +49,7 @@ Geocoding now works with any server that speaks the Nominatim, Photon or Pelias 
   - Not affected: PostgreSQL, SQLite, and accounts that own the procedures or hold `EXECUTE` on the whole database.
 - **A host on MySQL or MariaDB that sets `lock_uri="postgres-advisory://"`** changes it to `mysql-named://`, or it does not start. Its scheduled retention and audit maintenance have not run so far, so the first run may have a backlog to delete; if audit partitions ran out meanwhile, call `jasil.audit.ensure_partitions()` at startup, before anything writes an audit row.
 - **A host with durable handlers that return when `jasil.jobs.lease_lost()` is true** replaces the check with `jasil.jobs.raise_if_lease_lost()`. On an earlier release, raise any exception there instead. A handler that catches the `MailError` of kind `lease_lost` lets it propagate.
+- **A host that sets `storage_uri` or `lock_uri` without `://`** adds it: `local://`, `none://`, `noop://`, `postgres-advisory://`.
 - **A host on geocode.maps.co** replaces `GeocodingSettings(uri="geocode://", api_key=key)` with:
 
   ```python

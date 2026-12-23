@@ -118,6 +118,12 @@ class TestStorageResolution:
         with pytest.raises(ValueError, match="Unsupported storage_uri scheme"):
             container._build_storage(_settings(storage_uri="ftp://files"), SystemClock())
 
+    @pytest.mark.parametrize("uri", ["local", "none"])
+    def test_a_uri_without_a_scheme_separator_is_refused(self, uri):
+        """The consistency check reads no scheme from it, so it must not build a backend the check never judged."""
+        with pytest.raises(ValueError, match=r"storage_uri is not a scheme://\.\.\. URI"):
+            container._build_storage(_settings(storage_uri=uri), SystemClock())
+
     def test_none_uri_disables_storage(self):
         assert isinstance(container._build_storage(_settings(storage_uri="none://"), SystemClock()), NullStorage)
 
@@ -217,6 +223,12 @@ class TestLockResolution:
     def test_an_unknown_scheme_is_refused(self):
         with pytest.raises(ValueError, match="Unsupported lock_uri scheme"):
             container._build_lock(_settings(lock_uri="zookeeper://"))
+
+    @pytest.mark.parametrize("uri", ["noop", "postgres-advisory", "mysql-named"])
+    def test_a_uri_without_a_scheme_separator_is_refused(self, uri, postgres_database):
+        """The consistency check reads no scheme from it, so it must not build a backend the check never judged."""
+        with pytest.raises(ValueError, match=r"lock_uri is not a scheme://\.\.\. URI"):
+            container._build_lock(_settings(lock_uri=uri))
 
     def test_none_is_not_accepted_because_the_lock_is_not_optional(self):
         with pytest.raises(ValueError, match="Unsupported lock_uri scheme"):
