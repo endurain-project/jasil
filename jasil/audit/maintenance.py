@@ -470,6 +470,7 @@ def schedule_audit_maintenance(scheduler: "AsyncIOScheduler", *, run_at_startup:
         replace_existing=True,
         max_instances=1,
         coalesce=True,
+        misfire_grace_time=None,  # run however late, rather than skip the pass
         **starts_now,
     )
     logger.info("Scheduled JASIL audit maintenance")

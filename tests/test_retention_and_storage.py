@@ -4,6 +4,7 @@ Retention is single-runner across replicas and inert unless configured; the
 storage backend's contract is mostly about refusing to write outside its root.
 """
 
+import asyncio
 import contextlib
 import errno
 import io
@@ -16,6 +17,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED, EVENT_JOB_MISSED
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy.exc import OperationalError
 
@@ -464,6 +466,29 @@ class TestScheduleRetentionMaintenance:
         retention.schedule_retention_maintenance(scheduler, run_at_startup=False)
 
         assert scheduler.get_jobs()[0].next_run_time > datetime.now(UTC)
+
+    async def test_a_startup_run_the_scheduler_reaches_late_still_runs(self, monkeypatch):
+        """A host may start its scheduler long after registering the job, and the next run is an interval away."""
+        ran = asyncio.Event()
+        outcomes = []
+
+        def record(event):
+            outcomes.append(event.code)
+            ran.set()
+
+        monkeypatch.setattr(retention, "_prune_scheduled", lambda: None)
+        scheduler = AsyncIOScheduler()
+        scheduler.add_listener(record, EVENT_JOB_EXECUTED | EVENT_JOB_MISSED | EVENT_JOB_ERROR)
+        retention.schedule_retention_maintenance(scheduler)
+        scheduler.get_jobs()[0].modify(next_run_time=datetime.now(UTC) - timedelta(minutes=1))
+
+        scheduler.start()
+        try:
+            await asyncio.wait_for(ran.wait(), timeout=5)
+        finally:
+            scheduler.shutdown(wait=False)
+
+        assert outcomes == [EVENT_JOB_EXECUTED]
 
 
 class TestLocalStorage:
