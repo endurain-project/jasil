@@ -26,14 +26,15 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import jasil._core.network as network
 import jasil._core.redis_clients as redis_clients
 import jasil._core.state_keys as state_keys
 import jasil.capabilities as capabilities
 from jasil._core.mail_problems import SMTP_PORTS, MailProblemCode, mail_problems
-from jasil._reloading import ReloadingGeocoding, ReloadingMail, TransientBuildError
+from jasil._reloading import ReloadingGeocoding, ReloadingMail, ReloadingWeather, TransientBuildError
+from jasil.backends._upstream_http import secret_rejection_reason
 from jasil.backends.clock_system import SystemClock
 from jasil.backends.events_inprocess import InProcessEventBus
 from jasil.backends.events_none import NullEventBus
@@ -57,6 +58,7 @@ from jasil.backends.state_memory import MemoryState
 from jasil.backends.state_redis import RedisState
 from jasil.backends.storage_local import LocalStorage
 from jasil.backends.storage_none import NullStorage
+from jasil.backends.weather_http import HttpWeather, NullWeather, resolve_endpoints
 from jasil.profile import DeploymentProfile
 from jasil.providers import (
     MAIL_SEND_DEADLINE_SECONDS,
@@ -71,8 +73,16 @@ from jasil.providers import (
     RealtimeProvider,
     StateProvider,
     StorageProvider,
+    WeatherProvider,
 )
-from jasil.settings import GeocodingSettings, JasilSettings, MailSettings, RuntimeSources, get_settings
+from jasil.settings import (
+    GeocodingSettings,
+    JasilSettings,
+    MailSettings,
+    RuntimeSources,
+    WeatherSettings,
+    get_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,8 +96,15 @@ _GEOCODING_SCHEMES = {
     "pelias+http": ("pelias", False),
 }
 
-#: The path ``geocoding.uri`` may carry: segments of unreserved characters, none of them ``.`` or ``..``.
-_GEOCODING_PATH_PREFIX = re.compile(r"(?:/(?!\.{1,2}(?:/|\Z))[A-Za-z0-9._~-]+)*")
+#: ``weather.uri`` schemes, likewise.
+_WEATHER_SCHEMES = {
+    "open-meteo": ("open-meteo", True),
+    "open-meteo+http": ("open-meteo", False),
+    "visual-crossing": ("visual-crossing", True),
+}
+
+#: The path either URI may carry: segments of unreserved characters, none of them ``.`` or ``..``.
+_SERVICE_PATH_PREFIX = re.compile(r"(?:/(?!\.{1,2}(?:/|\Z))[A-Za-z0-9._~-]+)*")
 
 
 @dataclass(frozen=True)
@@ -125,6 +142,8 @@ class Platform:
         isolation: Runs a call away from the caller's process, with a timeout and a memory limit. Defaults
             to an :class:`~jasil.backends.isolation_inline.InlineIsolation`, so a hand-built ``Platform`` need
             not supply it; ``build_platform`` selects ``process://`` unless ``isolation.uri`` says otherwise.
+        weather: Weather provider. Always present, as ``geocoding`` is: a no-op backend when weather is
+            unconfigured or misconfigured, which is also the default of a hand-built ``Platform``.
     """
 
     profile: DeploymentProfile
@@ -139,6 +158,7 @@ class Platform:
     realtime: RealtimeProvider = field(default_factory=InProcessRealtime)
     audit_sink: AuditSink | None = None
     isolation: IsolationProvider = field(default_factory=InlineIsolation)
+    weather: WeatherProvider = field(default_factory=NullWeather)
     # The shared Redis clients this platform's backends took, which :meth:`close` gives back. Set by
     # ``build_platform``; a platform assembled by hand took none through it and releases none.
     _shared_redis: list[redis_clients.ClientKey] = field(default_factory=list, repr=False, compare=False)
@@ -185,12 +205,12 @@ def build_platform(
             host installed via ``jasil.settings.configure``.
         clock: Time source to wire into the platform and every backend that
             reads the time: mail's ``Date``, in-memory state expiry and rate
-            gates, local upload sessions, the geocoder's waits and the retry of
+            gates, local upload sessions, the geocoder's and weather's waits and the retry of
             a runtime source. Defaults to :class:`SystemClock`; a test helper
             passes a controllable one.
-        sources: Callables returning the current mail and/or geocoding settings.
-            For a capability with a source, ``settings.mail`` / ``settings.geocoding``
-            are ignored and ``Platform.mail`` / ``Platform.geocoding`` follow the
+        sources: Callables returning the current mail, geocoding and/or weather settings.
+            For a capability with a source, its field of ``settings`` is ignored and
+            ``Platform.mail`` / ``Platform.geocoding`` / ``Platform.weather`` follow the
             source without a restart (see :class:`~jasil.settings.RuntimeSources`).
             No source is called here: the first call happens on first use.
 
@@ -225,11 +245,16 @@ def build_platform(
     with redis_clients.track_acquisitions() as shared_redis:
         try:
             state = _build_state(settings, clock)
-            # After the state, which holds its rate gate. It never raises for a bad setting: it disables itself.
+            # After the state, which holds their rate gates. Neither raises for a bad setting: it disables itself.
             geocoding = (
                 _build_runtime_geocoding(settings, state, clock, sources.geocoding)
                 if sources.geocoding
                 else _build_geocoding(settings, state, clock)
+            )
+            weather = (
+                _build_runtime_weather(settings, state, clock, sources.weather)
+                if sources.weather
+                else _build_weather(settings, state, clock)
             )
             storage = _build_storage(settings, clock)
             events = _build_events(settings, recorder)
@@ -254,6 +279,7 @@ def build_platform(
         realtime=realtime,
         audit_sink=audit_sink,
         isolation=isolation,
+        weather=weather,
         _shared_redis=shared_redis,
     )
 
@@ -432,6 +458,20 @@ def _build_runtime_geocoding(
     )
 
 
+def _build_runtime_weather(
+    settings: JasilSettings, state: StateProvider, clock: ClockProvider, source: Callable[[], WeatherSettings]
+) -> ReloadingWeather:
+    """Wrap ``source`` so weather is rebuilt, with the captured network policy, when it changes.
+
+    Every rebuild shares ``state``, so a reload keeps the service's rate and daily budgets.
+    """
+    return ReloadingWeather(
+        source,
+        lambda fresh: _build_weather(replace(settings, weather=fresh), state, clock, retry_unresolved=True),
+        clock,
+    )
+
+
 def _build_runtime_mail(
     settings: JasilSettings, clock: ClockProvider, source: Callable[[], MailSettings]
 ) -> ReloadingMail:
@@ -454,6 +494,46 @@ def _build_runtime_mail(
         return _build_mail(replace(settings, mail=fresh), clock)
 
     return ReloadingMail(source, build, clock)
+
+
+def _parse_service_uri(
+    uri: str, *, setting: str, feature: str, schemes: dict[str, tuple[str, bool]]
+) -> SplitResult | None:
+    """Split the URI that selects an HTTP service, or log why it cannot be used and return None.
+
+    The URI is never echoed, beyond its scheme: it is operator input, and keeping it out of the log costs nothing.
+
+    Args:
+        uri: The configured value.
+        setting: Its name, for the log.
+        feature: What the log says is disabled.
+        schemes: The schemes it may have.
+    """
+    try:
+        parts = urlsplit(uri)
+        _ = parts.port  # validates the port
+    except ValueError:
+        logger.warning("%s is not a valid URI; %s is disabled", setting, feature)
+        return None
+    if parts.scheme not in schemes or "://" not in uri:
+        logger.warning(
+            "%s scheme %r is not supported (expected one of: %s); %s is disabled",
+            setting,
+            parts.scheme,
+            ", ".join(schemes),
+            feature,
+        )
+        return None
+    path_prefix = parts.path.rstrip("/")
+    if "@" in parts.netloc or parts.query or parts.fragment or not _SERVICE_PATH_PREFIX.fullmatch(path_prefix):
+        logger.warning(
+            "%s must be scheme://host[:port][/path] with a plain path and no userinfo, query or fragment; "
+            "%s is disabled",
+            setting,
+            feature,
+        )
+        return None
+    return parts._replace(path=path_prefix)
 
 
 def _build_geocoding(
@@ -497,27 +577,10 @@ def _build_geocoding(
         )
         return NullGeocoding()
 
-    # The URI is never echoed: it is operator input, and keeping it out of the
-    # log costs nothing.
-    try:
-        parts = urlsplit(geo.uri)
-        _ = parts.port  # validates the port
-    except ValueError:
-        logger.warning("geocoding.uri is not a valid URI; reverse geocoding is disabled")
-        return NullGeocoding()
-    if parts.scheme not in _GEOCODING_SCHEMES or "://" not in geo.uri:
-        logger.warning(
-            "geocoding.uri scheme %r is not supported (expected one of: %s); reverse geocoding is disabled",
-            parts.scheme,
-            ", ".join(_GEOCODING_SCHEMES),
-        )
-        return NullGeocoding()
-    path_prefix = parts.path.rstrip("/")
-    if "@" in parts.netloc or parts.query or parts.fragment or not _GEOCODING_PATH_PREFIX.fullmatch(path_prefix):
-        logger.warning(
-            "geocoding.uri must be scheme://host[:port][/path] with a plain path and no userinfo, query or fragment; "
-            "reverse geocoding is disabled"
-        )
+    parts = _parse_service_uri(
+        geo.uri, setting="geocoding.uri", feature="reverse geocoding", schemes=_GEOCODING_SCHEMES
+    )
+    if parts is None:
         return NullGeocoding()
     if not parts.netloc:
         logger.warning("geocoding.uri has no host; reverse geocoding is disabled")
@@ -534,7 +597,7 @@ def _build_geocoding(
     base_url, reason = resolve_reverse_endpoint(
         parts.netloc,
         use_https=use_https,
-        path_prefix=path_prefix,
+        path_prefix=parts.path,
         allowed_hosts=settings.network.ssrf_allowed_hosts,
     )
     if base_url is None:
@@ -552,6 +615,85 @@ def _build_geocoding(
         credential=geo.credential,
         min_interval_seconds=min_interval,
         user_agent=geo.user_agent,
+    )
+
+
+def _build_weather(
+    settings: JasilSettings, state: StateProvider, clock: ClockProvider, *, retry_unresolved: bool = False
+) -> WeatherProvider:
+    """Resolve the weather backend, falling back to a no-op.
+
+    Optional enrichment, as geocoding is, so a bad configuration disables it and says why in one line instead of
+    failing the build (see :func:`_build_geocoding`).
+
+    Args:
+        settings: The application settings.
+        state: The platform's state, which holds the rate and daily budgets every backend for one service shares.
+        clock: The platform clock.
+        retry_unresolved: Raise :class:`TransientBuildError` instead of falling back
+            when the host does not resolve, for a caller that will try again.
+
+    Returns:
+        The configured :class:`HttpWeather`, or :class:`NullWeather` when weather is unconfigured or misconfigured.
+    """
+    weather = settings.weather
+    min_interval = 1.0 / weather.rate_limit if weather.rate_limit > 0 else 0.0
+
+    if not weather.uri:
+        # Unset means "not wanted", not "misconfigured" — so this stays quiet.
+        logger.debug("Weather is not configured; using the no-op backend")
+        return NullWeather()
+    if min_interval > state_keys.MAX_SLOT_INTERVAL_SECONDS:
+        logger.warning(
+            "weather.rate_limit allows fewer than one request a day; weather is disabled. "
+            "Set it to <= 0 to disable throttling."
+        )
+        return NullWeather()
+    if weather.daily_limit < 0:
+        logger.warning("weather.daily_limit is negative; weather is disabled. Set it to 0 for no limit.")
+        return NullWeather()
+    parts = _parse_service_uri(weather.uri, setting="weather.uri", feature="weather", schemes=_WEATHER_SCHEMES)
+    if parts is None:
+        return NullWeather()
+
+    service, use_https = _WEATHER_SCHEMES[parts.scheme]
+    if weather.api_key is not None:
+        rejection = secret_rejection_reason(weather.api_key, use_https=use_https)
+        if rejection is not None:
+            logger.warning("weather.api_key %s; weather is disabled", rejection)
+            return NullWeather()
+
+    # Logs its own reason when it rejects the host.
+    endpoints, reason = resolve_endpoints(
+        service,
+        parts.netloc,
+        use_https=use_https,
+        has_key=weather.api_key is not None,
+        path_prefix=parts.path,
+        allowed_hosts=settings.network.ssrf_allowed_hosts,
+    )
+    if endpoints is None:
+        if retry_unresolved and network.is_unresolvable(reason):
+            raise TransientBuildError("weather host could not be resolved")
+        return NullWeather()
+
+    # The host without the path, which may carry an access token.
+    logger.info(
+        "Weather enabled via %s (%s), rate limit %s/s, daily limit %s",
+        service,
+        endpoints.host,
+        weather.rate_limit,
+        weather.daily_limit or "none",
+    )
+    return HttpWeather(
+        service,
+        endpoints,
+        state=state,
+        clock=clock,
+        api_key=weather.api_key,
+        min_interval_seconds=min_interval,
+        daily_limit=weather.daily_limit,
+        user_agent=weather.user_agent,
     )
 
 

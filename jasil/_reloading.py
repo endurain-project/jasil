@@ -1,6 +1,6 @@
 """Providers that follow settings the host edits at runtime.
 
-One mechanism serves mail and geocoding: on every call the host's source is
+One mechanism serves mail, geocoding and weather: on every call the host's source is
 asked for the current settings; the backend is rebuilt only when they differ
 from the ones it was built from, and the *outcome* of a build — a backend or a
 rejection — is cached against those settings, so a bad configuration is logged
@@ -15,9 +15,10 @@ import logging
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import jasil._core.state_keys as state_keys
+from jasil._core.weather_query import check_weather_query
 from jasil.providers import (
     ClockProvider,
     GeocodedPlace,
@@ -28,8 +29,10 @@ from jasil.providers import (
     MailMessage,
     MailNotConfiguredError,
     MailProvider,
+    WeatherOutcome,
+    WeatherProvider,
 )
-from jasil.settings import GeocodingSettings, MailSettings
+from jasil.settings import GeocodingSettings, MailSettings, WeatherSettings
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +76,7 @@ class ReloadingBackend[S, B]:
     """Resolve the backend for the settings a source currently returns.
 
     Args:
-        label: Capability name for log lines (``"Mail"``, ``"Geocoding"``).
+        label: Capability name for log lines (``"Mail"``, ``"Geocoding"``, ``"Weather"``).
         source: Returns the current settings; called on every :meth:`resolve`,
             outside the lock, and may raise.
         build: Builds a backend from settings, raising ``ValueError`` (with a
@@ -158,7 +161,7 @@ class ReloadingBackend[S, B]:
             return Outcome(fresh, None, str(error))
         except Exception as error:
             # Only the type: the text may carry a setting's value. Cached like a
-            # rejection so a provider that must not raise (geocoding) never does.
+            # rejection so a provider that must not raise (geocoding, weather) never does.
             logger.error("%s settings rejected: building failed with %s", self._label, type(error).__name__)
             return Outcome(fresh, None, type(error).__name__)
 
@@ -271,3 +274,65 @@ class ReloadingGeocoding:
 
     def _retry_later(self) -> GeocodingOutcome:
         return GeocodingOutcome(retry_at=self._clock.now() + timedelta(seconds=TRANSIENT_RETRY_SECONDS))
+
+
+class ReloadingWeather:
+    """``WeatherProvider`` that asks the backend the latest settings describe.
+
+    Args:
+        source: Returns the current weather settings; may raise.
+        build: Builds a backend from settings.
+        clock: Sets ``retry_at`` when the settings cannot be loaded or verified, and times the retry of a
+            verification.
+    """
+
+    def __init__(
+        self,
+        source: Callable[[], WeatherSettings],
+        build: Callable[[WeatherSettings], WeatherProvider],
+        clock: ClockProvider,
+    ) -> None:
+        self._backend: ReloadingBackend[WeatherSettings, WeatherProvider] = ReloadingBackend(
+            "Weather", source, build, clock
+        )
+        self._clock = clock
+
+    def current_backend(self) -> WeatherProvider | None:
+        """The backend built from the latest settings, without consulting the source."""
+        return self._backend.current_backend()
+
+    def lookup(
+        self,
+        latitude: float,
+        longitude: float,
+        start: datetime,
+        end: datetime,
+        *,
+        max_wait_seconds: float,
+        reservation_key: str | None = None,
+    ) -> WeatherOutcome:
+        """Look up through the current backend.
+
+        Settings that could not be loaded or verified say when to retry, and rejected or unset ones are a final
+        answer of nothing, as for :meth:`ReloadingGeocoding.lookup`.
+
+        Raises:
+            ValueError: As :meth:`WeatherProvider.lookup`.
+        """
+        check_weather_query(
+            latitude, longitude, start, end, max_wait_seconds=max_wait_seconds, reservation_key=reservation_key
+        )
+        try:
+            outcome = self._backend.resolve()
+        except SourceUnavailableError:
+            return self._retry_later()
+        if outcome.transient:
+            return self._retry_later()
+        if outcome.backend is None:
+            return WeatherOutcome()
+        return outcome.backend.lookup(
+            latitude, longitude, start, end, max_wait_seconds=max_wait_seconds, reservation_key=reservation_key
+        )
+
+    def _retry_later(self) -> WeatherOutcome:
+        return WeatherOutcome(retry_at=self._clock.now() + timedelta(seconds=TRANSIENT_RETRY_SECONDS))

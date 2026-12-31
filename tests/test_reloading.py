@@ -1,4 +1,4 @@
-"""Runtime sources: mail and geocoding that follow settings the host edits while running.
+"""Runtime sources: mail, geocoding and weather that follow settings the host edits while running.
 
 The contract under test is the failure policy: a source that raises falls back to
 the last backend that *worked*, a rejected configuration never reuses old
@@ -6,10 +6,11 @@ credentials, and a bad configuration is logged once per change, never once per c
 """
 
 import logging
+import socket
 import threading
 import traceback
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -20,6 +21,7 @@ from jasil.backends.geocoding_http import HttpGeocoding, NullGeocoding
 from jasil.backends.mail_memory import MemoryMail, NullMail
 from jasil.backends.mail_smtp import SmtpMail
 from jasil.backends.state_memory import MemoryState
+from jasil.backends.weather_http import HttpWeather, NullWeather
 from jasil.providers import (
     GeocodedPlace,
     GeocodingOutcome,
@@ -29,6 +31,8 @@ from jasil.providers import (
     MailMessage,
     MailNotConfiguredError,
     MailProvider,
+    WeatherOutcome,
+    WeatherProvider,
 )
 from jasil.settings import (
     GeocodingCredential,
@@ -37,6 +41,7 @@ from jasil.settings import (
     MailSettings,
     NetworkSettings,
     RuntimeSources,
+    WeatherSettings,
 )
 from jasil.testing import FixedClock
 
@@ -681,3 +686,117 @@ class TestTransientAndUnexpectedFailures:
         assert provider.reverse(1.0, 2.0) is None
         assert provider.reverse(1.0, 2.0) is None
         assert provider.lookup(1.0, 2.0, max_wait_seconds=0) == GeocodingOutcome(None, None)
+
+
+class TestWeather:
+    """The same mechanism and failure policy as geocoding, through ``lookup``."""
+
+    GOOD = WeatherSettings(uri="open-meteo://", api_key="key-one")
+    TEN = datetime(2025, 12, 31, 10, tzinfo=UTC)
+
+    @pytest.fixture(autouse=True)
+    def answer(self, monkeypatch):
+        """What every ``HttpWeather`` built here answers, so none reaches the real upstream."""
+        answer = WeatherOutcome((), "open-meteo")
+        self.asked = []
+
+        def lookup(backend, latitude, longitude, start, end, *, max_wait_seconds, reservation_key=None):
+            self.asked.append((latitude, longitude, start, end, max_wait_seconds, reservation_key))
+            return answer
+
+        monkeypatch.setattr(HttpWeather, "lookup", lookup)
+        return answer
+
+    def _provider(self, source, clock=None, state=None, base=None):
+        clock = clock or FixedClock()
+        return container._build_runtime_weather(base or JasilSettings(), state or MemoryState(clock), clock, source)
+
+    def _ask(self, provider, **changes):
+        query = {"latitude": 1.0, "longitude": 2.0, "start": self.TEN, "end": self.TEN, "max_wait_seconds": 0}
+        return provider.lookup(**{**query, **changes})
+
+    def test_the_platform_follows_the_source(self, tmp_path, answer):
+        source = Source(self.GOOD)
+
+        platform = container.build_platform(
+            JasilSettings(data_dir=str(tmp_path)), sources=RuntimeSources(weather=source)
+        )
+
+        assert isinstance(platform.weather, WeatherProvider)
+        assert source.calls == 0
+        assert self._ask(platform.weather, reservation_key="job-1") is answer
+        assert self.asked == [(1.0, 2.0, self.TEN, self.TEN, 0, "job-1")]
+
+    def test_a_changed_key_rebuilds_on_the_same_budget(self):
+        source = Source(self.GOOD)
+        provider = self._provider(source)
+        self._ask(provider)
+        first = provider.current_backend()
+        self._ask(provider)
+        assert provider.current_backend() is first
+
+        source.value = replace(self.GOOD, api_key="key-two")
+        self._ask(provider)
+        rebuilt = provider.current_backend()
+
+        assert rebuilt._api_key == "key-two"
+        assert (rebuilt._state, rebuilt._gate_key) == (first._state, first._gate_key)
+
+    def test_the_last_good_backend_answers_while_the_source_fails(self, answer):
+        source = Source(self.GOOD)
+        provider = self._provider(source)
+        self._ask(provider)
+
+        source.error = RuntimeError("db down")
+
+        assert self._ask(provider) is answer
+
+    def test_a_source_that_never_worked_says_when_to_retry(self):
+        clock = FixedClock()
+        source = Source(self.GOOD)
+        source.error = RuntimeError("db down")
+
+        outcome = self._ask(self._provider(source, clock))
+
+        assert outcome == WeatherOutcome(retry_at=clock.now() + timedelta(seconds=reloading.TRANSIENT_RETRY_SECONDS))
+
+    def test_a_host_that_does_not_resolve_is_tried_again(self, monkeypatch, answer):
+        clock = FixedClock()
+        reachable = []
+
+        def resolve(host, *args, **kwargs):
+            if not reachable:
+                raise socket.gaierror("no such host")
+            return [(2, 1, 6, "", ("93.184.216.34", 0))]
+
+        monkeypatch.setattr("jasil._core.network.socket.getaddrinfo", resolve)
+        provider = self._provider(Source(WeatherSettings(uri="open-meteo://meteo.test")), clock)
+
+        assert self._ask(provider).retry_at == clock.now() + timedelta(seconds=reloading.TRANSIENT_RETRY_SECONDS)
+
+        reachable.append(True)
+        clock.advance(reloading.TRANSIENT_RETRY_SECONDS)
+        assert self._ask(provider) is answer
+
+    @pytest.mark.parametrize("uri", [None, "accuweather://"], ids=["unset", "rejected"])
+    def test_unset_or_rejected_settings_are_a_final_nothing(self, uri):
+        provider = self._provider(Source(WeatherSettings(uri=uri)))
+
+        assert self._ask(provider) == WeatherOutcome()
+        assert isinstance(provider.current_backend(), NullWeather)
+
+    def test_a_build_that_fails_is_a_final_nothing(self, monkeypatch):
+        def boom(*args, **kwargs):
+            raise RuntimeError("bug")
+
+        monkeypatch.setattr(container, "_build_weather", boom)
+
+        assert self._ask(self._provider(Source(self.GOOD))) == WeatherOutcome()
+
+    @pytest.mark.parametrize("broken", [True, False])
+    def test_a_bad_query_raises_whatever_the_source_does(self, broken):
+        source = Source(self.GOOD)
+        source.error = RuntimeError("db down") if broken else None
+
+        with pytest.raises(ValueError, match="before"):
+            self._ask(self._provider(source), end=self.TEN - timedelta(hours=1))

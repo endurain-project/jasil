@@ -21,7 +21,7 @@ capability backends, an event pipeline, durable jobs, and observability.
 
 | Layer | What it does |
 |---|---|
-| **Providers** | Small composable protocols - state, storage, events, realtime hints, lock, clock, geocoding, mail, isolated execution - that domain code depends on instead of Redis, S3, or Postgres. Complete aggregate protocols keep URI-selected backends interchangeable. |
+| **Providers** | Small composable protocols - state, storage, events, realtime hints, lock, clock, geocoding, weather, mail, isolated execution - that domain code depends on instead of Redis, S3, or Postgres. Complete aggregate protocols keep URI-selected backends interchangeable. |
 | **Backends** | A working implementation of each, selected by URI: `memory://` or `redis://`, `local://` or `s3://`, `noop://`, `postgres-advisory://` or `mysql-named://`, `smtp://` or `smtps://`. |
 | **Deployment profiles** | `local` runs single-process with zero extra infrastructure. `distributed` requires shared backends and refuses to guess them. |
 | **Event pipeline** | One envelope, one publish seam, payload schema versioning that survives a rolling deploy. |
@@ -55,6 +55,7 @@ pip install "jasil[all]"             # every optional backend
 | `jobs` | Durable-job scheduling |
 | `fastapi` | `Depends` helpers exposing the providers to routes |
 | `geocoding` | HTTP reverse geocoding |
+| `weather` | Hourly weather from Open-Meteo or Visual Crossing |
 | `migrations` | Packaged Alembic revisions |
 | `audit` | Ed25519 signing of audit checkpoints |
 | `all` | Every optional backend above |

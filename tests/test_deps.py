@@ -61,6 +61,7 @@ class TestPlatformDependencies:
             pytest.param(deps.get_clock, "clock", id="clock"),
             pytest.param(deps.get_mail, "mail", id="mail"),
             pytest.param(deps.get_geocoding, "geocoding", id="geocoding"),
+            pytest.param(deps.get_weather, "weather", id="weather"),
             pytest.param(deps.get_realtime, "realtime", id="realtime"),
         ],
     )
@@ -86,6 +87,7 @@ class TestResolutionOrder:
             pytest.param(deps.get_clock, "clock", id="clock"),
             pytest.param(deps.get_mail, "mail", id="mail"),
             pytest.param(deps.get_geocoding, "geocoding", id="geocoding"),
+            pytest.param(deps.get_weather, "weather", id="weather"),
             pytest.param(deps.get_realtime, "realtime", id="realtime"),
         ],
     )

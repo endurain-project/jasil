@@ -67,6 +67,11 @@ geocoding = [
     "requests>=2.34.2",
     "urllib3>=2.8.1",
 ]
+# HTTP weather backend (open-meteo / visual-crossing). The same client as geocoding, for the same reasons.
+weather = [
+    "requests>=2.34.2",
+    "urllib3>=2.8.1",
+]
 # Alembic migrations for JASIL's companion tables (jasil.migrations).
 migrations = [
     "alembic>=1.20.1",

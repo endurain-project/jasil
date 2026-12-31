@@ -1,7 +1,7 @@
 """Startup capability report and deployment-consistency checks.
 
 Renders how each infrastructure capability (state, storage, events, realtime, lock,
-mail, geocoding, isolation, clock)
+mail, geocoding, weather, isolation, clock)
 is wired for a human-readable startup log, and detects fatal inconsistencies — a
 deployment that *requires* a shared backend but resolves one to a process- or
 node-local implementation.
@@ -104,7 +104,7 @@ class CapabilityRow:
     """One line of the capability report.
 
     Attributes:
-        name: Capability name (state / storage / events / realtime / lock / mail / geocoding / isolation / clock).
+        name: Capability name (state / storage / events / realtime / lock / mail / geocoding / weather / isolation / clock).
         backend: The resolved backend (e.g. ``memory``, ``local``, ``system``).
         source: Where the value came from (setting name or ``profile default``).
     """
@@ -167,12 +167,12 @@ def _mail_backend_of(uri: str | None, *, secure: bool) -> str:
     return f"{scheme} (cleartext)" if scheme == "smtp" and not secure else scheme
 
 
-def _geocoding_backend_of(uri: str | None) -> str:
-    """Name the geocoding backend for the report without ever echoing the value."""
+def _service_backend_of(uri: str | None) -> str:
+    """Name the service a geocoding or weather URI selects, without ever echoing the value."""
     if not uri:
         return "disabled"
     scheme, separator, _ = uri.partition("://")
-    return scheme.lower() if separator and scheme.replace("+", "").isalnum() else "invalid"
+    return scheme.lower() if separator and scheme.replace("+", "").replace("-", "").isalnum() else "invalid"
 
 
 def _source_of(configured: str | None, label: str) -> str:
@@ -213,8 +213,17 @@ def build_capability_report(settings: JasilSettings, sources: RuntimeSources | N
         if sources.geocoding
         else CapabilityRow(
             "geocoding",
-            _geocoding_backend_of(settings.geocoding.uri),
+            _service_backend_of(settings.geocoding.uri),
             "geocoding.uri" if settings.geocoding.uri else "not configured",
+        )
+    )
+    weather_row = (
+        CapabilityRow("weather", "runtime", "runtime source")
+        if sources.weather
+        else CapabilityRow(
+            "weather",
+            _service_backend_of(settings.weather.uri),
+            "weather.uri" if settings.weather.uri else "not configured",
         )
     )
     rows = (
@@ -237,6 +246,7 @@ def build_capability_report(settings: JasilSettings, sources: RuntimeSources | N
         CapabilityRow("lock", _scheme_of(settings.resolved_lock_uri), _source_of(settings.lock_uri, "lock_uri")),
         mail_row,
         geocoding_row,
+        weather_row,
         CapabilityRow(
             "isolation",
             _scheme_of(settings.resolved_isolation_uri),

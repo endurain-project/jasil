@@ -317,14 +317,21 @@ class UpstreamBackend:
                     return Answer(parse(json.loads(self._read_capped(response, deadline))))
         except Exception as error:
             self._log.error("%s via %s failed - %s", self._label, self._service, _failure_detail(error))
-            if _is_transient(error):
-                return Answer(retry_at=self._clock.now() + timedelta(seconds=_RETRY_BACKOFF_SECONDS))
-            return Answer()
+            seconds = self._retry_seconds(error)
+            return Answer(retry_at=None if seconds is None else self._clock.now() + timedelta(seconds=seconds))
         finally:
             finished.set()
             watchdog.join()
             watched.close()
             _current_deadline.reset(token)
+
+    def _retry_seconds(self, error: Exception) -> float | None:
+        """Return how long to leave a request that failed with ``error``, or None when the failure is final."""
+        return _RETRY_BACKOFF_SECONDS if _is_transient(error) else None
+
+    def _retry_later(self) -> datetime:
+        """Return when to retry a request that was not sent, or failed, for a reason that may pass."""
+        return self._clock.now() + timedelta(seconds=_RETRY_BACKOFF_SECONDS)
 
     def _admit(self, max_wait_seconds: float, reservation_key: str | None) -> datetime | None:
         """Wait for this request's turn, or return when to retry instead of sending it.
@@ -359,7 +366,7 @@ class UpstreamBackend:
             self._log.error(
                 "%s via %s could not read its rate gate - %s", self._label, self._service, type(error).__name__
             )
-        return self._clock.now() + timedelta(seconds=_RETRY_BACKOFF_SECONDS)
+        return self._retry_later()
 
     def _backed_off_until(self) -> datetime | None:
         """Return when the upstream's longest back-off ends, while one lasts."""
@@ -461,6 +468,23 @@ def _watch(deadline: _Deadline, finished: threading.Event) -> None:
     """Watchdog: expire ``deadline`` unless the request finishes within :data:`_DEADLINE_SECONDS`."""
     if not finished.wait(_DEADLINE_SECONDS):
         deadline.expire()
+
+
+def secret_rejection_reason(value: str, *, use_https: bool) -> str | None:
+    """Return why a secret cannot be sent with a request, or None when it can.
+
+    Args:
+        value: The configured secret.
+        use_https: Whether the upstream is addressed over HTTPS.
+
+    Returns:
+        A short reason that never carries the value, or ``None``.
+    """
+    if not value or not value.isascii() or not value.isprintable() or value != value.strip():
+        return "value is empty, is not printable ASCII, or has space around it"
+    if not use_https:
+        return "would be sent in cleartext (+http)"
+    return None
 
 
 def host_rejection_reason(

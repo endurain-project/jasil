@@ -1,7 +1,7 @@
 """Smoke-test a JASIL install: bare import, model mapping, platform assembly.
 
 Run against an environment that has **only** the base runtime dependencies
-(``sqlalchemy`` + ``pydantic``; no ``redis`` / ``s3`` / ``geocoding`` / ``jobs``
+(``sqlalchemy`` + ``pydantic``; no ``redis`` / ``s3`` / ``geocoding`` / ``weather`` / ``jobs``
 / ``fastapi`` extras, no dev groups). It proves four things a packaging mistake
 would break:
 
@@ -100,7 +100,7 @@ def main() -> int:
 
     missing = [
         name
-        for name in ("state", "storage", "events", "lock", "clock", "geocoding", "mail")
+        for name in ("state", "storage", "events", "lock", "clock", "geocoding", "weather", "mail")
         if getattr(platform, name, None) is None
     ]
     if missing:

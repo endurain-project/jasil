@@ -1,0 +1,902 @@
+"""Hourly weather over HTTP: what each service is asked, how its answer is read, and what it may cost.
+
+The gate, the back-off, the deadline and the redaction are the shared request code's, which ``test_geocoding.py``
+covers in depth; here they are checked to hold for weather too, for every service. No DNS and no HTTP happen.
+"""
+
+import gzip
+import itertools
+import json
+import math
+import re
+import socket
+from datetime import UTC, datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+import responses
+
+import jasil._core.network as network
+import jasil.backends._upstream_http as upstream_http
+from jasil.backends.state_memory import MemoryState
+from jasil.backends.weather_http import HttpWeather, NullWeather, resolve_endpoints
+from jasil.providers import (
+    MAX_WEATHER_SPAN,
+    HourlyWeather,
+    StateBackendUnavailableError,
+    WeatherCondition,
+    WeatherOutcome,
+    WeatherProvider,
+)
+from jasil.testing import FixedClock
+
+SERVICES = ["open-meteo", "visual-crossing"]
+ANY_URL = re.compile(r"https?://.*")
+KEY = "S3CRETKEY"
+LATITUDE, LONGITUDE = 38.7223, -9.1393
+#: ``FixedClock`` starts at 2026-01-01 12:00 UTC, so this is the day before.
+TEN = datetime(2025, 12, 31, 10, tzinfo=UTC)
+HOUR = timedelta(hours=1)
+
+
+def _weather(service="open-meteo", *, host="", use_https=True, api_key=None, state=None, clock=None, **kwargs):
+    """An ``HttpWeather`` on a state of its own, on the same clock, unless the test shares one."""
+    clock = clock or FixedClock()
+    endpoints, reason = resolve_endpoints(
+        service, host, use_https=use_https, has_key=api_key is not None, allowed_hosts=("10.0.0.0/8",)
+    )
+    assert endpoints is not None, reason
+    return HttpWeather(
+        service,
+        endpoints,
+        state=state if state is not None else MemoryState(clock),
+        clock=clock,
+        api_key=api_key,
+        **kwargs,
+    )
+
+
+def _lookup(backend, start=TEN, end=None, **kwargs) -> WeatherOutcome:
+    return backend.lookup(LATITUDE, LONGITUDE, start, end or start + HOUR, **{"max_wait_seconds": 0, **kwargs})
+
+
+def _open_meteo(start: datetime, **columns) -> dict:
+    """An Open-Meteo answer with one record an hour from ``start``."""
+    count = max(len(values) for values in columns.values())
+    times = [int((start + n * HOUR).timestamp()) for n in range(count)]
+    return {"latitude": 38.7, "utc_offset_seconds": 0, "hourly": {"time": times, **columns}}
+
+
+def _visual_crossing(start: datetime, *records: dict) -> dict:
+    """A Visual Crossing answer with one record an hour from ``start``, split into days as the service does."""
+    days: dict = {}
+    for n, record in enumerate(records):
+        moment = start + n * HOUR
+        days.setdefault(moment.date(), []).append({"datetimeEpoch": int(moment.timestamp()), **record})
+    return {"queryCost": len(records), "days": [{"hours": hours} for hours in days.values()]}
+
+
+def _answer(service: str) -> dict:
+    if service == "open-meteo":
+        return _open_meteo(TEN, temperature_2m=[12.5, 13.0])
+    return _visual_crossing(TEN, {"temp": 12.5}, {"temp": 13.0})
+
+
+def _sent() -> tuple[str, dict[str, str]]:
+    """The one request made, as its URL without the query, and its query."""
+    [call] = responses.calls
+    parts = urlsplit(call.request.url)
+    return f"{parts.scheme}://{parts.netloc}{parts.path}", {k: v[0] for k, v in parse_qs(parts.query).items()}
+
+
+@pytest.fixture
+def resolves_to(monkeypatch):
+    """Point every hostname at a chosen address, so no test does real DNS."""
+
+    def _install(address: str) -> None:
+        monkeypatch.setattr(
+            network.socket,
+            "getaddrinfo",
+            lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0))],
+        )
+
+    return _install
+
+
+BAD_QUERIES = [
+    pytest.param({"start": TEN.replace(tzinfo=None)}, "timezone", id="naive-start"),
+    pytest.param({"end": TEN.replace(tzinfo=None)}, "timezone", id="naive-end"),
+    pytest.param({"end": TEN - timedelta(seconds=1)}, "before", id="end-before-start"),
+    pytest.param({"end": TEN + MAX_WEATHER_SPAN + timedelta(seconds=1)}, "12 hours", id="span-too-long"),
+    pytest.param({"latitude": math.nan}, "latitude", id="latitude-nan"),
+    pytest.param({"latitude": 90.1}, "latitude", id="latitude-out-of-range"),
+    pytest.param({"longitude": math.inf}, "longitude", id="longitude-infinite"),
+    pytest.param({"longitude": -180.1}, "longitude", id="longitude-out-of-range"),
+    pytest.param({"max_wait_seconds": -1.0}, "max_wait_seconds", id="negative-wait"),
+    pytest.param({"reservation_key": ""}, "reservation_key", id="empty-reservation-key"),
+]
+
+
+@pytest.mark.parametrize("provider", [NullWeather, _weather], ids=["null", "http"])
+class TestTheQueryIsChecked:
+    """A caller's mistake raises on every backend, so it does not first appear when weather is switched on."""
+
+    @responses.activate
+    @pytest.mark.parametrize(("changes", "message"), BAD_QUERIES)
+    def test_a_bad_query_is_refused(self, provider, changes, message):
+        query = {
+            "latitude": LATITUDE,
+            "longitude": LONGITUDE,
+            "start": TEN,
+            "end": TEN + HOUR,
+            "max_wait_seconds": 0,
+            **changes,
+        }
+
+        with pytest.raises(ValueError, match=message) as exc_info:
+            provider().lookup(**query)
+
+        assert str(LATITUDE) not in str(exc_info.value)
+        assert len(responses.calls) == 0
+
+    def test_it_satisfies_the_protocol(self, provider):
+        assert isinstance(provider(), WeatherProvider)
+
+
+class TestNullWeather:
+    def test_a_lookup_is_a_final_answer_of_nothing(self):
+        assert _lookup(NullWeather(), reservation_key="job-1") == WeatherOutcome((), None, None)
+
+
+class TestTheHoursReturned:
+    """Every hour that overlaps the span, whichever service answered."""
+
+    @pytest.mark.parametrize("service", SERVICES)
+    @responses.activate
+    @pytest.mark.parametrize(
+        ("start", "end", "expected"),
+        [
+            pytest.param("10:10", "10:50", [10], id="inside-one-hour"),
+            pytest.param("10:40", "11:20", [10, 11], id="forty-minutes-over-two-hours"),
+            pytest.param("10:00", "11:00", [10], id="the-end-is-exclusive"),
+            pytest.param("10:00", "11:01", [10, 11], id="a-minute-into-the-next"),
+            pytest.param("10:30", "10:30", [10], id="an-instant"),
+            pytest.param("11:00", "11:00", [11], id="an-instant-on-the-hour"),
+        ],
+    )
+    def test_a_short_span(self, service, start, end, expected):
+        temperatures = [float(hour) for hour in range(24)]
+        midnight = TEN.replace(hour=0)
+        payload = (
+            _open_meteo(midnight, temperature_2m=temperatures)
+            if service == "open-meteo"
+            else _visual_crossing(midnight, *({"temp": value} for value in temperatures))
+        )
+        responses.add(responses.GET, ANY_URL, json=payload)
+
+        def at(text):
+            return datetime.fromisoformat(f"2025-12-31T{text}+00:00")
+
+        outcome = _lookup(_weather(service), at(start), at(end))
+
+        assert [hour.time for hour in outcome.hours] == [TEN.replace(hour=hour) for hour in expected]
+        assert [hour.temperature for hour in outcome.hours] == [float(hour) for hour in expected]
+        assert (outcome.source, outcome.retry_at) == (service, None)
+
+    @responses.activate
+    @pytest.mark.parametrize("service", SERVICES)
+    def test_a_span_across_midnight(self, service):
+        start = TEN.replace(hour=22, minute=30)
+        first = start.replace(minute=0)
+        values = [1.0, 2.0, 3.0, 4.0, 5.0]
+        responses.add(
+            responses.GET,
+            ANY_URL,
+            json=_open_meteo(first, temperature_2m=values)
+            if service == "open-meteo"
+            else _visual_crossing(first, *({"temp": value} for value in values)),
+        )
+
+        outcome = _lookup(_weather(service), start, start + 3 * HOUR)
+
+        assert [hour.time for hour in outcome.hours] == [first + n * HOUR for n in range(4)]
+        assert [hour.temperature for hour in outcome.hours] == values[:4]
+
+    @responses.activate
+    def test_a_time_before_1970(self):
+        """Open-Meteo's archive starts in 1940, and not every platform converts a negative timestamp."""
+        start = datetime(1950, 7, 1, 6, tzinfo=UTC)
+        responses.add(responses.GET, ANY_URL, json=_open_meteo(start, temperature_2m=[12.5]))
+
+        [hour] = _lookup(_weather(), start).hours
+
+        assert hour.time == start
+        assert _sent()[1]["start_date"] == "1950-07-01"
+
+    @responses.activate
+    def test_times_are_utc_whatever_zone_was_asked_in(self):
+        responses.add(responses.GET, ANY_URL, json=_open_meteo(TEN, temperature_2m=[12.5]))
+        nepal = timezone(timedelta(hours=5, minutes=45))
+
+        [hour] = _lookup(_weather(), TEN.astimezone(nepal)).hours
+
+        assert (hour.time, hour.time.utcoffset()) == (TEN, timedelta(0))
+
+    @responses.activate
+    def test_the_longest_span_is_one_request(self):
+        responses.add(responses.GET, ANY_URL, json=_open_meteo(TEN, temperature_2m=[1.0] * 20))
+
+        outcome = _lookup(_weather(), TEN + timedelta(minutes=30), TEN + timedelta(minutes=30) + MAX_WEATHER_SPAN)
+
+        assert len(outcome.hours) == 13
+        assert len(responses.calls) == 1
+
+
+class TestOpenMeteoRequests:
+    @responses.activate
+    def test_a_recent_span_asks_the_forecast_for_its_hours_and_the_one_after(self):
+        """The hour after holds what fell during the last one."""
+        responses.add(responses.GET, ANY_URL, json=_answer("open-meteo"))
+
+        _lookup(_weather(), TEN + timedelta(minutes=5), TEN + timedelta(minutes=45))
+
+        url, query = _sent()
+        assert url == "https://api.open-meteo.com/v1/forecast"
+        assert query == {
+            "latitude": "38.722300",
+            "longitude": "-9.139300",
+            "hourly": "temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,"
+            "wind_speed_10m,wind_direction_10m,wind_gusts_10m,is_day",
+            "wind_speed_unit": "ms",
+            "timeformat": "unixtime",
+            "start_hour": "2025-12-31T10:00",
+            "end_hour": "2025-12-31T11:00",
+        }
+
+    @responses.activate
+    def test_an_older_span_asks_the_archive_for_whole_days(self):
+        start = datetime(2015, 6, 1, 22, 30, tzinfo=UTC)
+        responses.add(
+            responses.GET, ANY_URL, json=_open_meteo(start.replace(hour=0, minute=0), temperature_2m=[1.0] * 48)
+        )
+
+        outcome = _lookup(_weather(), start, start + HOUR)
+
+        url, query = _sent()
+        assert url == "https://archive-api.open-meteo.com/v1/archive"
+        assert (query["start_date"], query["end_date"]) == ("2015-06-01", "2015-06-02")
+        assert "start_hour" not in query
+        assert [hour.time.hour for hour in outcome.hours] == [22, 23]
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        ("age", "path"),
+        [(timedelta(days=90), "/v1/forecast"), (timedelta(days=90, seconds=1), "/v1/archive")],
+        ids=["ninety-days", "older"],
+    )
+    def test_ninety_days_split_recent_from_old(self, age, path):
+        clock = FixedClock()
+        responses.add(responses.GET, ANY_URL, json={"hourly": {"time": []}})
+
+        _lookup(_weather(clock=clock), clock.now() - age)
+
+        assert urlsplit(responses.calls[0].request.url).path == path
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        ("host", "use_https", "api_key", "start", "url"),
+        [
+            ("", True, KEY, TEN, "https://customer-api.open-meteo.com/v1/forecast"),
+            ("", True, KEY, TEN.replace(year=2015), "https://customer-archive-api.open-meteo.com/v1/archive"),
+            # Naming the hosted service explicitly is still the hosted service: its archive has a host of its own.
+            ("API.open-meteo.com", True, None, TEN.replace(year=2015), "https://archive-api.open-meteo.com/v1/archive"),
+            ("meteo.test:8080", True, None, TEN, "https://meteo.test:8080/v1/forecast"),
+            ("meteo.test:8080", True, KEY, TEN.replace(year=2015), "https://meteo.test:8080/v1/archive"),
+        ],
+        ids=["key-recent", "key-archive", "hosted-by-name", "custom-recent", "custom-archive"],
+    )
+    def test_the_host_follows_the_key_and_the_configuration(self, resolves_to, host, use_https, api_key, start, url):
+        resolves_to("93.184.216.34")
+        responses.add(responses.GET, ANY_URL, json={"hourly": {"time": []}})
+
+        _lookup(_weather(host=host, use_https=use_https, api_key=api_key), start)
+
+        sent, query = _sent()
+        assert sent == url
+        assert query.get("apikey") == api_key
+
+    @responses.activate
+    def test_a_private_cleartext_host(self):
+        responses.add(responses.GET, ANY_URL, json={"hourly": {"time": []}})
+
+        _lookup(_weather(host="10.0.0.5:8080", use_https=False))
+
+        assert _sent()[0] == "http://10.0.0.5:8080/v1/forecast"
+
+
+class TestOpenMeteoAnswers:
+    @responses.activate
+    def test_what_fell_in_an_hour_comes_from_the_record_after_it(self):
+        """``precipitation``, a code for rain and the forecast's gusts describe the hour before their time."""
+        responses.add(
+            responses.GET,
+            ANY_URL,
+            json=_open_meteo(
+                TEN,
+                temperature_2m=[12.5, 13.5],
+                apparent_temperature=[11.0, 12.0],
+                relative_humidity_2m=[80, 70],
+                precipitation=[9.9, 0.4],
+                weather_code=[2, 61],
+                wind_speed_10m=[3.5, 4.5],
+                wind_direction_10m=[270, 280],
+                wind_gusts_10m=[99.0, 8.25],
+                is_day=[1, 0],
+            ),
+        )
+
+        assert _lookup(_weather()).hours == (
+            HourlyWeather(
+                time=TEN,
+                temperature=12.5,
+                apparent_temperature=11.0,
+                humidity=80.0,
+                wind_speed=3.5,
+                wind_gust=8.25,
+                wind_direction=270.0,
+                precipitation=0.4,
+                condition=WeatherCondition.RAIN,
+                is_day=True,
+            ),
+        )
+
+    @responses.activate
+    def test_an_archived_gust_is_that_of_the_hour_itself(self):
+        start = datetime(2015, 6, 1, 0, tzinfo=UTC)
+        responses.add(
+            responses.GET, ANY_URL, json=_open_meteo(start, wind_gusts_10m=[5.0, 9.0], precipitation=[0.1, 0.2])
+        )
+
+        [hour] = _lookup(_weather(), start).hours
+
+        assert (hour.wind_gust, hour.precipitation) == (5.0, 0.2)
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        ("codes", "condition"),
+        [
+            ([0, 0], WeatherCondition.CLEAR),
+            ([1, 0], WeatherCondition.CLEAR),
+            ([2, 0], WeatherCondition.PARTLY_CLOUDY),
+            ([3, 0], WeatherCondition.CLOUDY),
+            ([45, 0], WeatherCondition.FOG),
+            ([48, 0], WeatherCondition.FOG),
+            *(([0, code], WeatherCondition.DRIZZLE) for code in (51, 53, 55)),
+            *(([0, code], WeatherCondition.FREEZING_RAIN) for code in (56, 57, 66, 67)),
+            *(([0, code], WeatherCondition.RAIN) for code in (61, 63, 65, 80, 81, 82)),
+            *(([0, code], WeatherCondition.SNOW) for code in (71, 73, 75, 77, 85, 86)),
+            *(([0, code], WeatherCondition.THUNDERSTORM) for code in (95, 96, 97, 99)),
+            # The rain of this record fell before the hour, so the sky is read at its end.
+            ([61, 3], WeatherCondition.CLOUDY),
+            ([61, None], None),
+            ([4, 0], None),
+            ([None, 0], None),
+            (["0", "61"], None),
+            ([True, [61]], None),
+        ],
+    )
+    def test_each_code_maps_to_a_condition_or_to_nothing(self, codes, condition):
+        responses.add(responses.GET, ANY_URL, json=_open_meteo(TEN, weather_code=codes, temperature_2m=[1.0, 1.0]))
+
+        assert _lookup(_weather()).hours[0].condition is condition
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        ("value", "expected"), [(1, True), (0, False), (None, None), (2, None), ("1", None), ([1], None)]
+    )
+    def test_day_or_night_is_the_services_own_flag(self, value, expected):
+        responses.add(responses.GET, ANY_URL, json=_open_meteo(TEN, temperature_2m=[1.0], is_day=[value]))
+
+        assert _lookup(_weather()).hours[0].is_day is expected
+
+
+class TestVisualCrossing:
+    @responses.activate
+    def test_it_asks_for_exactly_the_hours_it_needs(self):
+        """Each hour is a billed record, so whole days would cost several times as much."""
+        responses.add(responses.GET, ANY_URL, json=_answer("visual-crossing"))
+
+        _lookup(_weather("visual-crossing"), TEN + timedelta(minutes=5), TEN + timedelta(minutes=45))
+
+        url, query = _sent()
+        start, end = int(TEN.timestamp()), int((TEN + 2 * HOUR).timestamp())
+        assert url == (
+            "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline/"
+            f"38.722300,-9.139300/{start}/{end}"
+        )
+        assert query == {
+            "unitGroup": "metric",
+            "include": "hours",
+            "timezone": "Z",
+            "options": "useexacttimeinterval",
+            "iconSet": "icons2",
+            "elements": "datetimeEpoch,temp,feelslike,humidity,precip,windspeed,winddir,windgust,icon",
+        }
+
+    @responses.activate
+    def test_the_key_is_sent_when_there_is_one(self):
+        responses.add(responses.GET, ANY_URL, json=_answer("visual-crossing"))
+
+        _lookup(_weather("visual-crossing", api_key=KEY))
+
+        assert _sent()[1]["key"] == KEY
+
+    @responses.activate
+    def test_it_accepts_gzip(self):
+        """Without a key the service refuses a request that does not."""
+        responses.add(responses.GET, ANY_URL, json=_answer("visual-crossing"))
+
+        _lookup(_weather("visual-crossing"))
+
+        assert "gzip" in responses.calls[0].request.headers["Accept-Encoding"]
+
+    @responses.activate
+    def test_wind_is_converted_and_what_fell_comes_from_the_record_after(self):
+        responses.add(
+            responses.GET,
+            ANY_URL,
+            json=_visual_crossing(
+                TEN,
+                {
+                    "temp": 5.0,
+                    "feelslike": 2.0,
+                    "humidity": 81.5,
+                    "precip": 9.9,
+                    "windspeed": 36.0,
+                    "winddir": 270.0,
+                    "windgust": 72.0,
+                    "icon": "clear-day",
+                },
+                {"precip": 0.6, "windspeed": 99.0, "windgust": 99.0, "icon": "rain"},
+            ),
+        )
+
+        assert _lookup(_weather("visual-crossing")).hours == (
+            HourlyWeather(
+                time=TEN,
+                temperature=5.0,
+                apparent_temperature=2.0,
+                humidity=81.5,
+                wind_speed=pytest.approx(10.0),
+                wind_gust=pytest.approx(20.0),
+                wind_direction=270.0,
+                precipitation=0.6,
+                condition=WeatherCondition.RAIN,
+                is_day=True,
+            ),
+        )
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        ("icons", "condition", "is_day"),
+        [
+            (["clear-day", "clear-day"], WeatherCondition.CLEAR, True),
+            (["clear-night", "clear-day"], WeatherCondition.CLEAR, False),
+            (["partly-cloudy-day", "clear-day"], WeatherCondition.PARTLY_CLOUDY, True),
+            (["partly-cloudy-night", "clear-day"], WeatherCondition.PARTLY_CLOUDY, False),
+            (["cloudy", "clear-day"], WeatherCondition.CLOUDY, None),
+            (["fog", "clear-day"], WeatherCondition.FOG, None),
+            (["wind", "clear-day"], None, None),
+            (["clear-day", "rain"], WeatherCondition.RAIN, True),
+            (["clear-night", "showers-day"], WeatherCondition.RAIN, False),
+            (["clear-day", "showers-night"], WeatherCondition.RAIN, True),
+            (["cloudy", "snow"], WeatherCondition.SNOW, None),
+            (["showers-night", "snow-showers-day"], WeatherCondition.SNOW, False),
+            (["snow-showers-day", "snow-showers-night"], WeatherCondition.SNOW, True),
+            (["cloudy", "thunder-rain"], WeatherCondition.THUNDERSTORM, None),
+            (["cloudy", "thunder-showers-day"], WeatherCondition.THUNDERSTORM, None),
+            (["cloudy", "thunder-showers-night"], WeatherCondition.THUNDERSTORM, None),
+            (["tornado-day", "clear-day"], None, None),
+            ([None, None], None, None),
+            ([["rain"], 7], None, None),
+        ],
+    )
+    def test_each_icon_maps_to_a_condition_and_a_time_of_day(self, icons, condition, is_day):
+        responses.add(
+            responses.GET, ANY_URL, json=_visual_crossing(TEN, *({"temp": 1.0, "icon": icon} for icon in icons))
+        )
+
+        [hour] = _lookup(_weather("visual-crossing")).hours
+
+        assert (hour.condition, hour.is_day) == (condition, is_day)
+
+
+#: Each field, its Open-Meteo column and Visual Crossing element, and a value outside what weather can be.
+FIELDS = [
+    ("temperature", "temperature_2m", "temp", 71.0),
+    ("apparent_temperature", "apparent_temperature", "feelslike", -131.0),
+    ("humidity", "relative_humidity_2m", "humidity", 101.0),
+    ("wind_speed", "wind_speed_10m", "windspeed", 1000.0),
+    ("wind_gust", "wind_gusts_10m", "windgust", 1000.0),
+    ("wind_direction", "wind_direction_10m", "winddir", 361.0),
+    ("precipitation", "precipitation", "precip", -0.1),
+]
+
+
+class TestTheAnswerIsUntrusted:
+    @responses.activate
+    @pytest.mark.parametrize("bad", ["implausible", None, "12", True, [1.0], math.nan, math.inf, 10**400])
+    @pytest.mark.parametrize(("field", "column", "element", "implausible"), FIELDS, ids=[row[0] for row in FIELDS])
+    @pytest.mark.parametrize("service", SERVICES)
+    def test_an_unusable_value_is_left_out(self, service, field, column, element, implausible, bad):
+        value = implausible if bad == "implausible" else bad
+        # Another value beside the bad one, or the hour would be left out altogether.
+        other_column, other_element = "temperature_2m", "temp"
+        if field == "temperature":
+            other_column, other_element = "relative_humidity_2m", "humidity"
+        payload = (
+            _open_meteo(TEN, **{other_column: [20.0, 20.0], column: [value, value]})
+            if service == "open-meteo"
+            else _visual_crossing(TEN, *[{other_element: 20.0, element: value}] * 2)
+        )
+        responses.add(responses.GET, ANY_URL, body=json.dumps(payload))
+
+        [hour] = _lookup(_weather(service)).hours
+
+        assert getattr(hour, field) is None
+
+    @responses.activate
+    def test_an_hour_with_no_weather_is_dropped_even_when_it_is_known_to_be_day(self):
+        """Open-Meteo computes ``is_day`` for an hour it has no weather for."""
+        responses.add(
+            responses.GET,
+            ANY_URL,
+            json=_open_meteo(TEN, temperature_2m=[None, 3.0, None], is_day=[1, 1, 1], weather_code=[None] * 3),
+        )
+
+        outcome = _lookup(_weather(), TEN, TEN + 2 * HOUR)
+
+        assert [hour.time for hour in outcome.hours] == [TEN + HOUR]
+
+    @responses.activate
+    def test_an_answer_with_no_weather_at_all_is_final(self):
+        responses.add(responses.GET, ANY_URL, json=_open_meteo(TEN, temperature_2m=[None, None]))
+
+        assert _lookup(_weather()) == WeatherOutcome((), "open-meteo", None)
+
+    @responses.activate
+    def test_a_column_shorter_than_its_times_is_read_as_far_as_it_goes(self):
+        payload = _open_meteo(TEN, temperature_2m=[1.0, 2.0], precipitation=[0.0])
+        responses.add(responses.GET, ANY_URL, json=payload)
+
+        [hour] = _lookup(_weather()).hours
+
+        assert (hour.temperature, hour.precipitation) == (1.0, None)
+
+    @responses.activate
+    @pytest.mark.parametrize("service", SERVICES)
+    @pytest.mark.parametrize(
+        "body",
+        ["<html>", "[]", "null", "{}", '{"hourly": null, "days": null}', '{"hourly": {"time": 5}, "days": [5]}'],
+    )
+    def test_an_answer_that_cannot_be_read_is_a_final_nothing(self, service, body, caplog):
+        responses.add(responses.GET, ANY_URL, body=body)
+
+        with caplog.at_level("ERROR"):
+            assert _lookup(_weather(service)) == WeatherOutcome()
+
+        assert f"Weather via {service} failed" in caplog.text
+
+
+class TestTheDailyLimit:
+    """A cost control: a request is counted just before it is sent, and never for a lookup that is deferred."""
+
+    MIDNIGHT = datetime(2026, 1, 2, tzinfo=UTC)
+
+    @pytest.fixture
+    def clock(self):
+        return FixedClock()
+
+    @pytest.fixture
+    def state(self, clock):
+        return MemoryState(clock)
+
+    @responses.activate
+    def test_once_reached_nothing_is_sent_until_the_next_utc_midnight(self, clock, state):
+        responses.add(responses.GET, ANY_URL, json=_answer("open-meteo"))
+        backend = _weather(clock=clock, state=state, daily_limit=2)
+
+        assert [_lookup(backend).retry_at for _ in range(4)] == [None, None, self.MIDNIGHT, self.MIDNIGHT]
+        assert len(responses.calls) == 2
+
+    @responses.activate
+    def test_it_starts_again_at_utc_midnight(self, clock, state):
+        responses.add(responses.GET, ANY_URL, json=_answer("open-meteo"))
+        backend = _weather(clock=clock, state=state, daily_limit=1)
+        _lookup(backend)
+
+        clock.advance((self.MIDNIGHT - clock.now()).total_seconds() - 1)
+        assert _lookup(backend).retry_at == self.MIDNIGHT
+        clock.advance(1)
+
+        assert _lookup(backend).retry_at is None
+
+    @responses.activate
+    def test_backends_on_one_state_share_it(self, clock, state):
+        """What two processes on one Redis, or a backend and its rebuild after a reload, look like."""
+        responses.add(responses.GET, ANY_URL, json=_answer("open-meteo"))
+        first, second = (_weather(clock=clock, state=state, daily_limit=1) for _ in range(2))
+
+        _lookup(first)
+
+        assert _lookup(second).retry_at == self.MIDNIGHT
+
+    @responses.activate
+    def test_the_forecast_and_the_archive_share_it(self, clock, state):
+        """They are two hosts of one service, which counts them together."""
+        responses.add(responses.GET, ANY_URL, json={"hourly": {"time": []}})
+        backend = _weather(clock=clock, state=state, daily_limit=1)
+
+        _lookup(backend, TEN.replace(year=2015))
+
+        assert _lookup(backend).retry_at == self.MIDNIGHT
+
+    @responses.activate
+    def test_services_do_not_share_it(self, clock, state):
+        responses.add(responses.GET, ANY_URL, json={"hourly": {"time": []}, "days": []})
+
+        for service in SERVICES:
+            assert _lookup(_weather(service, clock=clock, state=state, daily_limit=1)).retry_at is None
+
+    @responses.activate
+    def test_the_count_names_the_service_host_and_day_and_expires(self, clock, state):
+        responses.add(responses.GET, ANY_URL, json=_answer("open-meteo"))
+        key = "jasil:weather:daily:open-meteo:api.open-meteo.com:2026-01-01"
+
+        _lookup(_weather(clock=clock, state=state, daily_limit=5))
+
+        assert state.get(key) == b"1"
+        clock.advance(2 * 86_400)
+        assert state.get(key) is None
+
+    @responses.activate
+    def test_a_lookup_deferred_by_the_rate_limit_is_not_counted(self, clock, state):
+        responses.add(responses.GET, ANY_URL, json=_answer("open-meteo"))
+        backend = _weather(clock=clock, state=state, daily_limit=2, min_interval_seconds=60)
+        _lookup(backend)
+
+        assert _lookup(backend, reservation_key="job-1").retry_at == clock.now() + timedelta(seconds=60)
+
+        clock.advance(60)
+        assert _lookup(backend, reservation_key="job-1").retry_at is None
+
+    @responses.activate
+    def test_a_lookup_deferred_by_a_back_off_is_not_counted(self, clock, state):
+        responses.add(responses.GET, ANY_URL, status=429, headers={"Retry-After": "120"})
+        responses.add(responses.GET, ANY_URL, json=_answer("open-meteo"))
+        backend = _weather(clock=clock, state=state, daily_limit=2)
+        _lookup(backend)
+        _lookup(backend)
+
+        clock.advance(120)
+
+        assert _lookup(backend).retry_at is None
+
+    @responses.activate
+    def test_a_lookup_past_the_limit_takes_no_turn_under_the_rate_limit(self, clock, state):
+        """Else a backlog would book turns for requests that will not be sent."""
+        responses.add(responses.GET, ANY_URL, json=_answer("open-meteo"))
+        backend = _weather(clock=clock, state=state, daily_limit=1, min_interval_seconds=60)
+        _lookup(backend)
+
+        assert _lookup(backend, reservation_key="job-1").retry_at == self.MIDNIGHT
+
+        clock.advance(60)
+        assert state.reserve_slot(backend._gate_key, 60, max_wait_seconds=0).wait_seconds == 0
+
+    @responses.activate
+    def test_the_last_request_goes_to_one_of_two_lookups_that_both_saw_it_free(self, clock, state, monkeypatch):
+        responses.add(responses.GET, ANY_URL, json=_answer("open-meteo"))
+        monkeypatch.setattr(state, "get", lambda key: None)
+        backend = _weather(clock=clock, state=state, daily_limit=1)
+
+        assert [_lookup(backend).retry_at for _ in range(2)] == [None, self.MIDNIGHT]
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_zero_is_no_limit_and_counts_nothing(self, clock, state):
+        responses.add(responses.GET, ANY_URL, json=_answer("open-meteo"))
+        backend = _weather(clock=clock, state=state, daily_limit=0)
+
+        assert all(_lookup(backend).retry_at is None for _ in range(3))
+        assert list(state.iter_keys("jasil:weather:daily:")) == []
+
+    @responses.activate
+    @pytest.mark.parametrize("operation", ["get", "incr"])
+    def test_nothing_is_sent_while_the_state_is_unavailable(self, clock, state, operation, monkeypatch, caplog):
+        def refuse(*args, **kwargs):
+            raise StateBackendUnavailableError("down")
+
+        monkeypatch.setattr(state, operation, refuse)
+
+        with caplog.at_level("WARNING"):
+            outcome = _lookup(_weather(clock=clock, state=state, daily_limit=5))
+
+        assert outcome == WeatherOutcome(retry_at=clock.now() + timedelta(seconds=upstream_http._RETRY_BACKOFF_SECONDS))
+        assert len(responses.calls) == 0
+        [record] = caplog.records
+        assert record.levelname == "WARNING"
+
+    @responses.activate
+    def test_nothing_is_sent_when_the_count_cannot_be_read(self, clock, state, caplog):
+        state.set("jasil:weather:daily:open-meteo:api.open-meteo.com:2026-01-01", b"many")
+
+        with caplog.at_level("ERROR"):
+            outcome = _lookup(_weather(clock=clock, state=state, daily_limit=5))
+
+        assert outcome.retry_at == clock.now() + timedelta(seconds=upstream_http._RETRY_BACKOFF_SECONDS)
+        assert len(responses.calls) == 0
+        assert "daily" in caplog.text
+
+
+@pytest.mark.parametrize("service", SERVICES)
+class TestFailures:
+    """The shared request code, seen through weather."""
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        ("status", "seconds"),
+        [(400, None), (404, None), (302, None), (401, 3600), (402, 3600), (403, 3600), (500, 60), (429, 60), (503, 60)],
+    )
+    def test_what_each_status_means(self, service, status, seconds):
+        """A refused key says nothing about the weather, so it is asked again once someone may have fixed it."""
+        clock = FixedClock()
+        responses.add(responses.GET, ANY_URL, status=status, json={}, headers={"Location": "https://10.0.0.1/"})
+
+        outcome = _lookup(_weather(service, clock=clock))
+
+        assert outcome == WeatherOutcome(retry_at=None if seconds is None else clock.now() + timedelta(seconds=seconds))
+        assert len(responses.calls) == 1  # a redirect is never followed
+
+    @responses.activate
+    def test_a_refused_key_does_not_hold_back_other_lookups(self, service):
+        """Open-Meteo refuses the archive, and only that, to a key without the plan for it."""
+        responses.add(responses.GET, ANY_URL, status=403, json={})
+        responses.add(responses.GET, ANY_URL, json=_answer(service))
+        backend = _weather(service, api_key=KEY)
+        _lookup(backend)
+
+        assert _lookup(backend).hours
+
+    @responses.activate
+    @pytest.mark.parametrize("status", [429, 503])
+    def test_a_throttled_answer_holds_back_every_backend(self, service, status):
+        clock = FixedClock()
+        state = MemoryState(clock)
+        responses.add(responses.GET, ANY_URL, status=status, headers={"Retry-After": "120"})
+        _lookup(_weather(service, clock=clock, state=state))
+
+        outcome = _lookup(_weather(service, clock=clock, state=state))
+
+        assert outcome.retry_at == clock.now() + timedelta(seconds=120)
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_a_body_over_the_cap_once_decompressed_is_refused(self, service, caplog):
+        body = gzip.compress(b"[" + b" " * (upstream_http._MAX_RESPONSE_BYTES + 1) + b"]")
+        assert len(body) < upstream_http._MAX_RESPONSE_BYTES
+        responses.add(responses.GET, ANY_URL, body=body, headers={"Content-Encoding": "gzip"})
+
+        with caplog.at_level("ERROR"):
+            assert _lookup(_weather(service)) == WeatherOutcome()
+
+        assert "ValueError" in caplog.text
+
+    @responses.activate
+    def test_a_transfer_past_the_deadline_is_asked_again(self, service, monkeypatch):
+        clock = FixedClock()
+        ticks = itertools.count(1000, 10)  # every read of the clock is ten seconds after the last
+        monkeypatch.setattr("jasil.backends._upstream_http.time.monotonic", lambda: next(ticks))
+        responses.add(responses.GET, ANY_URL, body=" " * (upstream_http._MAX_RESPONSE_BYTES // 2))
+
+        outcome = _lookup(_weather(service, clock=clock))
+
+        assert outcome.retry_at == clock.now() + timedelta(seconds=upstream_http._RETRY_BACKOFF_SECONDS)
+
+    def test_a_missing_requests_install_is_final(self, service, monkeypatch):
+        monkeypatch.setitem(__import__("sys").modules, "requests", None)
+
+        assert _lookup(_weather(service)) == WeatherOutcome()
+
+    @responses.activate
+    @pytest.mark.parametrize("failure", [400, 401, 429, 500, OSError("refused"), "<html>", None])
+    def test_neither_the_key_nor_the_place_reaches_the_log(self, service, failure, caplog):
+        """The key and the coordinates are both in the URL, which ``requests`` puts in its messages."""
+        if isinstance(failure, int):
+            responses.add(responses.GET, ANY_URL, status=failure, json={"message": f"bad key {KEY}"})
+        elif failure is None:
+            responses.add(responses.GET, ANY_URL, json=_answer(service))
+        else:
+            responses.add(responses.GET, ANY_URL, body=failure)
+        backend = _weather(service, api_key=KEY)
+
+        with caplog.at_level("DEBUG"):
+            _lookup(backend)
+
+        assert KEY in responses.calls[0].request.url
+        assert ("failed" in caplog.text) is (failure is not None)
+        for secret in (KEY, "38.72", "9.13", "2025-12-31T10", str(int(TEN.timestamp()))):
+            assert secret not in caplog.text
+        assert KEY not in repr(backend)
+
+
+class TestAKeyRefusedWithA400:
+    """Open-Meteo answers 400 to a key it does not know, where Visual Crossing answers 401."""
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        ("service", "api_key", "seconds"),
+        [("open-meteo", KEY, 3600), ("open-meteo", None, None), ("visual-crossing", KEY, None)],
+    )
+    def test_only_open_meteo_with_a_key_is_asked_again(self, service, api_key, seconds):
+        clock = FixedClock()
+        responses.add(responses.GET, ANY_URL, status=400, json={"error": True})
+
+        outcome = _lookup(_weather(service, api_key=api_key, clock=clock))
+
+        assert outcome == WeatherOutcome(retry_at=None if seconds is None else clock.now() + timedelta(seconds=seconds))
+
+
+class TestBeforeTheRecordsBegin:
+    """The service would refuse it with a 400, today and always, so it is not asked."""
+
+    @responses.activate
+    @pytest.mark.parametrize(("service", "year"), [("open-meteo", 1940), ("visual-crossing", 1970)])
+    def test_an_earlier_span_is_a_final_nothing_and_costs_no_request(self, service, year):
+        responses.add(responses.GET, ANY_URL, json={"hourly": {"time": []}, "days": []})
+        first = datetime(year, 1, 1, tzinfo=UTC)
+        backend = _weather(service, api_key=KEY)
+
+        assert _lookup(backend, first - timedelta(minutes=1), first + HOUR) == WeatherOutcome()
+        assert len(responses.calls) == 0
+
+        assert _lookup(backend, first).source == service
+
+
+class TestEndpoints:
+    def test_the_fixed_hosts_need_no_dns(self, monkeypatch):
+        def refuse(*args, **kwargs):
+            raise AssertionError("looked a name up")
+
+        monkeypatch.setattr(network.socket, "getaddrinfo", refuse)
+
+        for service in SERVICES:
+            endpoints, reason = resolve_endpoints(service, "", use_https=True, has_key=False)
+            assert endpoints is not None and reason is None
+
+    @pytest.mark.parametrize("use_https", [True, False])
+    def test_a_private_host_is_refused_unless_allowed(self, resolves_to, use_https, caplog):
+        resolves_to("10.0.0.5")
+
+        endpoints, reason = resolve_endpoints("open-meteo", "meteo.lan", use_https=use_https, has_key=False)
+
+        assert endpoints is None and reason
+        assert "weather is disabled" in caplog.text
+        assert resolve_endpoints(
+            "open-meteo", "meteo.lan", use_https=use_https, has_key=False, allowed_hosts=("10.0.0.0/8",)
+        )[0]
+
+    def test_a_public_host_is_refused_in_cleartext(self, resolves_to):
+        resolves_to("93.184.216.34")
+
+        assert resolve_endpoints("open-meteo", "meteo.test", use_https=False, has_key=False)[0] is None
+
+    def test_a_path_comes_before_the_api_path(self, resolves_to):
+        resolves_to("93.184.216.34")
+
+        endpoints, _ = resolve_endpoints(
+            "open-meteo", "meteo.test", use_https=True, has_key=False, path_prefix="/weather"
+        )
+
+        assert endpoints.recent == "https://meteo.test/weather/v1/forecast"
+        assert endpoints.archive == "https://meteo.test/weather/v1/archive"

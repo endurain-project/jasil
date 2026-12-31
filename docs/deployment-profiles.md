@@ -71,7 +71,9 @@ jasil_settings.configure(
 
     The geocoding rate limit is one of those limiters: it is a gate in the
     platform's state, so with Redis state `geocoding.rate_limit` holds for the
-    whole deployment, and with `memory://` for the one process.
+    whole deployment, and with `memory://` for the one process. `weather.rate_limit`
+    and `weather.daily_limit` work the same way, and on `memory://` a restart also
+    starts the day's count again.
 
 Durable jobs have a separate database topology from the capability URIs above.
 In a distributed deployment, use PostgreSQL for the outbox, jobs, and worker
@@ -239,11 +241,12 @@ Deployment profile: local (web_workers=1, job_worker_mode=in_process, multi_proc
   lock      -> noop  (source: profile default)
   mail      -> disabled  (source: not configured)
   geocoding -> disabled  (source: not configured)
+  weather   -> disabled  (source: not configured)
   isolation -> process  (source: profile default)
   clock     -> system  (source: always the system clock)
 ```
 
-Storage, events or realtime set to `none://` shows `disabled`, as mail and geocoding do when not configured.
+Storage, events or realtime set to `none://` shows `disabled`, as mail, geocoding and weather do when not configured.
 
 The `source` column separates what you chose from what you inherited. A
 capability that quietly resolved to the wrong backend is otherwise invisible

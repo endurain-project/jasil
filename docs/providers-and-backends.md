@@ -131,7 +131,7 @@ The last send and the bookings sit under the reserved prefix `jasil:state:gate:`
 the lock in memory, one Lua script on Redis, on the same single clock as
 `reserve_slot`.
 
-The geocoding rate limit is one of these gates; see
+The geocoding and weather rate limits are two of these gates; see
 [GeocodingProvider](#geocodingprovider).
 
 ### Ordered indexes
@@ -689,8 +689,9 @@ can be injected in tests without patching `datetime` or `time` globally. The mod
 - `memory://` state, for key and index expiry, the `reserve_slot` and `reserve_send` gates, and the lockout deadline
   of `record_tiered_failure`;
 - local storage, for the initiation time of a resumable upload session;
-- the HTTP geocoder, for the wait before its turn;
-- a mail or geocoding source, for the retry of settings that could not be verified.
+- the HTTP geocoder and the weather backend, for the wait before their turn, and which UTC day a weather
+  request counts against;
+- a mail, geocoding or weather source, for the retry of settings that could not be verified.
 
 `jasil.testing.FixedClock` advances instead of blocking in `sleep`, so a test moves through all of these with
 `advance`.
@@ -837,7 +838,7 @@ back-off arrived. An upstream that keeps being called after a 429 may ban the
 client. Each lookup reads the back-off with one `index_range`, again after any
 wait for its slot.
 
-Geocoding is the one capability that never fails startup: an unsupported
+Geocoding never fails startup, and neither does [weather](#weatherprovider): an unsupported
 scheme, an unusable credential, or a host that fails SSRF validation disables the
 capability and logs why, rather than preventing the application from starting.
 "Disabled" is an explicit backend so callers never branch on whether the
@@ -856,6 +857,128 @@ reloading provider that rebuilds when the settings change; it satisfies the same
 protocol. When the source fails and nothing worked before, or the host could not
 be resolved, `reverse` returns `None` and `lookup` returns a `retry_at` 30 seconds
 ahead.
+
+## WeatherProvider
+
+The hourly weather at a point, past or forecast.
+
+| Backend | Notes |
+|---|---|
+| `NullWeather` | Knows nothing. Selected when weather is unconfigured or misconfigured. |
+| `HttpWeather` | Open-Meteo, hosted or your own, or Visual Crossing, chosen by the [`weather.uri`](configuration.md#weathersettings) scheme. Requires the `weather` extra. |
+
+```python
+from jasil.jobs import DeferJob
+
+outcome = platform.weather.lookup(latitude, longitude, start, end, max_wait_seconds=0, reservation_key=event.event_id)
+if outcome.retry_at is not None:
+    raise DeferJob(outcome.retry_at, reason="weather not available yet")
+save_weather(outcome.hours, credit=outcome.source)  # no hours: nothing available
+```
+
+`lookup` returns a `WeatherOutcome(hours, source, retry_at)`:
+
+- `hours`: an `HourlyWeather` for every hour that overlaps the span, in order. `end` is exclusive, so 10:40 to
+  11:20 is two hours and 10:00 to 11:00 is one. An hour the service has nothing for is left out.
+- `source`: `"open-meteo"` or `"visual-crossing"`, the service that answered. Store it beside the weather: it says
+  whom to credit, also after the settings change.
+- `retry_at`: no final answer yet; ask again at this timezone-aware UTC instant. `hours` is then empty.
+
+`max_wait_seconds` and `reservation_key` work as they do for [geocoding](#booking-a-turn-instead-of-sleeping). A
+naive `start` or `end`, an `end` before `start`, a span over 12 hours or a coordinate out of range raises
+`ValueError`, on every backend.
+
+### Spans over 12 hours
+
+One lookup is at most one request, which keeps a rate limit, a daily limit and a retry simple, so its span is at
+most `jasil.providers.MAX_WEATHER_SPAN`. Split a longer one, and save each part before asking for the next: a job
+that is deferred then does not ask again for what it already has.
+
+```python
+from jasil.providers import MAX_WEATHER_SPAN
+
+while start < end:
+    part_end = min(start + MAX_WEATHER_SPAN, end)
+    outcome = platform.weather.lookup(latitude, longitude, start, part_end, max_wait_seconds=5)
+    ...  # defer, or save the part
+    start = part_end
+```
+
+Start the parts on the hour, or the hour where two of them meet is in both.
+
+### What the values mean
+
+They mean the same whichever service answered. JASIL converts the units, and moves what fell to the hour it fell
+in, since both services date that by the hour's end.
+
+| Field | Meaning |
+|---|---|
+| `time` | Start of the hour, UTC. |
+| `temperature`, `apparent_temperature` | °C. |
+| `humidity` | Percent. |
+| `wind_speed`, `wind_gust` | Metres per second. |
+| `wind_direction` | Degrees the wind comes from. |
+| `precipitation` | Millimetres in the hour, snow as its water equivalent. |
+| `condition` | A `WeatherCondition`: what fell during the hour, else the sky. |
+| `is_day` | Whether `time` is in daylight. |
+
+Any of them but `time` may be `None`: the service did not say, or said something that is not a plausible value or has
+no equivalent here. The services differ in what they can say:
+
+- Visual Crossing reports drizzle and freezing rain as `RAIN`, and gives no sky for a windy hour, whose
+  `condition` is `None` unless something fell in it.
+- `is_day` is a value of its own from Open-Meteo. From Visual Crossing it is read off the icon, which has a day
+  and a night form only for a clear or partly cloudy sky and for showers, so it is often `None`.
+
+An hour that has not ended yet, or was in the future when asked, holds a **forecast**, and `lookup` returns it as a
+final answer. Wait until the span is over by an hour or more if you want what happened.
+
+### When a lookup is worth repeating
+
+As for [geocoding](#lookups-that-say-when-to-retry), with three additions:
+
+| What happened | `lookup` returns |
+|---|---|
+| 401, 402 or 403, or 400 from Open-Meteo when a key is set | `retry_at` an hour ahead, logged. The service refused the key or the plan, which says nothing about the weather, so a backfill with an expired key does not mark everything as having none. Other lookups are not held back. |
+| The daily limit is reached | `retry_at` at the next UTC midnight; nothing is sent |
+| The span starts before the service's records do | final: no hours; nothing is sent |
+
+Watch the log for `HTTP 401`, or `HTTP 400` from Open-Meteo, which is its answer to a key it does not know: every
+lookup keeps trying once an hour until someone fixes the key.
+
+### A limit on the day's requests
+
+`weather.daily_limit` caps what a service can cost you. Requests are counted in the platform's state, under
+`jasil:weather:daily:{service}:{host}:{date}`, so with Redis state the whole deployment shares the count. On
+`memory://` it is the process's own and starts again when it restarts. A request is counted just before it is sent;
+a lookup deferred by the rate limit, a back-off or this limit is not. While the state is unavailable nothing is
+sent, since the limit could not be kept.
+
+It counts requests, not what the service bills:
+
+- **Visual Crossing** counts each hour as a record. A lookup returns the hours of its span and one more, up to 14
+  records, so the 1,000 records a day of its free plan are about 70 lookups of the longest span, or over 300 of one
+  hour.
+- **Open-Meteo** counts one lookup as one call.
+
+### The services
+
+| | Open-Meteo | Visual Crossing |
+|---|---|---|
+| Key | None needed for the free service. A key selects the customer hosts, where weather older than 90 days needs the Professional plan or higher. | Optional. Without one there is no published allowance. |
+| Reaches back to | 1940 | 1970 |
+| Free use | Non-commercial only: 600 calls a minute, 5,000 an hour, 10,000 a day | 1,000 records a day |
+| You must show | "Weather data by Open-Meteo.com", linked, beside the data (CC BY 4.0) | "Weather data provided by Visual Crossing Weather", linked where possible, for free use |
+
+Showing the credit is the host's job, and `source` says which one. The terms are the services' own and may change;
+read them before you turn weather on.
+
+An Open-Meteo server of your own answers for weather older than 90 days from the historical datasets you have
+downloaded to it. Without them such a lookup is a final answer of nothing.
+
+!!! danger "Coordinates and times leave your deployment"
+    Each lookup tells a third party that someone was at a place at a time. Round the coordinates before you ask:
+    weather hardly changes over a kilometre. See the [threat model](security/threat-model.md).
 
 ## MailProvider
 
@@ -1456,6 +1579,7 @@ platform = Platform(
     lock=...,
     clock=...,
     geocoding=...,
+    weather=...,  # optional; defaults to NullWeather()
     mail=...,
     realtime=...,  # optional; defaults to InProcessRealtime()
     recorder=None,

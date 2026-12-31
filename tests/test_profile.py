@@ -33,6 +33,7 @@ from jasil.settings import (
     JobSettings,
     MailSettings,
     RuntimeSources,
+    WeatherSettings,
 )
 
 LOCAL = DeploymentProfile.LOCAL
@@ -191,9 +192,18 @@ class TestCapabilityReport:
         names = [row.name for row in report.rows]
 
         assert sorted(names) == sorted(set(names))
-        assert {"state", "storage", "events", "realtime", "lock", "mail", "geocoding", "isolation", "clock"} == set(
-            names
-        )
+        assert set(names) == {
+            "state",
+            "storage",
+            "events",
+            "realtime",
+            "lock",
+            "mail",
+            "geocoding",
+            "weather",
+            "isolation",
+            "clock",
+        }
 
     def test_isolation_reports_the_process_default(self, report):
         row = next(row for row in report.rows if row.name == "isolation")
@@ -254,16 +264,39 @@ class TestCapabilityReport:
         assert (row.backend, row.source) == ("photon", "geocoding.uri")
         assert not any(hidden in report.render() for hidden in ("secret-host", "secret-path", "k3y"))
 
+    def test_weather_reports_disabled_when_unset(self, report):
+        row = next(row for row in report.rows if row.name == "weather")
+
+        assert (row.backend, row.source) == ("disabled", "not configured")
+
+    @pytest.mark.parametrize(
+        ("uri", "backend"),
+        [
+            ("visual-crossing://", "visual-crossing"),
+            ("open-meteo+http://secret-host:8080/secret-path", "open-meteo+http"),
+            ("secret-host", "invalid"),
+        ],
+    )
+    def test_weather_reports_its_scheme_without_the_host_or_key(self, uri, backend):
+        report = build_capability_report(JasilSettings(weather=WeatherSettings(uri=uri, api_key="k3y")))
+
+        row = next(row for row in report.rows if row.name == "weather")
+        assert (row.backend, row.source) == (backend, "weather.uri")
+        assert not any(hidden in report.render() for hidden in ("secret-host", "secret-path", "k3y"))
+
     def test_a_sourced_capability_reports_the_runtime_source_not_the_static_value(self):
         settings = JasilSettings(
             mail=MailSettings(uri="smtps://static.example.com", from_address="a@b.c"),
             geocoding=GeocodingSettings(uri="photon://static.example.com"),
+            weather=WeatherSettings(uri="open-meteo://static.example.com"),
         )
 
-        report = build_capability_report(settings, RuntimeSources(mail=MailSettings, geocoding=GeocodingSettings))
+        report = build_capability_report(
+            settings, RuntimeSources(mail=MailSettings, geocoding=GeocodingSettings, weather=WeatherSettings)
+        )
 
         rows = {row.name: (row.backend, row.source) for row in report.rows}
-        assert rows["mail"] == rows["geocoding"] == ("runtime", "runtime source")
+        assert rows["mail"] == rows["geocoding"] == rows["weather"] == ("runtime", "runtime source")
         assert "static.example.com" not in report.render()
 
     def test_only_the_sourced_capability_reports_runtime(self):

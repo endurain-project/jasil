@@ -10,13 +10,14 @@ these providers without pulling in a backend. Concrete backends live in
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol, runtime_checkable
 
 from jasil._core.exception_chain import exception_chain
 from jasil._core.realtime_envelope import MAX_KEY_LENGTH
+from jasil._core.weather_query import MAX_SPAN
 from jasil.events import Event
 
 #: Cap on the length of a :class:`RealtimeProvider` hint key, in characters
@@ -27,6 +28,9 @@ MAX_REALTIME_KEY_LENGTH = MAX_KEY_LENGTH
 #: counted against it, so a host sizing a lease or timeout around a send adds a margin. Import it rather than copy
 #: the value, which may change in a minor release.
 MAIL_SEND_DEADLINE_SECONDS = 90
+
+#: The longest span one :meth:`WeatherProvider.lookup` takes. Split a longer one into lookups of this length.
+MAX_WEATHER_SPAN: timedelta = MAX_SPAN
 
 
 class StateBackendUnavailableError(RuntimeError):
@@ -1168,7 +1172,7 @@ class GeocodingProvider(Protocol):
     The one seam through which domain code performs reverse geocoding, so a
     caller never knows which upstream service is configured, nor that a network
     call happens at all. That matters more here than for the other providers:
-    this is the platform's only *outbound* call to a third party, so the
+    this is an *outbound* call to a third party, so the
     egress hardening it needs (host validation, address denylist, no redirects,
     rate limiting) lives behind this interface instead of in a domain module.
 
@@ -1212,6 +1216,122 @@ class GeocodingProvider(Protocol):
         Raises:
             ValueError: When ``max_wait_seconds`` is negative or not finite, or ``reservation_key`` is empty or too
                 long.
+        """
+
+
+class WeatherCondition(StrEnum):
+    """What the weather was in an hour, in the terms every service can be read into.
+
+    The set may grow in a minor release, so treat a value you do not know as you treat ``None``. ``CLEAR`` includes a
+    mainly clear sky. A service that draws no distinction reports the broader one: Visual Crossing has no
+    ``DRIZZLE`` or ``FREEZING_RAIN`` and reports both as ``RAIN``.
+    """
+
+    CLEAR = "clear"
+    PARTLY_CLOUDY = "partly_cloudy"
+    CLOUDY = "cloudy"
+    FOG = "fog"
+    DRIZZLE = "drizzle"
+    RAIN = "rain"
+    FREEZING_RAIN = "freezing_rain"
+    SNOW = "snow"
+    THUNDERSTORM = "thunderstorm"
+
+
+@dataclass(frozen=True)
+class HourlyWeather:
+    """The weather of one hour. Any value may be ``None``, but never all of them.
+
+    Every backend fills the fields the same way: a value is in the unit below and describes this hour, whichever
+    service answered and however it dates its own records. The upstream is untrusted: a value that is missing, not
+    finite or not plausible is ``None``.
+
+    Attributes:
+        time: Start of the hour, timezone-aware, in UTC.
+        temperature: Air temperature at ``time``, in °C.
+        apparent_temperature: What it felt like, in °C.
+        humidity: Relative humidity, in percent.
+        wind_speed: Wind speed, in metres per second.
+        wind_gust: Gust speed, in metres per second.
+        wind_direction: Direction the wind comes from, in degrees clockwise from north.
+        precipitation: What fell during the hour, in millimetres, snow as its water equivalent.
+        condition: What fell during the hour, else the state of the sky; ``None`` when the service did not say or
+            said something with no equivalent here.
+        is_day: Whether ``time`` is in daylight; ``None`` when the service did not say. An hour with nothing but
+            this is left out of the outcome.
+    """
+
+    time: datetime
+    temperature: float | None = None
+    apparent_temperature: float | None = None
+    humidity: float | None = None
+    wind_speed: float | None = None
+    wind_gust: float | None = None
+    wind_direction: float | None = None
+    precipitation: float | None = None
+    condition: WeatherCondition | None = None
+    is_day: bool | None = None
+
+
+@dataclass(frozen=True)
+class WeatherOutcome:
+    """Result of :meth:`WeatherProvider.lookup`.
+
+    Attributes:
+        hours: The hours the service had weather for, in order.
+        source: The service that answered (``"open-meteo"``, ``"visual-crossing"``), so that a host credits the
+            right one after its settings change. ``None`` when none gave an answer that could be read.
+        retry_at: When to ask again, set (and ``hours`` is empty) when the lookup got no final answer: no request
+            slot was free in time, the daily limit was reached, the service throttled, failed or refused the key,
+            or the request did not get through. ``None`` means the answer is final: ``hours``, or nothing available.
+    """
+
+    hours: tuple[HourlyWeather, ...] = ()
+    source: str | None = None
+    retry_at: datetime | None = None
+
+
+@runtime_checkable
+class WeatherProvider(Protocol):
+    """Hourly weather at a point — past, or forecast for hours that have not ended.
+
+    The one seam through which domain code asks for the weather, so a caller never knows which service is configured.
+    As for :class:`GeocodingProvider`, it is an outbound call to a third party, which learns a place **and** a time,
+    and implementations must not raise for an upstream failure.
+    """
+
+    def lookup(
+        self,
+        latitude: float,
+        longitude: float,
+        start: datetime,
+        end: datetime,
+        *,
+        max_wait_seconds: float,
+        reservation_key: str | None = None,
+    ) -> WeatherOutcome:
+        """Return the weather of every hour that overlaps a span, or say when to ask again.
+
+        Never raises for an upstream or state failure; one that may pass sets ``retry_at``. One lookup is at most
+        one request.
+
+        Args:
+            latitude: Latitude in decimal degrees.
+            longitude: Longitude in decimal degrees.
+            start: Start of the span, timezone-aware.
+            end: End of the span, exclusive, timezone-aware, at most :data:`MAX_WEATHER_SPAN` after ``start``.
+                Equal to ``start`` for the hour that holds that instant.
+            max_wait_seconds: The longest this call waits for its turn under the rate limit, zero or more and
+                finite. When the wait would be longer it sends nothing and returns when to retry.
+            reservation_key: Names the caller across retries, as for :meth:`GeocodingProvider.lookup`.
+
+        Returns:
+            The :class:`WeatherOutcome`: the hours, a final "nothing available", or when to retry.
+
+        Raises:
+            ValueError: When a coordinate is not finite or out of range, ``start`` or ``end`` has no timezone,
+                ``end`` is before ``start`` or more than :data:`MAX_WEATHER_SPAN` after it, ``max_wait_seconds`` is
+                negative or not finite, or ``reservation_key`` is empty or too long.
         """
 
 

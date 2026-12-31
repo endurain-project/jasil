@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 What counts as a breaking change — and what does not — is defined in [API stability](docs/api-stability.md). In short: the `jasil` namespace, the capability provider protocols, the event envelope, the capability URI schemes, and the database schema of JASIL's own tables are covered by SemVer; anything under `jasil._core`, log message text, and the wording of error messages are not.
 
+## [Unreleased]
+
+This release adds hourly weather, from Open-Meteo or Visual Crossing. It is additive, and there is no migration to run.
+
+### Added
+
+- **`Platform.weather`**, a `jasil.providers.WeatherProvider`. `lookup(latitude, longitude, start, end, *, max_wait_seconds, reservation_key=None)` returns a `WeatherOutcome`: an `HourlyWeather` for each hour that overlaps the span, the service that answered, or when to ask again. It is off until `weather.uri` is set, and a bad setting disables it and logs why, as for geocoding. A lookup covers at most `MAX_WEATHER_SPAN`, 12 hours. See [WeatherProvider](docs/providers-and-backends.md#weatherprovider).
+- **`jasil.settings.WeatherSettings`** and **`JasilSettings.weather`**, with the `open-meteo://`, `open-meteo+http://` and `visual-crossing://` schemes. `daily_limit` caps the requests of a UTC day across the deployment, 1,000 unless you change it. See [Configuration](docs/configuration.md#weathersettings).
+- **`RuntimeSources.weather`**, to follow weather settings edited at runtime, and **`jasil.deps.get_weather`**.
+- **The `weather` extra**, with the same packages as `geocoding`. `all` already has them.
+
+Both services require you to credit them where you show their data, and each lookup gives them a place and a time: see the [integration checklist](docs/security/integration-checklist.md#outbound-egress) before turning weather on.
+
 ## [0.33.0] - 2026-12-23
 
 This release makes JASIL work with any reverse geocoding server that speaks the Nominatim, Photon or Pelias API, gives MySQL and MariaDB a coordination lock, and fixes failures that went unreported or appeared only when two calls overlapped, in audit, jobs, events and storage.

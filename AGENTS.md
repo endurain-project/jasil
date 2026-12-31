@@ -1,6 +1,6 @@
 # JASIL
 
-Framework-agnostic infrastructure substrate for Python services: capability providers (state, storage, events, lock, mail, geocoding), an event pipeline, durable jobs and observability.
+Framework-agnostic infrastructure substrate for Python services: capability providers (state, storage, events, lock, mail, geocoding, weather), an event pipeline, durable jobs and observability.
 Python 3.12+, SQLAlchemy 2, Pydantic 2; Redis, S3, PostgreSQL and SMTP backends sit behind optional extras.
 Published to PyPI; the public API is governed by SemVer (`docs/api-stability.md`).
 
