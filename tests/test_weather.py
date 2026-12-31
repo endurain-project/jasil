@@ -789,7 +789,7 @@ class TestTheAnswerIsUntrusted:
             "null",
             "{}",
             '{"hourly": null, "days": null, "data": null}',
-            '{"hourly": {"time": 5}, "days": [5], "data": 5}',
+            '{"hourly": {"time": 5}, "days": 5, "data": 5}',
         ],
     )
     def test_an_answer_that_cannot_be_read_is_a_final_nothing(self, service, body, caplog):
@@ -812,6 +812,15 @@ class TestTheAnswerIsUntrusted:
         assert (hour.temperature, hour.precipitation) == (1.0, None)
 
     @responses.activate
+    @pytest.mark.parametrize("bad", [None, "2026", [1], {}, True, 1.5])
+    def test_a_time_that_cannot_be_read_costs_only_its_own_hour(self, bad):
+        payload = _open_meteo(TEN, temperature_2m=[1.0, 2.0, 3.0])
+        payload["hourly"]["time"][2] = bad
+        responses.add(responses.GET, ANY_URL, json=payload)
+
+        assert [hour.temperature for hour in _lookup(_weather(), TEN, TEN + 3 * HOUR).hours] == [1.0, 2.0]
+
+    @responses.activate
     @pytest.mark.parametrize("bad", [None, 5, {"temp": 3.0}, {"datetimeEpoch": [1], "dt": [1], "temp": 3.0}])
     @pytest.mark.parametrize("service", ["visual-crossing", "openweather"])
     def test_a_record_that_cannot_be_read_costs_only_itself(self, service, bad):
@@ -824,7 +833,7 @@ class TestTheAnswerIsUntrusted:
         assert hour.temperature == 1.0
 
     @responses.activate
-    @pytest.mark.parametrize("day", [{}, {"hours": None}])
+    @pytest.mark.parametrize("day", [{}, {"hours": None}, {"hours": 5}, None, 5])
     def test_a_day_without_hours_costs_only_itself(self, day):
         """What Visual Crossing sends for a day it has only a daily summary of."""
         payload = _visual_crossing(TEN, {"temp": 1.0})
@@ -1074,6 +1083,30 @@ class TestFailures:
         outcome = _lookup(_weather(service, clock=clock))
 
         assert outcome.retry_at == clock.now() + timedelta(seconds=upstream_http._RETRY_BACKOFF_SECONDS)
+
+    @responses.activate
+    def test_an_answer_the_deadline_cut_off_before_its_body_is_asked_again(self, service, monkeypatch):
+        clock = FixedClock()
+        ticks = itertools.count(1000, upstream_http._DEADLINE_SECONDS + 1)
+        monkeypatch.setattr("jasil.backends._upstream_http.time.monotonic", lambda: next(ticks))
+        responses.add(responses.GET, ANY_URL, body=b"")
+
+        outcome = _lookup(_weather(service, clock=clock))
+
+        assert outcome.retry_at == clock.now() + timedelta(seconds=upstream_http._RETRY_BACKOFF_SECONDS)
+
+    @responses.activate
+    def test_a_netrc_login_is_not_sent(self, service, monkeypatch, tmp_path):
+        """``requests`` sends one that names the host, or any host, unless the request says otherwise."""
+        netrc = tmp_path / "netrc"
+        netrc.write_text("default login me password hunter2\n")
+        netrc.chmod(0o600)
+        monkeypatch.setenv("NETRC", str(netrc))
+        responses.add(responses.GET, ANY_URL, json=_answer(service))
+
+        assert _lookup(_weather(service)).hours
+
+        assert "Authorization" not in responses.calls[0].request.headers
 
     def test_a_missing_requests_install_is_final(self, service, monkeypatch):
         monkeypatch.setitem(__import__("sys").modules, "requests", None)

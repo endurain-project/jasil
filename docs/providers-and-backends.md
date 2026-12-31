@@ -705,7 +705,7 @@ expires keys and answers `TIME` from `time.time()`, so a test of Redis timing pa
 | Backend | Notes |
 |---|---|
 | `NullGeocoding` | Resolves nothing. Selected when geocoding is unconfigured or misconfigured. |
-| `HttpGeocoding` | Any server that speaks the Nominatim, Photon or Pelias API, chosen by the `geocoding.uri` scheme: `nominatim://`, `photon://` or `pelias://`, each with a `+http` form (`photon+http://`) for a cleartext instance on a private network. Requires the `geocoding` extra. |
+| `HttpGeocoding` | Any server that speaks the Nominatim, Photon or Pelias API, chosen by the `geocoding.uri` scheme: `nominatim://`, `photon://` or `pelias://`, each with a `+http` form (`photon+http://`) for a cleartext instance on a private network. Requires the `geocoding` extra; without it geocoding is disabled, logged. |
 
 `reverse(latitude, longitude)` returns a `GeocodedPlace` or `None`. Its fields are
 administrative levels, filled the same way whichever service answered:
@@ -865,7 +865,7 @@ The hourly weather at a point, past or forecast.
 | Backend | Notes |
 |---|---|
 | `NullWeather` | Knows nothing. Selected when weather is unconfigured or misconfigured. |
-| `HttpWeather` | Open-Meteo, hosted or your own, Visual Crossing or OpenWeather, chosen by the [`weather.uri`](configuration.md#weathersettings) scheme. Requires the `weather` extra. |
+| `HttpWeather` | Open-Meteo, hosted or your own, Visual Crossing or OpenWeather, chosen by the [`weather.uri`](configuration.md#weathersettings) scheme. Requires the `weather` extra; without it weather is disabled, logged. |
 
 ```python
 from jasil.jobs import DeferJob

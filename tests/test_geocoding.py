@@ -1120,6 +1120,28 @@ class TestLookupOutcomes:
         assert outcome == GeocodingOutcome(None, self._after(clock, upstream_http._RETRY_BACKOFF_SECONDS))
 
     @responses.activate
+    def test_an_answer_the_deadline_cut_off_before_its_body_says_when_to_retry(self, backend, clock, monkeypatch):
+        """The watchdog ends the read, and a body of no known length then looks complete, and empty."""
+        ticks = itertools.count(1000, upstream_http._DEADLINE_SECONDS + 1)
+        monkeypatch.setattr("jasil.backends._upstream_http.time.monotonic", lambda: next(ticks))
+        responses.add(responses.GET, URL, body=b"")
+
+        outcome = backend.lookup(38.7, -9.1, max_wait_seconds=0)
+
+        assert outcome == GeocodingOutcome(None, self._after(clock, upstream_http._RETRY_BACKOFF_SECONDS))
+
+    @responses.activate
+    @pytest.mark.parametrize("status", [300, 302, 304, 307])
+    def test_the_body_of_a_redirect_is_not_an_answer(self, backend, status, caplog):
+        responses.add(responses.GET, URL, status=status, json=PORTUGAL, headers={"Location": "https://10.0.0.1/"})
+
+        with caplog.at_level("ERROR"):
+            assert backend.lookup(38.7, -9.1, max_wait_seconds=0) == GeocodingOutcome(None, None)
+
+        assert f"HTTP {status}" in caplog.text
+        assert len(responses.calls) == 1
+
+    @responses.activate
     @pytest.mark.parametrize("status", [400, 401, 403, 404])
     def test_a_refused_request_is_final(self, backend, status):
         """A retry would be refused the same way; the operator reads why in the log."""

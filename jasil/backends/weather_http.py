@@ -12,7 +12,7 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 from jasil._core.weather_query import check_weather_query
@@ -25,6 +25,9 @@ from jasil.providers import (
     WeatherCondition,
     WeatherOutcome,
 )
+
+if TYPE_CHECKING:
+    import requests
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +163,8 @@ def _open_meteo_records(payload: Any, archived: bool) -> dict[int, _Record]:
     columns = [column if isinstance(column := hourly.get(name), list) else [] for name in _OPEN_METEO_VARIABLES]
     records = {}
     for index, time in enumerate(hourly["time"]):
+        if type(time) is not int:
+            continue
         temperature, apparent, humidity, precipitation, code, speed, direction, gust, is_day = (
             column[index] if index < len(column) else None for column in columns
         )
@@ -228,7 +233,8 @@ def _visual_crossing_records(payload: Any, archived: bool) -> dict[int, _Record]
     records = {}
     for day in payload["days"]:
         # A day it has only a daily summary of has no hours.
-        for hour in day.get("hours") or []:
+        hours = day.get("hours") if isinstance(day, dict) else None
+        for hour in hours if isinstance(hours, list) else []:
             if not isinstance(hour, dict) or type(hour.get("datetimeEpoch")) is not int:
                 continue
             condition, is_day = _read_icon(hour.get("icon"))
@@ -453,6 +459,11 @@ class WeatherEndpoints:
     archive: str
 
 
+def _no_login(request: "requests.PreparedRequest") -> "requests.PreparedRequest":
+    """Leave the request as it is: without a hook, ``requests`` adds a ``.netrc`` login for the host, or for any."""
+    return request
+
+
 class HttpWeather(UpstreamBackend):
     """``WeatherProvider`` backed by an hourly weather HTTP service.
 
@@ -560,6 +571,7 @@ class HttpWeather(UpstreamBackend):
             lambda payload: _hours(self._adapter.records(payload, archived), first, last),
             max_wait_seconds=max_wait_seconds,
             reservation_key=reservation_key,
+            auth=_no_login,
         )
         if answer.value is None:
             return WeatherOutcome(retry_at=answer.retry_at)

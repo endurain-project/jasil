@@ -183,6 +183,15 @@ def _source_of(configured: str | None, label: str) -> str:
     return label if configured else _PROFILE_DEFAULT
 
 
+def _service_row(name: str, section: object, *, sourced: bool) -> CapabilityRow:
+    """Report geocoding or weather. Its settings may be of any type, since a bad one disables it and no more."""
+    if sourced:
+        return CapabilityRow(name, "runtime", "runtime source")
+    if not hasattr(section, "uri"):
+        return CapabilityRow(name, "invalid", name)
+    return CapabilityRow(name, _service_backend_of(section.uri), f"{name}.uri" if section.uri else "not configured")
+
+
 def build_capability_report(settings: JasilSettings, sources: RuntimeSources | None = None) -> CapabilityReport:
     """Build the observational capability report for startup logging.
 
@@ -211,24 +220,6 @@ def build_capability_report(settings: JasilSettings, sources: RuntimeSources | N
             "mail.uri" if settings.mail.uri else "not configured",
         )
     )
-    geocoding_row = (
-        CapabilityRow("geocoding", "runtime", "runtime source")
-        if sources.geocoding
-        else CapabilityRow(
-            "geocoding",
-            _service_backend_of(settings.geocoding.uri),
-            "geocoding.uri" if settings.geocoding.uri else "not configured",
-        )
-    )
-    weather_row = (
-        CapabilityRow("weather", "runtime", "runtime source")
-        if sources.weather
-        else CapabilityRow(
-            "weather",
-            _service_backend_of(settings.weather.uri),
-            "weather.uri" if settings.weather.uri else "not configured",
-        )
-    )
     rows = (
         CapabilityRow("state", _scheme_of(settings.resolved_state_uri), _source_of(settings.state_uri, "state_uri")),
         CapabilityRow(
@@ -248,8 +239,8 @@ def build_capability_report(settings: JasilSettings, sources: RuntimeSources | N
         ),
         CapabilityRow("lock", _scheme_of(settings.resolved_lock_uri), _source_of(settings.lock_uri, "lock_uri")),
         mail_row,
-        geocoding_row,
-        weather_row,
+        _service_row("geocoding", settings.geocoding, sourced=sources.geocoding is not None),
+        _service_row("weather", settings.weather, sourced=sources.weather is not None),
         CapabilityRow(
             "isolation",
             _scheme_of(settings.resolved_isolation_uri),

@@ -56,7 +56,8 @@ both. The hosts of the hosted weather services are fixed in JASIL and are not lo
   a header may not hold is refused, so it cannot add a header of its own. The
   startup line names the host without its path, which may hold a token.
 - `WeatherSettings.api_key` is excluded from `repr`, and is never sent in cleartext or to a
-  redirect target. The services take it in the query string only, so it is part of the URL.
+  redirect target. The services take it in the query string only, so it is part of the URL. A `.netrc`
+  login is never sent to a weather service.
 
 **Escape hatch.** `NetworkSettings.ssrf_allowed_hosts` exempts hostnames and
 CIDRs so a self-hosted instance on a private network stays reachable. Every use

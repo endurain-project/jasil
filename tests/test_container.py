@@ -9,6 +9,7 @@ import dataclasses
 import logging
 import math
 import socket
+import sys
 
 import fakeredis
 import pytest
@@ -682,6 +683,7 @@ class TestOptionalServicesNeverFailTheBuild:
                     {"rate_limit": None},
                     {"rate_limit": SECRET_VALUE},
                     {"rate_limit": math.nan},
+                    {"rate_limit": 10**400},
                     {"user_agent": None},
                     {"user_agent": 5},
                     {"user_agent": f"{SECRET_VALUE} \u2013 1.0"},
@@ -709,6 +711,43 @@ class TestOptionalServicesNeverFailTheBuild:
         [name] = changes
         assert f"{capability}.{name}" in caplog.text
         assert SECRET_VALUE not in caplog.text
+
+    @pytest.mark.parametrize("section", [None, {"uri": SECRET_VALUE}])
+    @pytest.mark.parametrize("capability", OPTIONAL_SERVICES)
+    def test_settings_that_are_no_settings_disable_it(self, capability, section, tmp_path, caplog):
+        with caplog.at_level("DEBUG"):
+            platform = container.build_platform(_settings(data_dir=str(tmp_path), **{capability: section}))
+
+        assert isinstance(getattr(platform, capability), OPTIONAL_SERVICES[capability][2])
+        assert f"{capability} cannot be a {type(section).__name__}" in caplog.text
+        assert SECRET_VALUE not in caplog.text
+
+    @pytest.mark.parametrize("network", [None, settings.NetworkSettings(ssrf_allowed_hosts=None)])
+    @pytest.mark.parametrize(
+        ("capability", "uri"), [("geocoding", "photon://10.0.0.5"), ("weather", "open-meteo://10.0.0.5")]
+    )
+    def test_an_allowlist_that_cannot_be_read_disables_it(self, capability, uri, network, tmp_path, caplog):
+        section, _, null = OPTIONAL_SERVICES[capability]
+
+        with caplog.at_level("WARNING"):
+            platform = container.build_platform(
+                _settings(data_dir=str(tmp_path), network=network, **{capability: section(uri=uri)})
+            )
+
+        assert isinstance(getattr(platform, capability), null)
+        assert "network.ssrf_allowed_hosts" in caplog.text
+
+    @pytest.mark.parametrize("capability", OPTIONAL_SERVICES)
+    def test_a_missing_extra_disables_it_and_is_named(self, capability, tmp_path, monkeypatch, caplog):
+        """Each lookup would otherwise be a final answer of nothing, after a startup line that says it is enabled."""
+        monkeypatch.setitem(sys.modules, "requests", None)
+
+        with caplog.at_level("INFO"):
+            provider = self._build(capability, tmp_path)
+
+        assert isinstance(provider, OPTIONAL_SERVICES[capability][2])
+        assert f"jasil[{capability}]" in caplog.text
+        assert "enabled via" not in caplog.text
 
     @pytest.mark.parametrize("user_agent", ["", "Caf\u00e9/1.0", "MyApp ", "MyApp\t1.0"])
     @pytest.mark.parametrize("capability", OPTIONAL_SERVICES)

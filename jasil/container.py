@@ -22,15 +22,17 @@ silently diverge across processes or nodes stops the build rather than becoming 
 production mystery.
 """
 
+import importlib.util
 import logging
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from types import UnionType
 from urllib.parse import SplitResult, urlsplit
 
 import jasil._core.network as network
+import jasil._core.optional_deps as optional_deps
 import jasil._core.redis_clients as redis_clients
 import jasil._core.state_keys as state_keys
 import jasil.capabilities as capabilities
@@ -563,18 +565,40 @@ def _has_types(section: object, types: dict[str, type | UnionType], *, setting: 
     arrives as text. The value is never echoed.
     """
     for name, expected in types.items():
-        if not isinstance(value := getattr(section, name), expected):
+        if not isinstance(value := getattr(section, name, None), expected):
             logger.warning("%s.%s cannot be a %s; %s is disabled", setting, name, type(value).__name__, feature)
             return False
     return True
 
 
+def _can_ask_a_service(settings: JasilSettings, *, extra: str, feature: str) -> bool:
+    """Whether what every HTTP service needs is there, or log what is not and return False.
+
+    Args:
+        settings: The application settings, for the allowlist a host is checked against.
+        extra: The extra that installs the HTTP client for this capability.
+        feature: What the log says is disabled.
+    """
+    if not _has_types(settings.network, {"ssrf_allowed_hosts": Iterable}, setting="network", feature=feature):
+        return False
+    if importlib.util.find_spec("requests") is None:
+        # Every lookup would fail, each a final answer of nothing.
+        missing = optional_deps.not_installed("requests", extra=extra, feature=feature)
+        logger.warning("%s is disabled: %s", feature, missing)
+        return False
+    return True
+
+
 def _request_interval(rate_limit: float, *, setting: str, feature: str) -> float | None:
     """Return the seconds a rate limit leaves between two requests, or log why it cannot be kept and return None."""
-    if math.isnan(rate_limit):
-        logger.warning("%s is not a number; %s is disabled", setting, feature)
+    try:
+        rate = float(rate_limit)
+    except OverflowError:  # an integer past what a float holds
+        rate = math.nan
+    if math.isnan(rate):
+        logger.warning("%s is not a rate; %s is disabled", setting, feature)
         return None
-    interval = 1.0 / rate_limit if rate_limit > 0 else 0.0
+    interval = 1.0 / rate if rate > 0 else 0.0
     if interval > state_keys.MAX_SLOT_INTERVAL_SECONDS:
         logger.warning(
             "%s allows fewer than one request a day; %s is disabled. Set it to <= 0 to disable throttling.",
@@ -613,11 +637,16 @@ def _build_geocoding(
         geocoding is unconfigured or misconfigured.
     """
     geo = settings.geocoding
+    if not hasattr(geo, "uri"):
+        logger.warning("geocoding cannot be a %s; reverse geocoding is disabled", type(geo).__name__)
+        return NullGeocoding()
     if not geo.uri:
         # Unset means "not wanted", not "misconfigured" — so this stays quiet.
         logger.debug("Reverse geocoding is not configured; using the no-op backend")
         return NullGeocoding()
     if not _has_types(geo, _GEOCODING_TYPES, setting="geocoding", feature="reverse geocoding"):
+        return NullGeocoding()
+    if not _can_ask_a_service(settings, extra="geocoding", feature="reverse geocoding"):
         return NullGeocoding()
     min_interval = _request_interval(geo.rate_limit, setting="geocoding.rate_limit", feature="reverse geocoding")
     if min_interval is None:
@@ -690,11 +719,16 @@ def _build_weather(
         The configured :class:`HttpWeather`, or :class:`NullWeather` when weather is unconfigured or misconfigured.
     """
     weather = settings.weather
+    if not hasattr(weather, "uri"):
+        logger.warning("weather cannot be a %s; weather is disabled", type(weather).__name__)
+        return NullWeather()
     if not weather.uri:
         # Unset means "not wanted", not "misconfigured" — so this stays quiet.
         logger.debug("Weather is not configured; using the no-op backend")
         return NullWeather()
     if not _has_types(weather, _WEATHER_TYPES, setting="weather", feature="weather"):
+        return NullWeather()
+    if not _can_ask_a_service(settings, extra="weather", feature="weather"):
         return NullWeather()
     min_interval = _request_interval(weather.rate_limit, setting="weather.rate_limit", feature="weather")
     if min_interval is None:

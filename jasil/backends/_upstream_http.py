@@ -250,9 +250,10 @@ class UpstreamBackend:
     ) -> Answer[T]:
         """Send one GET request when its turn comes, or say when to ask again.
 
-        A 2xx answer is final, as is a request the upstream refused (another 4xx) or an answer that cannot be
-        read. A 429 or 503 retries at the upstream's ``Retry-After``, clamped to :data:`_MAX_RETRY_AFTER_SECONDS`;
-        another 5xx, a 408, a timeout or a dropped connection after :data:`_RETRY_BACKOFF_SECONDS`.
+        A 2xx answer is final, as is a request the upstream refused (another 4xx) or redirected, or an answer that
+        cannot be read. A 429 or 503 retries at the upstream's ``Retry-After``, clamped to
+        :data:`_MAX_RETRY_AFTER_SECONDS`; another 5xx, a 408, a timeout or a dropped connection after
+        :data:`_RETRY_BACKOFF_SECONDS`.
 
         Args:
             url: The whole request URL. Never logged.
@@ -314,6 +315,9 @@ class UpstreamBackend:
                         self._log.error("%s via %s failed - HTTP %s", self._label, self._service, response.status_code)
                         return Answer(retry_at=self._back_off(response.headers.get("Retry-After")))
                     response.raise_for_status()
+                    if response.status_code >= 300:
+                        # Not followed, so its body is not the answer; ``raise_for_status`` lets it through.
+                        raise requests.HTTPError("redirect refused", response=response)
                     return Answer(parse(json.loads(self._read_capped(response, deadline))))
         except Exception as error:
             self._log.error("%s via %s failed - %s", self._label, self._service, _failure_detail(error))
@@ -413,7 +417,7 @@ class UpstreamBackend:
 
         Raises:
             ValueError: When the body exceeds the cap.
-            TimeoutError: When the transfer is still running at ``deadline``.
+            TimeoutError: When the transfer is still running at ``deadline``, or was cut off by it.
         """
         body = bytearray()
         for chunk in response.iter_content(chunk_size=_READ_CHUNK_BYTES):
@@ -422,6 +426,10 @@ class UpstreamBackend:
             body.extend(chunk)
             if len(body) > _MAX_RESPONSE_BYTES:
                 raise ValueError(f"response body exceeded the {_MAX_RESPONSE_BYTES}-byte limit")
+        # The watchdog ends a blocked read by closing the connection, which is also how a body of no declared length
+        # ends, so one cut short looks whole.
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"response body cut off after {_DEADLINE_SECONDS} seconds")
         return bytes(body)
 
 
