@@ -155,8 +155,10 @@ wiring and tests:
 - The limit constants and helpers a public module imports from `jasil._core`:
   `MAX_AUDIT_*`, `MAX_JOB_BATCH_SIZE`, `MAX_PARTITION_DAYS_AHEAD` and
   `MAX_RETENTION_DAYS` in `jasil.settings`, `MAX_DASHBOARD_*` and `check_limit` in
-  `jasil.admin`, `MAX_KEY_LENGTH` in `jasil.providers`, and `SMTP_PORTS`,
-  `credential_rejection_reason` and `resolve_reverse_endpoint` in `jasil.container`.
+  `jasil.admin`, `MAX_KEY_LENGTH` and `MAX_SPAN` in `jasil.providers`, and
+  `SMTP_PORTS`, `credential_rejection_reason`, `header_rejection_reason`,
+  `secret_rejection_reason`, `resolve_reverse_endpoint` and `resolve_endpoints` in
+  `jasil.container`.
   Their values are described in the configuration page; the names are not covered.
 - `jasil.testing.DEFAULT_NOW`, `jasil.jobs.registry.normalize_queue_selector` and
   `JobHandler`, and the `profile`, `web_workers` and `job_worker_mode` fields of

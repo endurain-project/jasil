@@ -7,6 +7,7 @@ faked at the client boundary so no server is needed.
 
 import dataclasses
 import logging
+import socket
 
 import fakeredis
 import pytest
@@ -583,14 +584,47 @@ class TestWeatherResolution:
 
         assert named in caplog.text
 
+    @pytest.mark.parametrize("user_agent", ["", "MyApp \u2013 1.0", "MyApp\n1.0", " MyApp"])
+    def test_a_user_agent_that_cannot_be_sent_disables_it(self, user_agent, caplog):
+        """Every request would fail before it left, each a final answer of nothing."""
+        with caplog.at_level("WARNING"):
+            assert isinstance(_weather("open-meteo://", user_agent=user_agent), NullWeather)
+
+        assert "weather.user_agent" in caplog.text
+
     def test_the_settings_reach_the_backend(self):
         provider = _weather("open-meteo://", api_key=self.SECRET, rate_limit=2.0, daily_limit=7, user_agent="MyApp/1.0")
 
         assert provider._api_key == self.SECRET
         assert (provider._min_interval, provider._daily_limit, provider._user_agent) == (0.5, 7, "MyApp/1.0")
 
-    def test_the_default_daily_limit_fits_the_free_plans(self):
-        assert _weather("open-meteo://")._daily_limit == 1000
+    def test_the_defaults_hold_back_the_requests_and_name_the_library(self):
+        provider = _weather("open-meteo://")
+
+        assert (provider._min_interval, provider._daily_limit, provider._user_agent) == (1.0, 1000, "jasil (Weather)")
+
+    @pytest.mark.parametrize("rate_limit", [0, -1.0])
+    def test_either_limit_can_be_turned_off(self, rate_limit):
+        provider = _weather("open-meteo://", rate_limit=rate_limit, daily_limit=0)
+
+        assert (provider._min_interval, provider._daily_limit) == (0.0, 0)
+
+    def test_a_key_selects_the_hosts_for_customers(self):
+        endpoints = _weather("open-meteo://", api_key=self.SECRET)._endpoints
+
+        assert endpoints.recent == "https://customer-api.open-meteo.com/v1/forecast"
+        assert endpoints.archive == "https://customer-archive-api.open-meteo.com/v1/archive"
+
+    def test_a_host_that_does_not_resolve_disables_it(self, monkeypatch, caplog):
+        def refuse(*args, **kwargs):
+            raise socket.gaierror("no such host")
+
+        monkeypatch.setattr("jasil._core.network.socket.getaddrinfo", refuse)
+
+        with caplog.at_level("WARNING"):
+            assert isinstance(_weather("open-meteo://meteo.test"), NullWeather)
+
+        assert "weather is disabled" in caplog.text
 
     def test_the_startup_line_names_the_host_without_the_path_or_key(self, caplog):
         with caplog.at_level("DEBUG"):

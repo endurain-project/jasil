@@ -10,8 +10,10 @@ import json
 import math
 import re
 import socket
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
 
 import pytest
 import responses
@@ -139,8 +141,39 @@ class TestTheQueryIsChecked:
         assert str(LATITUDE) not in str(exc_info.value)
         assert len(responses.calls) == 0
 
+    @responses.activate
+    @pytest.mark.parametrize(("latitude", "longitude"), [(90, 180), (-90, -180)])
+    def test_the_poles_and_the_date_line_are_places(self, provider, latitude, longitude):
+        responses.add(responses.GET, ANY_URL, json=_answer("open-meteo"))
+
+        assert provider().lookup(latitude, longitude, TEN, TEN, max_wait_seconds=0).retry_at is None
+
     def test_it_satisfies_the_protocol(self, provider):
         assert isinstance(provider(), WeatherProvider)
+
+
+class TestASpanAcrossAClockChange:
+    """Python compares two times in one zone by the clock on the wall, which a change of the clocks sets wrong."""
+
+    LISBON = ZoneInfo("Europe/Lisbon")
+    #: 01:50 before the clocks go back, and 01:10 after, twenty minutes later.
+    BEFORE = datetime(2025, 10, 26, 1, 50, tzinfo=LISBON)
+    AFTER = datetime(2025, 10, 26, 1, 10, fold=1, tzinfo=LISBON)
+
+    def test_twenty_minutes_over_the_change_are_accepted(self):
+        assert _lookup(NullWeather(), self.BEFORE, self.AFTER) == WeatherOutcome()
+
+    def test_an_end_really_before_the_start_is_refused(self):
+        with pytest.raises(ValueError, match="before"):
+            _lookup(NullWeather(), self.AFTER, self.BEFORE)
+
+    def test_the_longest_span_is_twelve_hours_that_passed(self):
+        autumn = datetime(2025, 10, 26, 0, 30, tzinfo=self.LISBON)
+        spring = datetime(2025, 3, 30, 0, 30, tzinfo=self.LISBON)
+
+        assert _lookup(NullWeather(), spring, spring + 13 * HOUR) == WeatherOutcome()
+        with pytest.raises(ValueError, match="12 hours"):
+            _lookup(NullWeather(), autumn, autumn + 12 * HOUR)
 
 
 class TestNullWeather:
@@ -523,6 +556,36 @@ FIELDS = [
 ]
 
 
+#: The same, with extremes that have been measured somewhere. Wind is in m/s, which Visual Crossing sends as km/h.
+RECORDS = [
+    ("temperature", "temperature_2m", "temp", [-89.2, 56.7]),
+    ("apparent_temperature", "apparent_temperature", "feelslike", [-100.0, 81.0]),
+    ("humidity", "relative_humidity_2m", "humidity", [0.0, 100.0]),
+    ("wind_speed", "wind_speed_10m", "windspeed", [0.0, 103.0]),
+    ("wind_gust", "wind_gusts_10m", "windgust", [0.0, 113.0]),
+    ("wind_direction", "wind_direction_10m", "winddir", [0.0, 360.0]),
+    ("precipitation", "precipitation", "precip", [0.0, 305.0]),
+]
+
+
+@pytest.mark.parametrize("service", SERVICES)
+@pytest.mark.parametrize(("field", "column", "element", "extremes"), RECORDS, ids=[row[0] for row in RECORDS])
+@responses.activate
+def test_extreme_weather_is_still_weather(service, field, column, element, extremes):
+    for value in extremes:
+        sent = value * 3.6 if field in ("wind_speed", "wind_gust") else value
+        payload = (
+            _open_meteo(TEN, **{column: [value, value]})
+            if service == "open-meteo"
+            else _visual_crossing(TEN, *[{element: sent}] * 2)
+        )
+        responses.upsert(responses.GET, ANY_URL, json=payload)
+
+        [hour] = _lookup(_weather(service)).hours
+
+        assert getattr(hour, field) == pytest.approx(value)
+
+
 class TestTheAnswerIsUntrusted:
     @responses.activate
     @pytest.mark.parametrize("bad", ["implausible", None, "12", True, [1.0], math.nan, math.inf, 10**400])
@@ -586,6 +649,40 @@ class TestTheAnswerIsUntrusted:
             assert _lookup(_weather(service)) == WeatherOutcome()
 
         assert f"Weather via {service} failed" in caplog.text
+
+    @responses.activate
+    @pytest.mark.parametrize("bad", [None, 5, True, "12.5", {"a": 1}])
+    def test_a_column_that_is_not_a_list_costs_only_its_own_field(self, bad):
+        payload = _open_meteo(TEN, temperature_2m=[1.0, 2.0])
+        payload["hourly"]["precipitation"] = bad
+        responses.add(responses.GET, ANY_URL, json=payload)
+
+        [hour] = _lookup(_weather()).hours
+
+        assert (hour.temperature, hour.precipitation) == (1.0, None)
+
+    @responses.activate
+    @pytest.mark.parametrize("bad", [None, 5, {"temp": 3.0}, {"datetimeEpoch": [1], "temp": 3.0}])
+    def test_a_record_that_cannot_be_read_costs_only_itself(self, bad):
+        payload = _visual_crossing(TEN, {"temp": 1.0})
+        payload["days"][0]["hours"].append(bad)
+        responses.add(responses.GET, ANY_URL, json=payload)
+
+        [hour] = _lookup(_weather("visual-crossing")).hours
+
+        assert hour.temperature == 1.0
+
+    @responses.activate
+    @pytest.mark.parametrize("day", [{}, {"hours": None}])
+    def test_a_day_without_hours_costs_only_itself(self, day):
+        """What Visual Crossing sends for a day it has only a daily summary of."""
+        payload = _visual_crossing(TEN, {"temp": 1.0})
+        payload["days"].append(day)
+        responses.add(responses.GET, ANY_URL, json=payload)
+
+        [hour] = _lookup(_weather("visual-crossing")).hours
+
+        assert hour.temperature == 1.0
 
 
 class TestTheDailyLimit:
@@ -759,6 +856,19 @@ class TestFailures:
         assert len(responses.calls) == 1  # a redirect is never followed
 
     @responses.activate
+    def test_it_waits_for_its_turn_as_long_as_it_may(self, service):
+        clock = FixedClock()
+        responses.add(responses.GET, ANY_URL, json=_answer(service))
+        backend = _weather(service, clock=clock, min_interval_seconds=10.0)
+        before = clock.now()
+        _lookup(backend)
+
+        assert _lookup(backend, max_wait_seconds=9.0).retry_at == before + timedelta(seconds=10)
+        assert clock.now() == before
+        assert _lookup(backend, max_wait_seconds=10.0).hours
+        assert clock.now() == before + timedelta(seconds=10)
+
+    @responses.activate
     def test_a_refused_key_does_not_hold_back_other_lookups(self, service):
         """Open-Meteo refuses the archive, and only that, to a key without the plan for it."""
         responses.add(responses.GET, ANY_URL, status=403, json={})
@@ -829,6 +939,21 @@ class TestFailures:
             assert secret not in caplog.text
         assert KEY not in repr(backend)
 
+    @responses.activate
+    def test_what_is_asked_has_no_repr(self, service, monkeypatch):
+        """A tool that reports the locals of a frame would otherwise show the key and the place."""
+        queries = []
+        backend = _weather(service, api_key=KEY)
+        url = backend._adapter.url
+        spy = replace(backend._adapter, url=lambda query: (queries.append(query), url(query))[1])
+        monkeypatch.setattr(backend, "_adapter", spy)
+        responses.add(responses.GET, ANY_URL, json=_answer(service))
+
+        _lookup(backend)
+
+        [query] = queries
+        assert KEY not in repr(query) and "38.72" not in repr(query)
+
 
 class TestAKeyRefusedWithA400:
     """Open-Meteo answers 400 to a key it does not know, where Visual Crossing answers 401."""
@@ -863,6 +988,48 @@ class TestBeforeTheRecordsBegin:
         assert _lookup(backend, first).source == service
 
 
+@pytest.mark.parametrize("service", SERVICES)
+class TestPastTheForecast:
+    """The forecast reaches a later hour in time, so the lookup is deferred until it does, not answered for good."""
+
+    #: Noon on 2026-01-01, so the last record asked for may fall on 2026-01-14.
+    LAST = datetime(2026, 1, 14, 23, tzinfo=UTC)
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        ("start", "end", "retry_at"),
+        [
+            pytest.param(LAST, LAST + HOUR, datetime(2026, 1, 2, tzinfo=UTC), id="only-the-record-after-is-past-it"),
+            pytest.param(LAST - HOUR, LAST + 6 * HOUR, datetime(2026, 1, 2, tzinfo=UTC), id="partly-past-it"),
+            pytest.param(LAST + 240 * HOUR, LAST + 241 * HOUR, datetime(2026, 1, 12, tzinfo=UTC), id="ten-days-past"),
+            pytest.param(
+                datetime.max.replace(tzinfo=UTC),
+                datetime.max.replace(tzinfo=UTC),
+                datetime(9999, 12, 19, tzinfo=UTC),
+                id="the-last-instant-there-is",
+            ),
+        ],
+    )
+    def test_a_later_span_is_deferred_and_costs_no_request(self, service, start, end, retry_at):
+        assert _lookup(_weather(service), start, end) == WeatherOutcome(retry_at=retry_at)
+        assert len(responses.calls) == 0
+
+    @responses.activate
+    def test_it_is_asked_when_told_to_come_back(self, service):
+        responses.add(responses.GET, ANY_URL, json=_answer(service))
+        clock = FixedClock()
+        backend = _weather(service, clock=clock)
+        clock.advance((_lookup(backend, self.LAST).retry_at - clock.now()).total_seconds())
+
+        assert _lookup(backend, self.LAST).source == service
+
+    @responses.activate
+    def test_the_last_hour_within_it_is_asked(self, service):
+        responses.add(responses.GET, ANY_URL, json=_answer(service))
+
+        assert _lookup(_weather(service), self.LAST - HOUR).source == service
+
+
 class TestEndpoints:
     def test_the_fixed_hosts_need_no_dns(self, monkeypatch):
         def refuse(*args, **kwargs):
@@ -890,6 +1057,25 @@ class TestEndpoints:
         resolves_to("93.184.216.34")
 
         assert resolve_endpoints("open-meteo", "meteo.test", use_https=False, has_key=False)[0] is None
+
+    @pytest.mark.parametrize("has_key", [True, False])
+    def test_the_https_port_still_names_the_hosted_service(self, has_key):
+        assert resolve_endpoints(
+            "open-meteo", "API.open-meteo.com:443", use_https=True, has_key=has_key
+        ) == resolve_endpoints("open-meteo", "", use_https=True, has_key=has_key)
+        assert resolve_endpoints(
+            "visual-crossing", "weather.visualcrossing.com:443", use_https=True, has_key=has_key
+        ) == resolve_endpoints("visual-crossing", "", use_https=True, has_key=has_key)
+
+    @pytest.mark.parametrize("host", ["archive-api.open-meteo.com", "api.open-meteo.com:8443", "open-meteo.com"])
+    def test_another_host_of_the_hosted_service_is_refused(self, resolves_to, host, caplog):
+        """It would be taken for a server of the operator's own, and asked for paths it does not have."""
+        resolves_to("93.184.216.34")
+
+        endpoints, reason = resolve_endpoints("open-meteo", host, use_https=True, has_key=False)
+
+        assert endpoints is None and reason
+        assert "weather is disabled" in caplog.text
 
     def test_a_path_comes_before_the_api_path(self, resolves_to):
         resolves_to("93.184.216.34")

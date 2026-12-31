@@ -470,6 +470,13 @@ def _watch(deadline: _Deadline, finished: threading.Event) -> None:
         deadline.expire()
 
 
+def header_rejection_reason(value: str) -> str | None:
+    """Return why a configured value cannot be sent as a header, or None when it can. It never carries the value."""
+    if not value or not value.isascii() or not value.isprintable() or value != value.strip():
+        return "value is empty, is not printable ASCII, or has space around it"
+    return None
+
+
 def secret_rejection_reason(value: str, *, use_https: bool) -> str | None:
     """Return why a secret cannot be sent with a request, or None when it can.
 
@@ -480,11 +487,9 @@ def secret_rejection_reason(value: str, *, use_https: bool) -> str | None:
     Returns:
         A short reason that never carries the value, or ``None``.
     """
-    if not value or not value.isascii() or not value.isprintable() or value != value.strip():
-        return "value is empty, is not printable ASCII, or has space around it"
-    if not use_https:
-        return "would be sent in cleartext (+http)"
-    return None
+    if (reason := header_rejection_reason(value)) is not None:
+        return reason
+    return None if use_https else "would be sent in cleartext (+http)"
 
 
 def host_rejection_reason(

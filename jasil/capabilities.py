@@ -104,7 +104,8 @@ class CapabilityRow:
     """One line of the capability report.
 
     Attributes:
-        name: Capability name (state / storage / events / realtime / lock / mail / geocoding / weather / isolation / clock).
+        name: Capability name (state / storage / events / realtime / lock / mail / geocoding / weather / isolation /
+            clock).
         backend: The resolved backend (e.g. ``memory``, ``local``, ``system``).
         source: Where the value came from (setting name or ``profile default``).
     """

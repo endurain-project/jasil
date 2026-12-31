@@ -34,7 +34,7 @@ import jasil._core.state_keys as state_keys
 import jasil.capabilities as capabilities
 from jasil._core.mail_problems import SMTP_PORTS, MailProblemCode, mail_problems
 from jasil._reloading import ReloadingGeocoding, ReloadingMail, ReloadingWeather, TransientBuildError
-from jasil.backends._upstream_http import secret_rejection_reason
+from jasil.backends._upstream_http import header_rejection_reason, secret_rejection_reason
 from jasil.backends.clock_system import SystemClock
 from jasil.backends.events_inprocess import InProcessEventBus
 from jasil.backends.events_none import NullEventBus
@@ -662,6 +662,10 @@ def _build_weather(
         if rejection is not None:
             logger.warning("weather.api_key %s; weather is disabled", rejection)
             return NullWeather()
+    # A request with one that cannot be sent fails before it leaves, which would read as no weather, for good.
+    if (rejection := header_rejection_reason(weather.user_agent)) is not None:
+        logger.warning("weather.user_agent %s; weather is disabled", rejection)
+        return NullWeather()
 
     # Logs its own reason when it rejects the host.
     endpoints, reason = resolve_endpoints(

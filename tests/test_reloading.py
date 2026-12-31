@@ -778,6 +778,13 @@ class TestWeather:
         clock.advance(reloading.TRANSIENT_RETRY_SECONDS)
         assert self._ask(provider) is answer
 
+    def test_the_platforms_allowlist_applies(self, answer):
+        source = Source(WeatherSettings(uri="open-meteo+http://10.0.0.5"))
+        allowed = JasilSettings(network=NetworkSettings(ssrf_allowed_hosts=("10.0.0.5",)))
+
+        assert self._ask(self._provider(source, base=allowed)) is answer
+        assert self._ask(self._provider(source)) == WeatherOutcome()
+
     @pytest.mark.parametrize("uri", [None, "accuweather://"], ids=["unset", "rejected"])
     def test_unset_or_rejected_settings_are_a_final_nothing(self, uri):
         provider = self._provider(Source(WeatherSettings(uri=uri)))

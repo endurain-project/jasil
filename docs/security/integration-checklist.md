@@ -72,7 +72,7 @@ through.
       gives a third party a place **and** a time, so round the coordinates first, and
       say so in your privacy notice.
 - [ ] Show the credit the weather service asks for wherever you show its data. Open-Meteo
-      and the free use of Visual Crossing both require one; `WeatherOutcome.source` says
+      and Visual Crossing, on most of its plans, both require one; `WeatherOutcome.source` says
       whose data it is.
 - [ ] Keep `weather.daily_limit` within what you are willing to pay for, on `redis://`
       state if more than one process asks.

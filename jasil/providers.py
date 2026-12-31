@@ -1282,8 +1282,9 @@ class WeatherOutcome:
         source: The service that answered (``"open-meteo"``, ``"visual-crossing"``), so that a host credits the
             right one after its settings change. ``None`` when none gave an answer that could be read.
         retry_at: When to ask again, set (and ``hours`` is empty) when the lookup got no final answer: no request
-            slot was free in time, the daily limit was reached, the service throttled, failed or refused the key,
-            or the request did not get through. ``None`` means the answer is final: ``hours``, or nothing available.
+            slot was free in time, the daily limit was reached, the span ends later than a forecast reaches, the
+            service throttled, failed or refused the key, or the request did not get through. ``None`` means the
+            answer is final: ``hours``, or nothing available.
     """
 
     hours: tuple[HourlyWeather, ...] = ()

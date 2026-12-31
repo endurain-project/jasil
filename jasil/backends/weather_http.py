@@ -29,11 +29,16 @@ from jasil.providers import (
 logger = logging.getLogger(__name__)
 
 _HOUR = 3600
+_DAY = 24 * _HOUR
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 # How far back Open-Meteo's forecast API is asked; its archive has the rest. It serves 92 days, and the margin keeps
 # a span near the edge off a refusal.
 _RECENT = timedelta(days=90)
+
+# How many days after today, in UTC, a forecast is asked for. Visual Crossing has hours for 14, and Open-Meteo for
+# most of 15 and refuses a later one; the margin keeps an hour a service will have later off an empty final answer.
+_FORECAST_DAYS = 13
 
 # How long to leave a request the service refused for its key or plan. That says nothing about the weather, so it is
 # not a final answer, but only the operator can change it.
@@ -157,7 +162,7 @@ def _open_meteo_url(query: "_Query") -> str:
 
 def _open_meteo_records(payload: Any, archived: bool) -> dict[int, _Record]:
     hourly = payload["hourly"]
-    columns = [hourly.get(name) or [] for name in _OPEN_METEO_VARIABLES]
+    columns = [column if isinstance(column := hourly.get(name), list) else [] for name in _OPEN_METEO_VARIABLES]
     records = {}
     for index, time in enumerate(hourly["time"]):
         temperature, apparent, humidity, precipitation, code, speed, direction, gust, is_day = (
@@ -211,7 +216,7 @@ def _visual_crossing_url(query: "_Query") -> str:
         "unitGroup": "metric",
         "include": "hours",
         "timezone": "Z",
-        # The hours asked for instead of whole days: each hour is one record of the allowance.
+        # The hours asked for instead of whole days: each past hour is one record of the allowance.
         "options": "useexacttimeinterval",
         # The default set has no icon for a thunderstorm.
         "iconSet": "icons2",
@@ -227,7 +232,10 @@ def _visual_crossing_url(query: "_Query") -> str:
 def _visual_crossing_records(payload: Any, archived: bool) -> dict[int, _Record]:
     records = {}
     for day in payload["days"]:
-        for hour in day["hours"]:
+        # A day it has only a daily summary of has no hours.
+        for hour in day.get("hours") or []:
+            if not isinstance(hour, dict) or type(hour.get("datetimeEpoch")) is not int:
+                continue
             condition, is_day = _read_icon(hour.get("icon"))
             records[hour["datetimeEpoch"]] = _Record(
                 temperature=_number(hour.get("temp"), _TEMPERATURE),
@@ -245,9 +253,9 @@ def _visual_crossing_records(payload: Any, archived: bool) -> dict[int, _Record]
     return records
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class _Query:
-    """One request to build.
+    """One request to build. It has no ``repr`` of its own, since it holds the key, the place and the time.
 
     Attributes:
         endpoint: The endpoint the span is asked of.
@@ -425,7 +433,8 @@ class HttpWeather(UpstreamBackend):
         :meth:`UpstreamBackend._ask` says which answers are final and when the others are worth asking again. A
         request refused for its key or plan (401, 402, 403, or 400 where the service answers that to a key it does
         not know) is asked again after :data:`_REFUSED_KEY_RETRY_SECONDS`, and one past the daily limit at the next
-        UTC midnight. A span from before the service's records begin is a final nothing, and is not sent.
+        UTC midnight. A span from before the service's records begin is a final nothing, and one that ends past the
+        forecast is asked again on the day the forecast reaches it; neither is sent.
 
         Args:
             latitude: WGS-84 latitude in decimal degrees.
@@ -452,7 +461,12 @@ class HttpWeather(UpstreamBackend):
         first = int(start.timestamp() // _HOUR) * _HOUR
         # The end is exclusive, so the last hour is the one before it, but never before the first.
         last = max(first, int(-(-end.timestamp() // _HOUR) - 1) * _HOUR)
-        archived = start < self._clock.now() - _RECENT
+        now = self._clock.now()
+        # The request covers one hour more than the span, so that is what the forecast must reach.
+        opens = _instant(((last + _HOUR) // _DAY - _FORECAST_DAYS) * _DAY)
+        if opens > now:
+            return WeatherOutcome(retry_at=opens)
+        archived = start < now - _RECENT
         query = _Query(
             endpoint=self._endpoints.archive if archived else self._endpoints.recent,
             # Fixed-point, about 0.1 m: a small float would otherwise be written as ``1e-05``.
@@ -476,7 +490,6 @@ class HttpWeather(UpstreamBackend):
     def _retry_seconds(self, error: Exception) -> float | None:
         """Return when a failed request is worth another try, a refused key included."""
         status = getattr(getattr(error, "response", None), "status_code", None)
-        # A 400 may also be a bad request, but the one a caller can cause, a time too far ahead, comes right too.
         refused = status in _REFUSED_KEY_STATUSES or (
             self._api_key is not None and status == self._adapter.unknown_key_status
         )
@@ -557,7 +570,8 @@ def resolve_endpoints(
     Returns:
         ``(endpoints, None)`` for an accepted host, else ``(None, reason)``. The reason is already logged.
     """
-    name = host.lower()
+    # The port HTTPS uses anyway does not make it another host.
+    name = host.lower().removesuffix(":443") if use_https else host.lower()
     if service == "visual-crossing":
         if name not in ("", _VISUAL_CROSSING_HOST) or path_prefix:
             reason = "takes no other host or path"
@@ -579,6 +593,11 @@ def resolve_endpoints(
             ),
             None,
         )
+    if f".{name.partition(':')[0]}".endswith(".open-meteo.com"):
+        # Taken for a server of the operator's own, it would be asked for paths it does not have.
+        reason = "takes no other host of the hosted service; leave the host out"
+        logger.warning("weather.uri: open-meteo:// %s; weather is disabled", reason)
+        return None, reason
     rejection = host_rejection_reason(
         host, use_https=use_https, allowed_hosts=allowed_hosts, label="Weather", feature="weather", log=logger
     )

@@ -393,7 +393,7 @@ class WeatherSettings:
         daily_limit: Most requests per UTC day, counted in the platform's state and so shared in the same way; a
             lookup past it is deferred to the next UTC midnight. On ``memory://`` a restart starts the count
             again. ``0`` means no limit, and a negative value disables weather. It counts requests, not what a
-            service bills: Visual Crossing counts each hour returned.
+            service bills: Visual Crossing counts each past hour returned.
         user_agent: ``User-Agent`` sent upstream.
     """
 

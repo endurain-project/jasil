@@ -895,8 +895,11 @@ most `jasil.providers.MAX_WEATHER_SPAN`. Split a longer one, and save each part 
 that is deferred then does not ask again for what it already has.
 
 ```python
+from datetime import UTC
+
 from jasil.providers import MAX_WEATHER_SPAN
 
+start, end = start.astimezone(UTC), end.astimezone(UTC)
 while start < end:
     part_end = min(start + MAX_WEATHER_SPAN, end)
     outcome = platform.weather.lookup(latitude, longitude, start, part_end, max_wait_seconds=5)
@@ -904,12 +907,14 @@ while start < end:
     start = part_end
 ```
 
-Start the parts on the hour, or the hour where two of them meet is in both.
+Start the parts on the hour, or the hour where two of them meet is in both. Split in UTC, as here: in a local
+timezone, `start + MAX_WEATHER_SPAN` is an hour more or less than 12 where the clocks change.
 
 ### What the values mean
 
-They mean the same whichever service answered. JASIL converts the units, and moves what fell to the hour it fell
-in, since both services date that by the hour's end.
+They mean the same whichever service answered, gusts aside. JASIL converts the units, and moves what fell to the hour
+it fell in, since both services date that by the hour's end. Visual Crossing does not document this: it was found by
+comparing its records with the hourly totals of five US weather stations.
 
 | Field | Meaning |
 |---|---|
@@ -927,24 +932,29 @@ no equivalent here. The services differ in what they can say:
 
 - Visual Crossing reports drizzle and freezing rain as `RAIN`, and gives no sky for a windy hour, whose
   `condition` is `None` unless something fell in it.
+- `wind_gust` is the strongest of the hour in Open-Meteo's forecast, for the last 90 days and the days ahead. In its
+  archive, and from Visual Crossing, it is the gust at the start of the hour.
 - `is_day` is a value of its own from Open-Meteo. From Visual Crossing it is read off the icon, which has a day
   and a night form only for a clear or partly cloudy sky and for showers, so it is often `None`.
 
 An hour that has not ended yet, or was in the future when asked, holds a **forecast**, and `lookup` returns it as a
-final answer. Wait until the span is over by an hour or more if you want what happened.
+final answer. Wait until the span is over by an hour or more if you want what happened. A forecast reaches 13 days
+ahead: a span that ends later is deferred to the day it comes within reach.
 
 ### When a lookup is worth repeating
 
-As for [geocoding](#lookups-that-say-when-to-retry), with three additions:
+As for [geocoding](#lookups-that-say-when-to-retry), with four additions:
 
 | What happened | `lookup` returns |
 |---|---|
 | 401, 402 or 403, or 400 from Open-Meteo when a key is set | `retry_at` an hour ahead, logged. The service refused the key or the plan, which says nothing about the weather, so a backfill with an expired key does not mark everything as having none. Other lookups are not held back. |
 | The daily limit is reached | `retry_at` at the next UTC midnight; nothing is sent |
 | The span starts before the service's records do | final: no hours; nothing is sent |
+| The span ends more than 13 days ahead | `retry_at` at 00:00 UTC on the day the forecast reaches all of it; nothing is sent |
 
 Watch the log for `HTTP 401`, or `HTTP 400` from Open-Meteo, which is its answer to a key it does not know: every
-lookup keeps trying once an hour until someone fixes the key.
+lookup asks again once an hour until someone fixes the key. A job that defers each time fails once it has used up
+[`jobs.max_deferrals`](configuration.md#jobsettings), after about four days by default.
 
 ### A limit on the day's requests
 
@@ -956,7 +966,7 @@ sent, since the limit could not be kept.
 
 It counts requests, not what the service bills:
 
-- **Visual Crossing** counts each hour as a record. A lookup returns the hours of its span and one more, up to 14
+- **Visual Crossing** counts each past hour as a record. A lookup returns the hours of its span and one more, up to 14
   records, so the 1,000 records a day of its free plan are about 70 lookups of the longest span, or over 300 of one
   hour.
 - **Open-Meteo** counts one lookup as one call.
@@ -968,7 +978,7 @@ It counts requests, not what the service bills:
 | Key | None needed for the free service. A key selects the customer hosts, where weather older than 90 days needs the Professional plan or higher. | Optional. Without one there is no published allowance. |
 | Reaches back to | 1940 | 1970 |
 | Free use | Non-commercial only: 600 calls a minute, 5,000 an hour, 10,000 a day | 1,000 records a day |
-| You must show | "Weather data by Open-Meteo.com", linked, beside the data (CC BY 4.0) | "Weather data provided by Visual Crossing Weather", linked where possible, for free use |
+| You must show | "Weather data by Open-Meteo.com", linked, beside the data (CC BY 4.0) | "Weather data provided by Visual Crossing Weather", linked where possible, on every plan but Corporate and Enterprise |
 
 Showing the credit is the host's job, and `source` says which one. The terms are the services' own and may change;
 read them before you turn weather on.
