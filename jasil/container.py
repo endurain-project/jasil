@@ -104,6 +104,7 @@ _WEATHER_SCHEMES = {
     "open-meteo": ("open-meteo", True),
     "open-meteo+http": ("open-meteo", False),
     "visual-crossing": ("visual-crossing", True),
+    "openweather": ("openweather", True),
 }
 
 #: The types the fields of each optional service's settings may hold.

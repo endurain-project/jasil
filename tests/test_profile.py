@@ -273,6 +273,7 @@ class TestCapabilityReport:
         ("uri", "backend"),
         [
             ("visual-crossing://", "visual-crossing"),
+            ("openweather://", "openweather"),
             ("open-meteo+http://secret-host:8080/secret-path", "open-meteo+http"),
             ("secret-host", "invalid"),
         ],

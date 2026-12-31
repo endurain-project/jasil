@@ -1,11 +1,11 @@
-"""HTTP ``WeatherProvider`` backend for Open-Meteo and Visual Crossing.
+"""HTTP ``WeatherProvider`` backend for Open-Meteo, Visual Crossing and OpenWeather.
 
 The services differ in their URL and the shape of their answer, which :data:`_SERVICES` holds for each. Each
 answer is read into one :class:`_Record` an hour, and :func:`_hours` turns those into :class:`HourlyWeather`
 the same way whichever service answered. The request itself, and what keeps it safe, is
 :mod:`jasil.backends._upstream_http`'s.
 
-Both services take their key in the query string and both URLs carry the coordinates, so no URL is ever logged.
+Every service takes its key in the query string and every URL carries the coordinates, so no URL is ever logged.
 """
 
 import logging
@@ -29,16 +29,11 @@ from jasil.providers import (
 logger = logging.getLogger(__name__)
 
 _HOUR = 3600
-_DAY = 24 * _HOUR
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 # How far back Open-Meteo's forecast API is asked; its archive has the rest. It serves 92 days, and the margin keeps
 # a span near the edge off a refusal.
 _RECENT = timedelta(days=90)
-
-# How many days after today, in UTC, a forecast is asked for. Visual Crossing has hours for 14, and Open-Meteo for
-# most of 15 and refuses a later one; the margin keeps an hour a service will have later off an empty final answer.
-_FORECAST_DAYS = 13
 
 # How long to leave a request the service refused for its key or plan. That says nothing about the weather, so it is
 # not a final answer, but only the operator can change it.
@@ -253,6 +248,77 @@ def _visual_crossing_records(payload: Any, archived: bool) -> dict[int, _Record]
     return records
 
 
+_OPENWEATHER_CONDITIONS = {
+    code: condition
+    for condition, codes in {
+        WeatherCondition.CLEAR: (800, 801),
+        WeatherCondition.PARTLY_CLOUDY: (802, 803),
+        WeatherCondition.CLOUDY: (804,),
+        WeatherCondition.FOG: (741,),
+        WeatherCondition.DRIZZLE: (300, 301, 302, 310, 311, 312, 313, 314, 321),
+        WeatherCondition.RAIN: (500, 501, 502, 503, 504, 520, 521, 522, 531),
+        WeatherCondition.FREEZING_RAIN: (511,),
+        # Sleet, and rain with snow (611 to 616), are in the service's own snow group.
+        WeatherCondition.SNOW: (600, 601, 602, 611, 612, 613, 615, 616, 620, 621, 622),
+        WeatherCondition.THUNDERSTORM: (200, 201, 202, 210, 211, 212, 221, 230, 231, 232),
+    }.items()
+    for code in codes
+}
+
+#: The codes from here on are of dry weather: what is in the air, and the clouds.
+_OPENWEATHER_DRY = 700
+
+
+def _openweather_url(query: "_Query") -> str:
+    # It answers with 20 records from ``start`` on, more than the longest span needs. The answer links to the rest
+    # over cleartext with the key in the link, so those are never read.
+    params = {
+        "lat": query.latitude,
+        "lon": query.longitude,
+        "start": str(query.first),
+        "units": "metric",
+    }
+    if query.api_key is not None:
+        params["appid"] = query.api_key
+    return f"{query.endpoint}?{urlencode(params)}"
+
+
+def _openweather_fallen(record: Mapping[str, Any], code: int | None) -> float | None:
+    """Return the rain and snow of a record together, zero for a dry one, which has neither field."""
+    fallen = [record[name] for name in ("rain", "snow") if name in record]
+    if not fallen:
+        return 0.0 if code is not None and code >= _OPENWEATHER_DRY else None
+    amounts = [_number(kind.get("1h"), _PRECIPITATION) if isinstance(kind, dict) else None for kind in fallen]
+    return sum(amount for amount in amounts if amount is not None) if None not in amounts else None
+
+
+def _openweather_records(payload: Any, archived: bool) -> dict[int, _Record]:
+    records = {}
+    for hour in payload["data"]:
+        if not isinstance(hour, dict) or type(hour.get("dt")) is not int:
+            continue
+        kinds = hour.get("weather")
+        # The first is the main one.
+        kind = kinds[0] if isinstance(kinds, list) and kinds and isinstance(kinds[0], dict) else {}
+        code = kind["id"] if type(kind.get("id")) is int else None
+        icon = kind.get("icon")
+        records[hour["dt"]] = _Record(
+            temperature=_number(hour.get("temp"), _TEMPERATURE),
+            apparent_temperature=_number(hour.get("feels_like"), _APPARENT_TEMPERATURE),
+            humidity=_number(hour.get("humidity"), _HUMIDITY),
+            wind_speed=_number(hour.get("wind_speed"), _WIND),
+            wind_gust=_number(hour.get("wind_gust"), _WIND),
+            wind_direction=_number(hour.get("wind_deg"), _DIRECTION),
+            # Not documented: compared with the hourly totals of seven US stations, a record's rain and snow are
+            # those of the hour before it.
+            past_precipitation=_openweather_fallen(hour, code),
+            condition=_OPENWEATHER_CONDITIONS.get(code) if code is not None else None,
+            # Two digits and a letter, such as ``10n``.
+            is_day={"d": True, "n": False}.get(icon[2:]) if isinstance(icon, str) else None,
+        )
+    return records
+
+
 @dataclass(frozen=True, repr=False)
 class _Query:
     """One request to build. It has no ``repr`` of its own, since it holds the key, the place and the time.
@@ -284,19 +350,31 @@ class _Service:
         url: Builds the request URL. It must cover one hour more than asked, which holds what fell in the last.
         records: Reads the decoded answer into records keyed by their time in seconds since the epoch. The second
             argument says whether the archive answered.
-        earliest: When its records begin. It refuses anything earlier.
+        earliest: When its records begin. It refuses anything earlier, or makes it up.
+        reach: How far ahead it is asked for a record. A little less than it has, because one it has not yet would
+            read as an hour without weather, for good.
         unknown_key_status: What it answers to a key it does not know.
     """
 
     url: Callable[[_Query], str]
     records: Callable[[Any, bool], dict[int, _Record]]
     earliest: datetime
+    reach: timedelta
     unknown_key_status: int
 
 
 _SERVICES = {
-    "open-meteo": _Service(_open_meteo_url, _open_meteo_records, datetime(1940, 1, 1, tzinfo=UTC), 400),
-    "visual-crossing": _Service(_visual_crossing_url, _visual_crossing_records, _EPOCH, 401),
+    # It has all of the next 14 days and part of the one after, and refuses a later one.
+    "open-meteo": _Service(
+        _open_meteo_url, _open_meteo_records, datetime(1940, 1, 1, tzinfo=UTC), timedelta(days=13), 400
+    ),
+    # It has the hours of the next 14 days, and only a summary of a later one.
+    "visual-crossing": _Service(_visual_crossing_url, _visual_crossing_records, _EPOCH, timedelta(days=13), 401),
+    # It has 47 hours after the current one, and answers with no record for a later one. Before 1979 it answers with
+    # records of zeros.
+    "openweather": _Service(
+        _openweather_url, _openweather_records, datetime(1979, 1, 1, tzinfo=UTC), timedelta(hours=46), 401
+    ),
 }
 
 
@@ -379,7 +457,7 @@ class HttpWeather(UpstreamBackend):
     """``WeatherProvider`` backed by an hourly weather HTTP service.
 
     Args:
-        service: The service asked — ``"open-meteo"`` or ``"visual-crossing"``.
+        service: The service asked — ``"open-meteo"``, ``"visual-crossing"`` or ``"openweather"``.
         endpoints: Where it answers, validated by the composition root through :func:`resolve_endpoints`.
         state: Holds the rate gate, the upstream's back-off and the day's count of requests.
         clock: Sets ``retry_at``, waits out a turn within the wait bound, and says which UTC day it is.
@@ -434,7 +512,7 @@ class HttpWeather(UpstreamBackend):
         request refused for its key or plan (401, 402, 403, or 400 where the service answers that to a key it does
         not know) is asked again after :data:`_REFUSED_KEY_RETRY_SECONDS`, and one past the daily limit at the next
         UTC midnight. A span from before the service's records begin is a final nothing, and one that ends past the
-        forecast is asked again on the day the forecast reaches it; neither is sent.
+        forecast is asked again once the forecast reaches it; neither is sent.
 
         Args:
             latitude: WGS-84 latitude in decimal degrees.
@@ -462,8 +540,8 @@ class HttpWeather(UpstreamBackend):
         # The end is exclusive, so the last hour is the one before it, but never before the first.
         last = max(first, int(-(-end.timestamp() // _HOUR) - 1) * _HOUR)
         now = self._clock.now()
-        # The request covers one hour more than the span, so that is what the forecast must reach.
-        opens = _instant(((last + _HOUR) // _DAY - _FORECAST_DAYS) * _DAY)
+        # What fell in the last hour is in the record after it, so that is the one the forecast must reach.
+        opens = _instant(last + _HOUR - int(self._adapter.reach.total_seconds()))
         if opens > now:
             return WeatherOutcome(retry_at=opens)
         archived = start < now - _RECENT
@@ -543,7 +621,11 @@ class HttpWeather(UpstreamBackend):
 #: a host of its own.
 _HOSTED_OPEN_METEO = frozenset({"", "api.open-meteo.com", "customer-api.open-meteo.com"})
 
-_VISUAL_CROSSING_HOST = "weather.visualcrossing.com"
+#: The services with one host, and the one endpoint each answers at.
+_FIXED_ENDPOINTS = {
+    "visual-crossing": ("weather.visualcrossing.com", "/VisualCrossingWebServices/rest/services/timeline"),
+    "openweather": ("api.openweathermap.org", "/data/4.0/onecall/timeline/1h"),
+}
 
 
 def resolve_endpoints(
@@ -558,10 +640,11 @@ def resolve_endpoints(
     """Return where a service answers, validating a host the operator configured.
 
     Args:
-        service: ``"open-meteo"`` or ``"visual-crossing"``.
+        service: ``"open-meteo"``, ``"visual-crossing"`` or ``"openweather"``.
         host: The configured bare ``host[:port]`` authority, or ``""`` for the service's own.
         use_https: Whether to address the host over HTTPS.
-        has_key: Whether an API key is configured, which hosted Open-Meteo serves from other hosts.
+        has_key: Whether an API key is configured, which hosted Open-Meteo serves from other hosts and OpenWeather
+            does not answer without.
         path_prefix: What comes before the API's path: empty, or a path that starts with a slash and does not end
             with one. Not validated here.
         allowed_hosts: Hostnames and CIDRs exempt from the SSRF address denylist, so a self-hosted instance on a
@@ -572,13 +655,18 @@ def resolve_endpoints(
     """
     # The port HTTPS uses anyway does not make it another host.
     name = host.lower().removesuffix(":443") if use_https else host.lower()
-    if service == "visual-crossing":
-        if name not in ("", _VISUAL_CROSSING_HOST) or path_prefix:
+    if service in _FIXED_ENDPOINTS:
+        fixed_host, path = _FIXED_ENDPOINTS[service]
+        if name not in ("", fixed_host) or path_prefix:
             reason = "takes no other host or path"
-            logger.warning("weather.uri: visual-crossing:// %s; weather is disabled", reason)
+            logger.warning("weather.uri: %s:// %s; weather is disabled", service, reason)
             return None, reason
-        url = f"https://{_VISUAL_CROSSING_HOST}/VisualCrossingWebServices/rest/services/timeline"
-        return WeatherEndpoints(_VISUAL_CROSSING_HOST, url, url), None
+        if service == "openweather" and not has_key:
+            reason = "needs a key"
+            logger.warning("weather.uri: %s:// %s, in weather.api_key; weather is disabled", service, reason)
+            return None, reason
+        url = f"https://{fixed_host}{path}"
+        return WeatherEndpoints(fixed_host, url, url), None
     if name in _HOSTED_OPEN_METEO:
         if path_prefix or not use_https:
             reason = "is reached over HTTPS and without a path unless it names a host of your own"

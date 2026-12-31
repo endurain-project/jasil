@@ -1224,7 +1224,7 @@ class WeatherCondition(StrEnum):
 
     The set may grow in a minor release, so treat a value you do not know as you treat ``None``. ``CLEAR`` includes a
     mainly clear sky. A service that draws no distinction reports the broader one: Visual Crossing has no
-    ``DRIZZLE`` or ``FREEZING_RAIN`` and reports both as ``RAIN``.
+    ``DRIZZLE`` or ``FREEZING_RAIN`` and reports both as ``RAIN``, and OpenWeather's sleet is ``SNOW``.
     """
 
     CLEAR = "clear"
@@ -1279,8 +1279,8 @@ class WeatherOutcome:
 
     Attributes:
         hours: The hours the service had weather for, in order.
-        source: The service that answered (``"open-meteo"``, ``"visual-crossing"``), so that a host credits the
-            right one after its settings change. ``None`` when none gave an answer that could be read.
+        source: The service that answered (``"open-meteo"``, ``"visual-crossing"``, ``"openweather"``), so that a
+            host credits the right one after its settings change. ``None`` when none gave an answer that could be read.
         retry_at: When to ask again, set (and ``hours`` is empty) when the lookup got no final answer: no request
             slot was free in time, the daily limit was reached, the span ends later than a forecast reaches, the
             service throttled, failed or refused the key, or the request did not get through. ``None`` means the

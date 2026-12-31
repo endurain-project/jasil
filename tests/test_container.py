@@ -551,6 +551,7 @@ class TestWeatherResolution:
             "visual-crossing:///x",
             "visual-crossing+http://",
             "openweather://",
+            "openweather+http://",
         ],
     )
     def test_a_uri_that_cannot_be_used_disables_it_and_says_so(self, uri, caplog):
@@ -601,6 +602,13 @@ class TestWeatherResolution:
         provider = _weather("open-meteo://", rate_limit=rate_limit, daily_limit=0)
 
         assert (provider._min_interval, provider._daily_limit) == (0.0, 0)
+
+    def test_openweather_takes_a_key_and_no_other_host(self):
+        provider = _weather("openweather://", api_key=self.SECRET)
+
+        assert isinstance(provider, HttpWeather)
+        assert provider._endpoints.recent == "https://api.openweathermap.org/data/4.0/onecall/timeline/1h"
+        assert isinstance(_weather("openweather://93.184.216.34", api_key=self.SECRET), NullWeather)
 
     def test_a_key_selects_the_hosts_for_customers(self):
         endpoints = _weather("open-meteo://", api_key=self.SECRET)._endpoints

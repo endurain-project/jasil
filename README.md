@@ -55,7 +55,7 @@ pip install "jasil[all]"             # every optional backend
 | `jobs` | Durable-job scheduling |
 | `fastapi` | `Depends` helpers exposing the providers to routes |
 | `geocoding` | HTTP reverse geocoding |
-| `weather` | Hourly weather from Open-Meteo or Visual Crossing |
+| `weather` | Hourly weather from Open-Meteo, Visual Crossing or OpenWeather |
 | `migrations` | Packaged Alembic revisions |
 | `audit` | Ed25519 signing of audit checkpoints |
 | `all` | Every optional backend above |

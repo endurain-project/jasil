@@ -865,7 +865,7 @@ The hourly weather at a point, past or forecast.
 | Backend | Notes |
 |---|---|
 | `NullWeather` | Knows nothing. Selected when weather is unconfigured or misconfigured. |
-| `HttpWeather` | Open-Meteo, hosted or your own, or Visual Crossing, chosen by the [`weather.uri`](configuration.md#weathersettings) scheme. Requires the `weather` extra. |
+| `HttpWeather` | Open-Meteo, hosted or your own, Visual Crossing or OpenWeather, chosen by the [`weather.uri`](configuration.md#weathersettings) scheme. Requires the `weather` extra. |
 
 ```python
 from jasil.jobs import DeferJob
@@ -880,8 +880,8 @@ save_weather(outcome.hours, credit=outcome.source)  # no hours: nothing availabl
 
 - `hours`: an `HourlyWeather` for every hour that overlaps the span, in order. `end` is exclusive, so 10:40 to
   11:20 is two hours and 10:00 to 11:00 is one. An hour the service has nothing for is left out.
-- `source`: `"open-meteo"` or `"visual-crossing"`, the service that answered. Store it beside the weather: it says
-  whom to credit, also after the settings change.
+- `source`: `"open-meteo"`, `"visual-crossing"` or `"openweather"`, the service that answered. Store it beside the
+  weather: it says whom to credit, also after the settings change.
 - `retry_at`: no final answer yet; ask again at this timezone-aware UTC instant. `hours` is then empty.
 
 `max_wait_seconds` and `reservation_key` work as they do for [geocoding](#booking-a-turn-instead-of-sleeping). A
@@ -913,8 +913,8 @@ timezone, `start + MAX_WEATHER_SPAN` is an hour more or less than 12 where the c
 ### What the values mean
 
 They mean the same whichever service answered, gusts aside. JASIL converts the units, and moves what fell to the hour
-it fell in, since both services date that by the hour's end. Visual Crossing does not document this: it was found by
-comparing its records with the hourly totals of five US weather stations.
+it fell in, since every service dates that by the hour's end. Visual Crossing and OpenWeather do not document this: it
+was found by comparing their past records with the hourly totals of US weather stations.
 
 | Field | Meaning |
 |---|---|
@@ -933,13 +933,16 @@ no equivalent here. The services differ in what they can say:
 - Visual Crossing reports drizzle and freezing rain as `RAIN`, and gives no sky for a windy hour, whose
   `condition` is `None` unless something fell in it.
 - `wind_gust` is the strongest of the hour in Open-Meteo's forecast, for the last 90 days and the days ahead. In its
-  archive, and from Visual Crossing, it is the gust at the start of the hour.
+  archive, and from the other services, it is the gust at the start of the hour. OpenWeather often has none.
+- OpenWeather reports sleet as `SNOW`, and mist, haze, smoke and dust as `None`. It sometimes reports light rain with
+  no amount, which leaves `precipitation` as `None` beside a `condition` of `RAIN`.
 - `is_day` is a value of its own from Open-Meteo. From Visual Crossing it is read off the icon, which has a day
-  and a night form only for a clear or partly cloudy sky and for showers, so it is often `None`.
+  and a night form only for a clear or partly cloudy sky and for showers, so it is often `None`. OpenWeather's
+  icons always have one.
 
 An hour that has not ended yet, or was in the future when asked, holds a **forecast**, and `lookup` returns it as a
 final answer. Wait until the span is over by an hour or more if you want what happened. A forecast reaches 13 days
-ahead: a span that ends later is deferred to the day it comes within reach.
+ahead, and OpenWeather's 46 hours: a span that ends later is deferred until it comes within reach.
 
 ### When a lookup is worth repeating
 
@@ -950,7 +953,7 @@ As for [geocoding](#lookups-that-say-when-to-retry), with four additions:
 | 401, 402 or 403, or 400 from Open-Meteo when a key is set | `retry_at` an hour ahead, logged. The service refused the key or the plan, which says nothing about the weather, so a backfill with an expired key does not mark everything as having none. Other lookups are not held back. |
 | The daily limit is reached | `retry_at` at the next UTC midnight; nothing is sent |
 | The span starts before the service's records do | final: no hours; nothing is sent |
-| The span ends more than 13 days ahead | `retry_at` at 00:00 UTC on the day the forecast reaches all of it; nothing is sent |
+| The span ends later than the forecast reaches | `retry_at` when the forecast reaches all of it; nothing is sent |
 
 Watch the log for `HTTP 401`, or `HTTP 400` from Open-Meteo, which is its answer to a key it does not know: every
 lookup asks again once an hour until someone fixes the key. A job that defers each time fails once it has used up
@@ -970,15 +973,18 @@ It counts requests, not what the service bills:
   records, so the 1,000 records a day of its free plan are about 70 lookups of the longest span, or over 300 of one
   hour.
 - **Open-Meteo** counts one lookup as one call.
+- **OpenWeather** counts one lookup as one call. The first 1,000 a day are free and the rest are billed, up to a daily
+  limit you set in your account, which is 2,000 until you change it. Lower that too: it also counts what else uses
+  the account.
 
 ### The services
 
-| | Open-Meteo | Visual Crossing |
-|---|---|---|
-| Key | None needed for the free service. A key selects the customer hosts, where weather older than 90 days needs the Professional plan or higher. | Optional. Without one there is no published allowance. |
-| Reaches back to | 1940 | 1970 |
-| Free use | Non-commercial only: 600 calls a minute, 5,000 an hour, 10,000 a day | 1,000 records a day |
-| You must show | "Weather data by Open-Meteo.com", linked, beside the data (CC BY 4.0) | "Weather data provided by Visual Crossing Weather", linked where possible, on every plan but Corporate and Enterprise |
+| | Open-Meteo | Visual Crossing | OpenWeather |
+|---|---|---|---|
+| Key | None needed for the free service. A key selects the customer hosts, where weather older than 90 days needs the Professional plan or higher. | Optional. Without one there is no published allowance. | Required, with the separate One Call API subscription, which asks for payment details. The free plan of the other APIs is not enough. |
+| Reaches back to | 1940 | 1970 | 1979 |
+| Free use | Non-commercial only: 600 calls a minute, 5,000 an hour, 10,000 a day | 1,000 records a day | 1,000 calls a day |
+| You must show | "Weather data by Open-Meteo.com", linked, beside the data (CC BY 4.0) | "Weather data provided by Visual Crossing Weather", linked where possible, on every plan but Corporate and Enterprise | "Weather data provided by OpenWeather", linked, with its logo |
 
 Showing the credit is the host's job, and `source` says which one. The terms are the services' own and may change;
 read them before you turn weather on.
