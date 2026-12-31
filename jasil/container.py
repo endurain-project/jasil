@@ -23,9 +23,11 @@ production mystery.
 """
 
 import logging
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from types import UnionType
 from urllib.parse import SplitResult, urlsplit
 
 import jasil._core.network as network
@@ -34,7 +36,7 @@ import jasil._core.state_keys as state_keys
 import jasil.capabilities as capabilities
 from jasil._core.mail_problems import SMTP_PORTS, MailProblemCode, mail_problems
 from jasil._reloading import ReloadingGeocoding, ReloadingMail, ReloadingWeather, TransientBuildError
-from jasil.backends._upstream_http import header_rejection_reason, secret_rejection_reason
+from jasil.backends._upstream_http import secret_rejection_reason, user_agent_rejection_reason
 from jasil.backends.clock_system import SystemClock
 from jasil.backends.events_inprocess import InProcessEventBus
 from jasil.backends.events_none import NullEventBus
@@ -76,6 +78,7 @@ from jasil.providers import (
     WeatherProvider,
 )
 from jasil.settings import (
+    GeocodingCredential,
     GeocodingSettings,
     JasilSettings,
     MailSettings,
@@ -101,6 +104,22 @@ _WEATHER_SCHEMES = {
     "open-meteo": ("open-meteo", True),
     "open-meteo+http": ("open-meteo", False),
     "visual-crossing": ("visual-crossing", True),
+}
+
+#: The types the fields of each optional service's settings may hold.
+_GEOCODING_TYPES: dict[str, type | UnionType] = {
+    "uri": str,
+    "rate_limit": int | float,
+    "credential": GeocodingCredential | None,
+    "user_agent": str,
+}
+_CREDENTIAL_TYPES: dict[str, type | UnionType] = {"placement": str, "name": str, "value": str}
+_WEATHER_TYPES: dict[str, type | UnionType] = {
+    "uri": str,
+    "api_key": str | None,
+    "rate_limit": int | float,
+    "daily_limit": int,
+    "user_agent": str,
 }
 
 #: The path either URI may carry: segments of unreserved characters, none of them ``.`` or ``..``.
@@ -536,6 +555,35 @@ def _parse_service_uri(
     return parts._replace(path=path_prefix)
 
 
+def _has_types(section: object, types: dict[str, type | UnionType], *, setting: str, feature: str) -> bool:
+    """Whether each field holds a type it may, or log the first that does not and return False.
+
+    Annotations are not enforced, and a host may fill its settings from an environment or a table, where a number
+    arrives as text. The value is never echoed.
+    """
+    for name, expected in types.items():
+        if not isinstance(value := getattr(section, name), expected):
+            logger.warning("%s.%s cannot be a %s; %s is disabled", setting, name, type(value).__name__, feature)
+            return False
+    return True
+
+
+def _request_interval(rate_limit: float, *, setting: str, feature: str) -> float | None:
+    """Return the seconds a rate limit leaves between two requests, or log why it cannot be kept and return None."""
+    if math.isnan(rate_limit):
+        logger.warning("%s is not a number; %s is disabled", setting, feature)
+        return None
+    interval = 1.0 / rate_limit if rate_limit > 0 else 0.0
+    if interval > state_keys.MAX_SLOT_INTERVAL_SECONDS:
+        logger.warning(
+            "%s allows fewer than one request a day; %s is disabled. Set it to <= 0 to disable throttling.",
+            setting,
+            feature,
+        )
+        return None
+    return interval
+
+
 def _build_geocoding(
     settings: JasilSettings, state: StateProvider, clock: ClockProvider, *, retry_unresolved: bool = False
 ) -> GeocodingProvider:
@@ -564,17 +612,17 @@ def _build_geocoding(
         geocoding is unconfigured or misconfigured.
     """
     geo = settings.geocoding
-    min_interval = 1.0 / geo.rate_limit if geo.rate_limit > 0 else 0.0
-
     if not geo.uri:
         # Unset means "not wanted", not "misconfigured" — so this stays quiet.
         logger.debug("Reverse geocoding is not configured; using the no-op backend")
         return NullGeocoding()
-    if min_interval > state_keys.MAX_SLOT_INTERVAL_SECONDS:
-        logger.warning(
-            "geocoding.rate_limit allows fewer than one request a day; reverse geocoding is disabled. "
-            "Set it to <= 0 to disable throttling."
-        )
+    if not _has_types(geo, _GEOCODING_TYPES, setting="geocoding", feature="reverse geocoding"):
+        return NullGeocoding()
+    min_interval = _request_interval(geo.rate_limit, setting="geocoding.rate_limit", feature="reverse geocoding")
+    if min_interval is None:
+        return NullGeocoding()
+    if (rejection := user_agent_rejection_reason(geo.user_agent)) is not None:
+        logger.warning("geocoding.user_agent %s; reverse geocoding is disabled", rejection)
         return NullGeocoding()
 
     parts = _parse_service_uri(
@@ -588,6 +636,10 @@ def _build_geocoding(
 
     service, use_https = _GEOCODING_SCHEMES[parts.scheme]
     if geo.credential is not None:
+        if not _has_types(
+            geo.credential, _CREDENTIAL_TYPES, setting="geocoding.credential", feature="reverse geocoding"
+        ):
+            return NullGeocoding()
         rejection = credential_rejection_reason(geo.credential, use_https=use_https)
         if rejection is not None:
             logger.warning("geocoding.credential %s; reverse geocoding is disabled", rejection)
@@ -637,17 +689,14 @@ def _build_weather(
         The configured :class:`HttpWeather`, or :class:`NullWeather` when weather is unconfigured or misconfigured.
     """
     weather = settings.weather
-    min_interval = 1.0 / weather.rate_limit if weather.rate_limit > 0 else 0.0
-
     if not weather.uri:
         # Unset means "not wanted", not "misconfigured" — so this stays quiet.
         logger.debug("Weather is not configured; using the no-op backend")
         return NullWeather()
-    if min_interval > state_keys.MAX_SLOT_INTERVAL_SECONDS:
-        logger.warning(
-            "weather.rate_limit allows fewer than one request a day; weather is disabled. "
-            "Set it to <= 0 to disable throttling."
-        )
+    if not _has_types(weather, _WEATHER_TYPES, setting="weather", feature="weather"):
+        return NullWeather()
+    min_interval = _request_interval(weather.rate_limit, setting="weather.rate_limit", feature="weather")
+    if min_interval is None:
         return NullWeather()
     if weather.daily_limit < 0:
         logger.warning("weather.daily_limit is negative; weather is disabled. Set it to 0 for no limit.")
@@ -662,8 +711,7 @@ def _build_weather(
         if rejection is not None:
             logger.warning("weather.api_key %s; weather is disabled", rejection)
             return NullWeather()
-    # A request with one that cannot be sent fails before it leaves, which would read as no weather, for good.
-    if (rejection := header_rejection_reason(weather.user_agent)) is not None:
+    if (rejection := user_agent_rejection_reason(weather.user_agent)) is not None:
         logger.warning("weather.user_agent %s; weather is disabled", rejection)
         return NullWeather()
 

@@ -156,7 +156,7 @@ wiring and tests:
   `MAX_AUDIT_*`, `MAX_JOB_BATCH_SIZE`, `MAX_PARTITION_DAYS_AHEAD` and
   `MAX_RETENTION_DAYS` in `jasil.settings`, `MAX_DASHBOARD_*` and `check_limit` in
   `jasil.admin`, `MAX_KEY_LENGTH` and `MAX_SPAN` in `jasil.providers`, and
-  `SMTP_PORTS`, `credential_rejection_reason`, `header_rejection_reason`,
+  `SMTP_PORTS`, `credential_rejection_reason`, `user_agent_rejection_reason`,
   `secret_rejection_reason`, `resolve_reverse_endpoint` and `resolve_endpoints` in
   `jasil.container`.
   Their values are described in the configuration page; the names are not covered.

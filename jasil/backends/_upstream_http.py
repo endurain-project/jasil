@@ -252,7 +252,7 @@ class UpstreamBackend:
 
         A 2xx answer is final, as is a request the upstream refused (another 4xx) or an answer that cannot be
         read. A 429 or 503 retries at the upstream's ``Retry-After``, clamped to :data:`_MAX_RETRY_AFTER_SECONDS`;
-        another 5xx, a timeout or a dropped connection after :data:`_RETRY_BACKOFF_SECONDS`.
+        another 5xx, a 408, a timeout or a dropped connection after :data:`_RETRY_BACKOFF_SECONDS`.
 
         Args:
             url: The whole request URL. Never logged.
@@ -446,12 +446,12 @@ def _retry_after_seconds(value: str | None, now: datetime) -> float:
 
 
 def _is_transient(error: Exception) -> bool:
-    """Whether a failed request may succeed later: a 5xx, a timeout, or a connection that failed or dropped."""
+    """Whether a failed request may succeed later: a 5xx or 408, a timeout, or a connection that failed or dropped."""
     import requests  # already imported: only a request that was attempted fails this way
 
     status = getattr(getattr(error, "response", None), "status_code", None)
     if status is not None:
-        return status >= 500
+        return status >= 500 or status == 408
     return isinstance(
         error,
         (
@@ -470,10 +470,14 @@ def _watch(deadline: _Deadline, finished: threading.Event) -> None:
         deadline.expire()
 
 
-def header_rejection_reason(value: str) -> str | None:
-    """Return why a configured value cannot be sent as a header, or None when it can. It never carries the value."""
-    if not value or not value.isascii() or not value.isprintable() or value != value.strip():
-        return "value is empty, is not printable ASCII, or has space around it"
+def user_agent_rejection_reason(value: str) -> str | None:
+    """Return why a ``User-Agent`` cannot be sent, or None when it can. The reason never carries the value.
+
+    It refuses what ``requests`` and ``http.client`` do and no more: a request with one fails before it leaves, which
+    would read as a final answer of nothing.
+    """
+    if any(char in "\r\n" or char > "\xff" for char in value) or value != value.lstrip():
+        return "holds a line break or a character outside Latin-1, or starts with a space"
     return None
 
 
@@ -487,9 +491,11 @@ def secret_rejection_reason(value: str, *, use_https: bool) -> str | None:
     Returns:
         A short reason that never carries the value, or ``None``.
     """
-    if (reason := header_rejection_reason(value)) is not None:
-        return reason
-    return None if use_https else "would be sent in cleartext (+http)"
+    if not value or not value.isascii() or not value.isprintable() or value != value.strip():
+        return "value is empty, is not printable ASCII, or has space around it"
+    if not use_https:
+        return "would be sent in cleartext (+http)"
+    return None
 
 
 def host_rejection_reason(

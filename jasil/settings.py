@@ -364,7 +364,8 @@ class GeocodingSettings:
         credential: The :class:`GeocodingCredential` the upstream requires, or ``None``. One that cannot be used, or
             is combined with a cleartext ``+http`` scheme, disables geocoding, which is logged.
         user_agent: ``User-Agent`` sent upstream. Nominatim's usage policy
-            requires an identifying value, so hosts should set their own.
+            requires an identifying value, so hosts should set their own. One that cannot be sent disables
+            geocoding, which is logged.
     """
 
     uri: str | None = field(default=None, repr=False)
@@ -394,7 +395,7 @@ class WeatherSettings:
             lookup past it is deferred to the next UTC midnight. On ``memory://`` a restart starts the count
             again. ``0`` means no limit, and a negative value disables weather. It counts requests, not what a
             service bills: Visual Crossing counts each past hour returned.
-        user_agent: ``User-Agent`` sent upstream.
+        user_agent: ``User-Agent`` sent upstream. One that cannot be sent disables weather, which is logged.
     """
 
     uri: str | None = field(default=None, repr=False)

@@ -776,7 +776,7 @@ save_place(outcome.place)  # None: nothing to resolve here
 | Another 4xx (400, 401, 403, 404, ...) or a 3xx (redirects are refused) | final: both `None`, logged |
 | No request slot free within `max_wait_seconds` | `retry_at` = when the next slot frees, or the slot booked under `reservation_key`; nothing is sent |
 | 429 or 503 | `retry_at` from `Retry-After` (seconds or an HTTP-date), clamped to 1 hour; 60 seconds when absent or unreadable |
-| Another 5xx, a timeout, a refused or dropped connection, the 30-second deadline | `retry_at` 60 seconds ahead |
+| Another 5xx, a 408, a timeout, a refused or dropped connection, the 30-second deadline | `retry_at` 60 seconds ahead |
 | The state is unreachable | `retry_at` 60 seconds ahead; nothing is sent |
 
 `lookup` never raises for an upstream or state failure. A `max_wait_seconds` that

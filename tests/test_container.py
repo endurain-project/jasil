@@ -7,6 +7,7 @@ faked at the client boundary so no server is needed.
 
 import dataclasses
 import logging
+import math
 import socket
 
 import fakeredis
@@ -584,14 +585,6 @@ class TestWeatherResolution:
 
         assert named in caplog.text
 
-    @pytest.mark.parametrize("user_agent", ["", "MyApp \u2013 1.0", "MyApp\n1.0", " MyApp"])
-    def test_a_user_agent_that_cannot_be_sent_disables_it(self, user_agent, caplog):
-        """Every request would fail before it left, each a final answer of nothing."""
-        with caplog.at_level("WARNING"):
-            assert isinstance(_weather("open-meteo://", user_agent=user_agent), NullWeather)
-
-        assert "weather.user_agent" in caplog.text
-
     def test_the_settings_reach_the_backend(self):
         provider = _weather("open-meteo://", api_key=self.SECRET, rate_limit=2.0, daily_limit=7, user_agent="MyApp/1.0")
 
@@ -648,6 +641,75 @@ class TestWeatherResolution:
         assert isinstance(platform.weather, HttpWeather)
         assert platform.weather._state is platform.state
         assert platform.weather._clock is platform.clock
+
+
+SECRET_VALUE = "S3CRETVALUE"
+CREDENTIAL = settings.GeocodingCredential(placement="header", name="X-Api-Key", value=SECRET_VALUE)
+#: Each capability with its settings, a URI that needs no DNS and what it falls back to.
+OPTIONAL_SERVICES = {
+    "geocoding": (settings.GeocodingSettings, "photon://93.184.216.34", NullGeocoding),
+    "weather": (settings.WeatherSettings, "open-meteo://", NullWeather),
+}
+
+
+class TestOptionalServicesNeverFailTheBuild:
+    """Geocoding and weather are enrichment: a setting neither can use disables it and is named in the log."""
+
+    def _build(self, capability, tmp_path, **changes):
+        section, uri, _ = OPTIONAL_SERVICES[capability]
+        platform = container.build_platform(
+            _settings(data_dir=str(tmp_path), **{capability: section(**{"uri": uri, **changes})})
+        )
+        return getattr(platform, capability)
+
+    @pytest.mark.parametrize(
+        ("capability", "changes"),
+        [
+            *(
+                (capability, changes)
+                for capability in OPTIONAL_SERVICES
+                for changes in (
+                    {"uri": 123},
+                    {"uri": SECRET_VALUE.encode()},
+                    {"rate_limit": None},
+                    {"rate_limit": SECRET_VALUE},
+                    {"rate_limit": math.nan},
+                    {"user_agent": None},
+                    {"user_agent": 5},
+                    {"user_agent": f"{SECRET_VALUE} \u2013 1.0"},
+                    {"user_agent": f"{SECRET_VALUE}\n1.0"},
+                    {"user_agent": f"{SECRET_VALUE}\r\n 1.0"},
+                    {"user_agent": f" {SECRET_VALUE}"},
+                )
+            ),
+            ("weather", {"api_key": 123}),
+            ("weather", {"api_key": SECRET_VALUE.encode()}),
+            ("weather", {"daily_limit": None}),
+            ("weather", {"daily_limit": SECRET_VALUE}),
+            ("weather", {"daily_limit": math.nan}),
+            ("geocoding", {"credential": SECRET_VALUE}),
+            ("geocoding", {"credential": dataclasses.replace(CREDENTIAL, placement=["header"])}),
+            ("geocoding", {"credential": dataclasses.replace(CREDENTIAL, name=5)}),
+            ("geocoding", {"credential": dataclasses.replace(CREDENTIAL, value=SECRET_VALUE.encode())}),
+        ],
+    )
+    def test_a_setting_that_cannot_be_used_disables_it(self, capability, changes, tmp_path, caplog):
+        with caplog.at_level("DEBUG"):
+            provider = self._build(capability, tmp_path, **changes)
+
+        assert isinstance(provider, OPTIONAL_SERVICES[capability][2])
+        [name] = changes
+        assert f"{capability}.{name}" in caplog.text
+        assert SECRET_VALUE not in caplog.text
+
+    @pytest.mark.parametrize("user_agent", ["", "Caf\u00e9/1.0", "MyApp ", "MyApp\t1.0"])
+    @pytest.mark.parametrize("capability", OPTIONAL_SERVICES)
+    def test_a_user_agent_that_can_be_sent_is_kept(self, capability, user_agent, tmp_path):
+        assert self._build(capability, tmp_path, user_agent=user_agent)._user_agent == user_agent
+
+    @pytest.mark.parametrize("capability", OPTIONAL_SERVICES)
+    def test_a_whole_number_is_a_rate(self, capability, tmp_path):
+        assert self._build(capability, tmp_path, rate_limit=2)._min_interval == 0.5
 
 
 class TestIsolationResolution:

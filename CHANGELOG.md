@@ -8,7 +8,7 @@ What counts as a breaking change — and what does not — is defined in [API st
 
 ## [Unreleased]
 
-This release adds hourly weather, from Open-Meteo or Visual Crossing. It is additive, and there is no migration to run.
+This release adds hourly weather, from Open-Meteo or Visual Crossing, and fixes three faults in reverse geocoding. Nothing existing is removed, and there is no migration to run.
 
 ### Added
 
@@ -18,6 +18,12 @@ This release adds hourly weather, from Open-Meteo or Visual Crossing. It is addi
 - **The `weather` extra**, with the same packages as `geocoding`. `all` already has them.
 
 Both services require you to credit them where you show their data, and each lookup gives them a place and a time: see the [integration checklist](docs/security/integration-checklist.md#outbound-egress) before turning weather on.
+
+### Fixed
+
+- **A `geocoding.user_agent` that cannot be sent disables geocoding and logs why.** With a line break, a character outside Latin-1 (such as an en dash) or a leading space, every lookup failed before it left and was a final answer of no place, while the startup log said geocoding was enabled. One that worked still does.
+- **A geocoding setting of the wrong type disables geocoding and logs which**, instead of failing `build_platform` with a `TypeError` or `AttributeError`: a `rate_limit` read from the environment as text, for example. That includes a `user_agent` of `None`, which used to send the HTTP library's own; leave the field out for JASIL's default. A `rate_limit` of NaN, which used to turn throttling off, disables geocoding too.
+- **A geocoding request the server answers with 408 (request timeout) is worth repeating**: `lookup` returns a `retry_at` 60 seconds ahead, as for any other timeout, where it used to be a final answer of no place.
 
 ## [0.33.0] - 2026-12-23
 

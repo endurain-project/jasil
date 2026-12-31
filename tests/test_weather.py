@@ -843,7 +843,18 @@ class TestFailures:
     @responses.activate
     @pytest.mark.parametrize(
         ("status", "seconds"),
-        [(400, None), (404, None), (302, None), (401, 3600), (402, 3600), (403, 3600), (500, 60), (429, 60), (503, 60)],
+        [
+            (400, None),
+            (404, None),
+            (302, None),
+            (401, 3600),
+            (402, 3600),
+            (403, 3600),
+            (408, 60),
+            (500, 60),
+            (429, 60),
+            (503, 60),
+        ],
     )
     def test_what_each_status_means(self, service, status, seconds):
         """A refused key says nothing about the weather, so it is asked again once someone may have fixed it."""

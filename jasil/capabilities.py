@@ -172,6 +172,8 @@ def _service_backend_of(uri: str | None) -> str:
     """Name the service a geocoding or weather URI selects, without ever echoing the value."""
     if not uri:
         return "disabled"
+    if not isinstance(uri, str):
+        return "invalid"
     scheme, separator, _ = uri.partition("://")
     return scheme.lower() if separator and scheme.replace("+", "").replace("-", "").isalnum() else "invalid"
 

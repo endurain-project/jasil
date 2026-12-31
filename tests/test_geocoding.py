@@ -1098,8 +1098,8 @@ class TestLookupOutcomes:
         assert "StateBackendUnavailableError" in warnings[0].getMessage()
 
     @responses.activate
-    @pytest.mark.parametrize("status", [500, 502, 504])
-    def test_a_server_error_says_when_to_retry_without_holding_back_the_others(self, backend, clock, status):
+    @pytest.mark.parametrize("status", [408, 500, 502, 504])
+    def test_a_server_error_or_timeout_says_when_to_retry_without_holding_back_the_others(self, backend, clock, status):
         responses.add(responses.GET, URL, status=status, json={})
         responses.add(responses.GET, URL, json=PORTUGAL)
 
