@@ -489,6 +489,15 @@ class TestRequestBehaviour:
         assert backend.reverse(38.7, -9.1) is None
         assert len(responses.calls) == 1
 
+    @responses.activate
+    def test_each_read_is_bounded_and_the_body_is_not_read_ahead_of_its_cap(self, backend):
+        responses.add(responses.GET, "https://geo.test/reverse", json={"address": {"country": "Portugal"}})
+
+        backend.reverse(38.7, -9.1)
+
+        sent = responses.calls[0].request.req_kwargs
+        assert (sent["timeout"], sent["stream"]) == (upstream_http._TIMEOUT_SECONDS, True)
+
 
 class TestEnvironmentProxies:
     """An egress proxy from the environment is honoured over TLS, which it cannot read; a cleartext ``+http``
@@ -735,16 +744,18 @@ class TestTheWatchdog:
         theirs.close()
 
     @CANNOT_INTERRUPT_A_READ
-    def test_an_upstream_that_never_answers_is_cut_off_at_the_deadline(self, monkeypatch, caplog):
+    @pytest.mark.parametrize("scheme", ["http", "https"])
+    def test_an_upstream_that_never_answers_is_cut_off_at_the_deadline(self, scheme, monkeypatch, caplog):
         """Headers come before the body loop, so a deadline checked between body reads never sees them."""
         ours, theirs = socket.socketpair()
         monkeypatch.setattr(upstream_http, "_DEADLINE_SECONDS", 0)
         # Without the watchdog the read would only end at this timeout, as a ReadTimeout.
         monkeypatch.setattr(upstream_http, "_TIMEOUT_SECONDS", 2)
+        ours.settimeout(2)  # as the real connect does, which is what bounds a TLS handshake
         monkeypatch.setattr("urllib3.util.connection.create_connection", lambda *args, **kwargs: ours)
         try:
             with caplog.at_level("ERROR"):
-                assert _geocoder("nominatim", "http://geo.test/reverse").reverse(38.7, -9.1) is None
+                assert _geocoder("nominatim", f"{scheme}://geo.test/reverse").reverse(38.7, -9.1) is None
         finally:
             ours.close()
             theirs.close()

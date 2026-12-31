@@ -629,9 +629,12 @@ class HttpWeather(UpstreamBackend):
         return now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
 
 
+#: Open-Meteo's forecast host for its paying customers.
+_CUSTOMER_OPEN_METEO = "customer-api.open-meteo.com"
+
 #: Open-Meteo's own forecast hosts. Named in the configuration they still mean the hosted service, whose archive has
 #: a host of its own.
-_HOSTED_OPEN_METEO = frozenset({"", "api.open-meteo.com", "customer-api.open-meteo.com"})
+_HOSTED_OPEN_METEO = frozenset({"", "api.open-meteo.com", _CUSTOMER_OPEN_METEO})
 
 #: The services with one host, and the one endpoint each answers at.
 _FIXED_ENDPOINTS = {
@@ -683,6 +686,10 @@ def resolve_endpoints(
         if path_prefix or not use_https:
             reason = "is reached over HTTPS and without a path unless it names a host of your own"
             logger.warning("weather.uri: open-meteo:// %s; weather is disabled", reason)
+            return None, reason
+        if name == _CUSTOMER_OPEN_METEO and not has_key:
+            reason = "needs a key for the host it names"
+            logger.warning("weather.uri: open-meteo:// %s, in weather.api_key; weather is disabled", reason)
             return None, reason
         prefix = "customer-" if has_key else ""
         return (

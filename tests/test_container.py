@@ -688,6 +688,7 @@ class TestOptionalServicesNeverFailTheBuild:
                     {"user_agent": 5},
                     {"user_agent": f"{SECRET_VALUE} \u2013 1.0"},
                     {"user_agent": f"{SECRET_VALUE}\n1.0"},
+                    {"user_agent": f"{SECRET_VALUE}\r1.0"},
                     {"user_agent": f"{SECRET_VALUE}\r\n 1.0"},
                     {"user_agent": f" {SECRET_VALUE}"},
                 )

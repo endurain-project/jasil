@@ -248,13 +248,13 @@ def host_rejection_reason(
     silently redirect the request elsewhere — ``"evil.example.com/x"`` becomes
     ``"https://evil.example.com/x/reverse"``, whose hostname check passes.
 
-    **This is a time-of-check guard, and callers use it once.** The geocoding
-    backend validates its host while the composition root assembles the platform,
-    then dials the resulting URL for the life of the process — so a name that
+    **This is a time-of-check guard, and callers use it once.** The geocoding and
+    weather hosts are validated while the composition root builds their backend,
+    which then dials the resulting URL for as long as it lives — so a name that
     resolves publicly at startup and privately afterwards is not caught. What is
     caught is the case that matters for an operator-supplied setting: a host that
-    was already internal when it was configured. Refusing redirects (which the
-    geocoding backend does) closes the other easy pivot. Full TOCTOU safety would
+    was already internal when it was configured. Refusing redirects (which both
+    backends do) closes the other easy pivot. Full TOCTOU safety would
     mean pinning the resolved public IP and dialing it with the original Host
     header on every request.
 

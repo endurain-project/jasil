@@ -71,9 +71,12 @@ through.
 - [ ] Leave weather unconfigured unless you need it, for the same reason. Each lookup
       gives a third party a place **and** a time, so round the coordinates first, and
       say so in your privacy notice.
-- [ ] Show the credit the weather service asks for wherever you show its data. Open-Meteo
-      and OpenWeather require one, and Visual Crossing does on most of its plans;
-      `WeatherOutcome.source` says whose data it is.
+- [ ] Show the credit the weather service asks for beside its data, wherever you show it.
+      Open-Meteo and OpenWeather require one, and Visual Crossing does on most of its plans;
+      `WeatherOutcome.source` says whose data it is, and
+      [The services](../providers-and-backends.md#the-services) what to show.
+- [ ] If others install your software, do not offer `visual-crossing://` without a key:
+      its terms forbid that without written approval.
 - [ ] Keep `weather.daily_limit` within what you are willing to pay for, on `redis://`
       state if more than one process asks.
 - [ ] If you allow-list for a self-hosted instance, prefer a **CIDR** over a

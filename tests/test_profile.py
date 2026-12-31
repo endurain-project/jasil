@@ -300,11 +300,15 @@ class TestCapabilityReport:
         assert rows["mail"] == rows["geocoding"] == rows["weather"] == ("runtime", "runtime source")
         assert "static.example.com" not in report.render()
 
-    def test_only_the_sourced_capability_reports_runtime(self):
-        report = build_capability_report(JasilSettings(), RuntimeSources(mail=MailSettings))
+    @pytest.mark.parametrize(
+        "sources",
+        [{"mail": MailSettings}, {"geocoding": GeocodingSettings}, {"weather": WeatherSettings}],
+        ids=["mail", "geocoding", "weather"],
+    )
+    def test_only_the_sourced_capability_reports_runtime(self, sources):
+        report = build_capability_report(JasilSettings(), RuntimeSources(**sources))
 
-        rows = {row.name: row.backend for row in report.rows}
-        assert (rows["mail"], rows["geocoding"]) == ("runtime", "disabled")
+        assert [row.name for row in report.rows if row.backend == "runtime"] == list(sources)
 
     def test_the_clock_row_is_always_present(self, report):
         """The clock is the one capability with no alternative backend."""

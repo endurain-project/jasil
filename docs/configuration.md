@@ -139,14 +139,14 @@ See [Servers that need a key or a path](providers-and-backends.md#servers-that-n
 | Field | Default | Meaning |
 |---|---|---|
 | `uri` | `None` | The service and, for Open-Meteo, optionally a host of your own; see the table below. Unset disables the capability; so does any value that cannot be used, which is logged. |
-| `api_key` | `None` | The service's key. Printable ASCII with no space around it; an empty string is refused, so pass `None` for no key. One that cannot be used, or is combined with `open-meteo+http://`, disables weather, logged. Not shown in `repr`. |
+| `api_key` | `None` | The service's key. Printable ASCII with no space around it; an empty string is refused, so pass `None` for no key. Visual Crossing works without one, but not for software that others install: see [The services](providers-and-backends.md#the-services). One that cannot be used, or is combined with `open-meteo+http://`, disables weather, logged. Not shown in `repr`. |
 | `rate_limit` | `1.0` | Maximum requests per second to the service, shared like [`geocoding.rate_limit`](#geocodingsettings). `<= 0` disables throttling; a rate below one request a day disables weather, logged. |
 | `daily_limit` | `1000` | Most requests per UTC day, shared in the same way. A lookup past it is deferred to the next UTC midnight. `0` means no limit; a negative value disables weather, logged. Visual Crossing bills by the hour returned, not by the request, so its free plan needs a lower one. OpenWeather bills for more than 1,000 a day. See [A limit on the day's requests](providers-and-backends.md#a-limit-on-the-days-requests). |
 | `user_agent` | `"jasil (Weather)"` | Sent with every request. Set your own. A line break, a character outside Latin-1 or a leading space cannot be sent, and disables weather, logged. |
 
 | `uri` | Service |
 |---|---|
-| `open-meteo://` | Open-Meteo's hosted service. With an `api_key` JASIL uses its customer hosts. Its other hosts, such as the archive's, cannot be named. |
+| `open-meteo://` | Open-Meteo's hosted service. With an `api_key` JASIL uses its customer hosts. Naming `customer-api.open-meteo.com` without a key disables weather, logged. Its other hosts, such as the archive's, cannot be named. |
 | `open-meteo://host[:port][/path]` | An Open-Meteo server of your own, over HTTPS. The path is what comes before `/v1`, under the same rules as in `geocoding.uri`. The host is SSRF-checked. |
 | `open-meteo+http://host[:port][/path]` | The same in cleartext, for a private network only: refused for a host that resolves to any public address, and a private host must also be listed in `network.ssrf_allowed_hosts`. |
 | `visual-crossing://` | Visual Crossing. Any other host is refused. |
@@ -303,7 +303,8 @@ which needs the topology.
 
 - A geocoding rebuild creates a new `HttpGeocoding` on the same rate gate in the
   platform's state, so an edit does not reset the rate budget.
-- A weather rebuild likewise keeps the service's rate and daily budgets.
+- A weather rebuild likewise keeps the service's rate and daily budgets, unless the edit changes the service or its
+  host. Adding a key to `open-meteo://`, or removing it, does: its customers have a host of their own.
 - A `memory://` mail source gets a fresh, empty outbox on every rebuild.
 - A rebuild happens under a lock, once per change, so concurrent senders wait for
   it. For `secure=False` that includes one DNS lookup.

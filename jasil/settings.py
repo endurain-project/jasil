@@ -385,9 +385,10 @@ class WeatherSettings:
             before ``/v1``, in ASCII letters, digits, ``-``, ``.``, ``_`` and ``~``. No userinfo, query or fragment.
             A host of your own passes SSRF validation (see :class:`NetworkSettings`). Unset disables the capability;
             so does any value that cannot be used, which is logged. Weather never fails the platform build.
-        api_key: The service's key, or ``None``. OpenWeather needs one. Every service takes it in the query
-            string. Printable ASCII with no space around it. One that cannot be used, or is combined with a cleartext
-            ``+http`` scheme, disables weather, which is logged.
+        api_key: The service's key, or ``None``. OpenWeather needs one, and so does Open-Meteo's customer host when
+            ``uri`` names it. Every service takes it in the query string. Printable ASCII with no space around it.
+            One that cannot be used, or is combined with a cleartext ``+http`` scheme, disables weather, which is
+            logged.
         rate_limit: Maximum requests per second to the service, shared by every process on the platform's state,
             as in :class:`GeocodingSettings`; ``<= 0`` disables throttling, and a rate below one request a day
             disables weather.

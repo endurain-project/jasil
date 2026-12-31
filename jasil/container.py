@@ -485,7 +485,8 @@ def _build_runtime_weather(
 ) -> ReloadingWeather:
     """Wrap ``source`` so weather is rebuilt, with the captured network policy, when it changes.
 
-    Every rebuild shares ``state``, so a reload keeps the service's rate and daily budgets.
+    Every rebuild shares ``state``, so a reload keeps the service's rate and daily budgets, unless it changes the
+    host they belong to, as a key added to hosted Open-Meteo does.
     """
     return ReloadingWeather(
         source,

@@ -144,9 +144,11 @@ BAD_QUERIES = [
     pytest.param({"end": TEN - timedelta(seconds=1)}, "before", id="end-before-start"),
     pytest.param({"end": TEN + MAX_WEATHER_SPAN + timedelta(seconds=1)}, "12 hours", id="span-too-long"),
     pytest.param({"latitude": math.nan}, "latitude", id="latitude-nan"),
-    pytest.param({"latitude": 90.1}, "latitude", id="latitude-out-of-range"),
+    pytest.param({"latitude": 90.1}, "latitude", id="latitude-too-far-north"),
+    pytest.param({"latitude": -90.1}, "latitude", id="latitude-too-far-south"),
     pytest.param({"longitude": math.inf}, "longitude", id="longitude-infinite"),
-    pytest.param({"longitude": -180.1}, "longitude", id="longitude-out-of-range"),
+    pytest.param({"longitude": 180.1}, "longitude", id="longitude-too-far-east"),
+    pytest.param({"longitude": -180.1}, "longitude", id="longitude-too-far-west"),
     pytest.param({"max_wait_seconds": -1.0}, "max_wait_seconds", id="negative-wait"),
     pytest.param({"reservation_key": ""}, "reservation_key", id="empty-reservation-key"),
 ]
@@ -171,7 +173,9 @@ class TestTheQueryIsChecked:
         with pytest.raises(ValueError, match=message) as exc_info:
             provider().lookup(**query)
 
-        assert str(LATITUDE) not in str(exc_info.value)
+        for name in ("latitude", "longitude", "start", "end"):
+            # The place and the time are the host's user's; of a time, the date is enough to look for.
+            assert str(query[name])[:10] not in str(exc_info.value)
         assert len(responses.calls) == 0
 
     @responses.activate
@@ -348,10 +352,11 @@ class TestOpenMeteoRequests:
             ("", True, KEY, TEN.replace(year=2015), "https://customer-archive-api.open-meteo.com/v1/archive"),
             # Naming the hosted service explicitly is still the hosted service: its archive has a host of its own.
             ("API.open-meteo.com", True, None, TEN.replace(year=2015), "https://archive-api.open-meteo.com/v1/archive"),
+            ("customer-api.open-meteo.com", True, KEY, TEN, "https://customer-api.open-meteo.com/v1/forecast"),
             ("meteo.test:8080", True, None, TEN, "https://meteo.test:8080/v1/forecast"),
             ("meteo.test:8080", True, KEY, TEN.replace(year=2015), "https://meteo.test:8080/v1/archive"),
         ],
-        ids=["key-recent", "key-archive", "hosted-by-name", "custom-recent", "custom-archive"],
+        ids=["key-recent", "key-archive", "hosted-by-name", "customer-by-name", "custom-recent", "custom-archive"],
     )
     def test_the_host_follows_the_key_and_the_configuration(self, resolves_to, host, use_https, api_key, start, url):
         resolves_to("93.184.216.34")
@@ -418,6 +423,17 @@ class TestOpenMeteoAnswers:
         [hour] = _lookup(_weather(), start).hours
 
         assert (hour.wind_gust, hour.precipitation) == (5.0, 0.2)
+
+    @responses.activate
+    def test_a_gust_the_archive_does_not_have_is_not_taken_from_the_next_hour(self):
+        start = datetime(2015, 6, 1, 0, tzinfo=UTC)
+        responses.add(
+            responses.GET, ANY_URL, json=_open_meteo(start, wind_gusts_10m=[None, 9.0], temperature_2m=[1.0, 1.0])
+        )
+
+        [hour] = _lookup(_weather(), start).hours
+
+        assert hour.wind_gust is None
 
     @responses.activate
     @pytest.mark.parametrize(
@@ -652,6 +668,7 @@ class TestOpenWeather:
             pytest.param({"weather": [{"id": 800}]}, 0.0, id="a-dry-record-says-so-by-leaving-both-out"),
             pytest.param({"weather": [{"id": 701}]}, 0.0, id="mist-is-dry"),
             pytest.param({"weather": [{"id": 500}]}, None, id="rain-of-an-unknown-amount"),
+            pytest.param({"weather": [{"id": 600}]}, None, id="snow-of-an-unknown-amount"),
             pytest.param({}, None, id="a-record-that-says-nothing"),
             pytest.param({"rain": {"1h": 1.5}, "snow": {"1h": "much"}}, None, id="half-of-it-cannot-be-read"),
             pytest.param({"rain": 1.5}, None, id="not-an-amount-an-hour"),
@@ -709,15 +726,15 @@ class TestOpenWeather:
         assert (hour.temperature, hour.condition, hour.is_day) == (1.0, None, None)
 
 
-#: Extremes that have been measured somewhere, and a value outside what weather can be.
+#: Extremes that have been measured somewhere, and a value on either side of what weather can be.
 EXTREMES = {
-    "temperature": ([-89.2, 56.7], 71.0),
-    "apparent_temperature": ([-100.0, 81.0], -131.0),
-    "humidity": ([0.0, 100.0], 101.0),
-    "wind_speed": ([0.0, 103.0], 1000.0),
-    "wind_gust": ([0.0, 113.0], 1000.0),
-    "wind_direction": ([0.0, 360.0], 361.0),
-    "precipitation": ([0.0, 305.0], -0.1),
+    "temperature": ([-89.2, 56.7], {"too low": -101.0, "too high": 71.0}),
+    "apparent_temperature": ([-100.0, 81.0], {"too low": -131.0, "too high": 101.0}),
+    "humidity": ([0.0, 100.0], {"too low": -1.0, "too high": 101.0}),
+    "wind_speed": ([0.0, 103.0], {"too low": -0.1, "too high": 1000.0}),
+    "wind_gust": ([0.0, 113.0], {"too low": -0.1, "too high": 1000.0}),
+    "wind_direction": ([0.0, 360.0], {"too low": -1.0, "too high": 361.0}),
+    "precipitation": ([0.0, 305.0], {"too low": -0.1, "too high": 501.0}),
 }
 
 
@@ -737,11 +754,11 @@ def test_extreme_weather_is_still_weather(service, field):
 
 class TestTheAnswerIsUntrusted:
     @responses.activate
-    @pytest.mark.parametrize("bad", ["implausible", None, "12", True, [1.0], math.nan, math.inf, 10**400])
+    @pytest.mark.parametrize("bad", ["too low", "too high", None, "12", True, [1.0], math.nan, math.inf, 10**400])
     @pytest.mark.parametrize("field", EXTREMES)
     @pytest.mark.parametrize("service", SERVICES)
     def test_an_unusable_value_is_left_out(self, service, field, bad):
-        value = EXTREMES[field][1] if bad == "implausible" else bad
+        value = EXTREMES[field][1][bad] if bad in ("too low", "too high") else bad
         # Another value beside the bad one, or the hour would be left out altogether.
         other = "humidity" if field == "temperature" else "temperature"
         payload = _series(service, TEN, **{other: [20.0, 20.0], field: [value, value]})
@@ -763,6 +780,12 @@ class TestTheAnswerIsUntrusted:
         outcome = _lookup(_weather(), TEN, TEN + 2 * HOUR)
 
         assert [hour.time for hour in outcome.hours] == [TEN + HOUR]
+
+    @responses.activate
+    def test_an_hour_with_only_a_condition_is_weather(self):
+        responses.add(responses.GET, ANY_URL, json=_open_meteo(TEN, weather_code=[3, None]))
+
+        assert _lookup(_weather()).hours == (HourlyWeather(time=TEN, condition=WeatherCondition.CLOUDY),)
 
     @responses.activate
     def test_an_answer_with_no_weather_at_all_is_final(self):
@@ -1061,6 +1084,8 @@ class TestFailures:
 
         assert outcome.retry_at == clock.now() + timedelta(seconds=120)
         assert len(responses.calls) == 1
+        host = urlsplit(responses.calls[0].request.url).netloc
+        assert state.index_range(f"jasil:weather:back-off:{service}:{host}", limit=1)
 
     @responses.activate
     def test_a_body_over_the_cap_once_decompressed_is_refused(self, service, caplog):
@@ -1132,10 +1157,9 @@ class TestFailures:
         assert ("failed" in caplog.text) is (failure is not None)
         for secret in (KEY, "38.72", "9.13", "2025-12-31T10", str(int(TEN.timestamp()))):
             assert secret not in caplog.text
-        assert KEY not in repr(backend)
 
     @responses.activate
-    def test_what_is_asked_has_no_repr(self, service, monkeypatch):
+    def test_neither_the_backend_nor_what_it_asks_shows_what_it_holds(self, service, monkeypatch):
         """A tool that reports the locals of a frame would otherwise show the key and the place."""
         queries = []
         backend = _weather(service, api_key=KEY)
@@ -1147,7 +1171,9 @@ class TestFailures:
         _lookup(backend)
 
         [query] = queries
-        assert KEY not in repr(query) and "38.72" not in repr(query)
+        assert (query.api_key, backend._api_key) == (KEY, KEY)
+        for shown in (repr(query), repr(backend)):
+            assert KEY not in shown and "38.72" not in shown
 
 
 class TestAKeyRefusedWithA400:
@@ -1270,6 +1296,14 @@ class TestEndpoints:
 
     def test_openweather_is_of_no_use_without_a_key(self, caplog):
         endpoints, reason = resolve_endpoints("openweather", "", use_https=True, has_key=False)
+
+        assert endpoints is None and reason
+        assert "weather.api_key" in caplog.text and "weather is disabled" in caplog.text
+
+    @pytest.mark.parametrize("host", ["customer-api.open-meteo.com", "Customer-API.open-meteo.com:443"])
+    def test_the_customer_host_is_of_no_use_without_a_key(self, host, caplog):
+        """The free service in its place is for non-commercial use, which naming this host says it is not."""
+        endpoints, reason = resolve_endpoints("open-meteo", host, use_https=True, has_key=False)
 
         assert endpoints is None and reason
         assert "weather.api_key" in caplog.text and "weather is disabled" in caplog.text

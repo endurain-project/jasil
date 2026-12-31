@@ -971,7 +971,8 @@ It counts requests, not what the service bills:
 
 - **Visual Crossing** counts each past hour as a record. A lookup returns the hours of its span and one more, up to 14
   records, so the 1,000 records a day of its free plan are about 70 lookups of the longest span, or over 300 of one
-  hour.
+  hour. It counts them over any 24 hours and `daily_limit` over a UTC day, so lookups late on one day and early on the
+  next can come to twice the limit. Half of it always fits.
 - **Open-Meteo** counts one lookup as one call.
 - **OpenWeather** counts one lookup as one call. The first 1,000 a day are free and the rest are billed, up to a daily
   limit you set in your account, which is 2,000 until you change it. Lower that too: it also counts what else uses
@@ -981,10 +982,10 @@ It counts requests, not what the service bills:
 
 | | Open-Meteo | Visual Crossing | OpenWeather |
 |---|---|---|---|
-| Key | None needed for the free service. A key selects the customer hosts, where weather older than 90 days needs the Professional plan or higher. | Optional. Without one there is no published allowance. | Required, with the separate One Call API subscription, which asks for payment details. The free plan of the other APIs is not enough. |
+| Key | None needed for the free service. A key selects the customer hosts, where weather older than 90 days needs the Professional plan or higher. | Optional, but **software that others install needs one**: its terms do not let each installation ask without a key, free and open-source software included, unless Visual Crossing has agreed in writing. Without a key there is no published allowance. | Required, with the separate One Call API subscription, which asks for payment details. The free plan of the other APIs is not enough. |
 | Reaches back to | 1940 | 1970 | 1979 |
-| Free use | Non-commercial only: 600 calls a minute, 5,000 an hour, 10,000 a day | 1,000 records a day | 1,000 calls a day |
-| You must show | "Weather data by Open-Meteo.com", linked, beside the data (CC BY 4.0) | "Weather data provided by Visual Crossing Weather", linked where possible, on every plan but Corporate and Enterprise | "Weather data provided by OpenWeather", linked, with its logo |
+| Free use | Non-commercial only: 600 calls a minute, 5,000 an hour, 10,000 a day, 300,000 a month | 1,000 records in any 24 hours, with a key | 1,000 calls a day |
+| You must show | "Weather data by Open-Meteo.com", linked, beside the data, with a link to its licence (CC BY 4.0) and a note that the data was changed: JASIL moves rain and gusts to the hour they fell in | "Weather data provided by Visual Crossing Weather", linked where possible, beside the data and not on a separate credits page, on every plan but Corporate and Enterprise | "Weather data provided by OpenWeather", linked, with its logo |
 
 Showing the credit is the host's job, and `source` says which one. The terms are the services' own and may change;
 read them before you turn weather on.
