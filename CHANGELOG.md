@@ -19,6 +19,11 @@ This release adds hourly weather, from Open-Meteo, Visual Crossing or OpenWeathe
 
 The services require you to credit them where you show their data, and each lookup gives them a place and a time: see the [integration checklist](docs/security/integration-checklist.md#outbound-egress) before turning weather on.
 
+### Changed
+
+- **Higher minimum dependency versions for four extras**: `boto3>=1.45.8` (`s3`), `psycopg[binary]>=3.3.11` (`postgres`), `apscheduler>=3.11.4` (`jobs`) and `fastapi>=0.168.5` (`fastapi`); `all` follows.
+- Refreshed the locked dependency graph, in all extras and groups, to the newest releases allowed by the supply-chain cooldown, and raised the changed direct minimums to their locked versions. Every pinned GitHub Action, and the uv that builds the release (0.14.0), was already on its newest release.
+
 ### Fixed
 
 - **A `geocoding.user_agent` that cannot be sent disables geocoding and logs why.** With a line break, a character outside Latin-1 (such as an en dash) or a leading space, every lookup failed before it left and was a final answer of no place, while the startup log said geocoding was enabled. Any other text is still sent as it is.
