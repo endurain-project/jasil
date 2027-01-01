@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlencode, urlsplit
 
 import jasil._core.state_keys as state_keys
-from jasil.backends._upstream_http import UpstreamBackend, host_rejection_reason, secret_rejection_reason
+from jasil.backends._upstream_http import UpstreamBackend, credential_value_rejection_reason, host_rejection_reason
 from jasil.providers import ClockProvider, GeocodedPlace, GeocodingOutcome, StateProvider
 
 if TYPE_CHECKING:
@@ -300,7 +300,7 @@ def credential_rejection_reason(credential: "GeocodingCredential", *, use_https:
         return "name is empty or holds a character a header name may not"
     if credential.name.lower() in reserved:
         return "name is reserved for the request itself"
-    return secret_rejection_reason(credential.value, use_https=use_https)
+    return credential_value_rejection_reason(credential.value, use_https=use_https)
 
 
 def resolve_reverse_endpoint(

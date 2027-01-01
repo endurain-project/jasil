@@ -489,11 +489,11 @@ def user_agent_rejection_reason(value: str) -> str | None:
     return None
 
 
-def secret_rejection_reason(value: str, *, use_https: bool) -> str | None:
-    """Return why a secret cannot be sent with a request, or None when it can.
+def credential_value_rejection_reason(value: str, *, use_https: bool) -> str | None:
+    """Return why the value of a credential cannot be sent with a request, or None when it can.
 
     Args:
-        value: The configured secret.
+        value: The configured key, token or other secret.
         use_https: Whether the upstream is addressed over HTTPS.
 
     Returns:

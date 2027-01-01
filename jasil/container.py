@@ -38,7 +38,7 @@ import jasil._core.state_keys as state_keys
 import jasil.capabilities as capabilities
 from jasil._core.mail_problems import SMTP_PORTS, MailProblemCode, mail_problems
 from jasil._reloading import ReloadingGeocoding, ReloadingMail, ReloadingWeather, TransientBuildError
-from jasil.backends._upstream_http import secret_rejection_reason, user_agent_rejection_reason
+from jasil.backends._upstream_http import credential_value_rejection_reason, user_agent_rejection_reason
 from jasil.backends.clock_system import SystemClock
 from jasil.backends.events_inprocess import InProcessEventBus
 from jasil.backends.events_none import NullEventBus
@@ -743,7 +743,7 @@ def _build_weather(
 
     service, use_https = _WEATHER_SCHEMES[parts.scheme]
     if weather.api_key is not None:
-        rejection = secret_rejection_reason(weather.api_key, use_https=use_https)
+        rejection = credential_value_rejection_reason(weather.api_key, use_https=use_https)
         if rejection is not None:
             logger.warning("weather.api_key %s; weather is disabled", rejection)
             return NullWeather()
