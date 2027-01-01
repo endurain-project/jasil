@@ -7,6 +7,9 @@ faked at the client boundary so no server is needed.
 
 import dataclasses
 import logging
+import math
+import socket
+import sys
 
 import fakeredis
 import pytest
@@ -36,6 +39,7 @@ from jasil.backends.state_redis import RedisState
 from jasil.backends.storage_local import LocalStorage
 from jasil.backends.storage_none import NullStorage
 from jasil.backends.storage_s3 import S3Storage
+from jasil.backends.weather_http import HttpWeather, NullWeather
 from jasil.profile import DeploymentProfile, JobWorkerMode
 from jasil.providers import MAIL_SEND_DEADLINE_SECONDS
 
@@ -484,6 +488,287 @@ class TestGeocodingCredential:
         credential = settings.GeocodingCredential(placement="header", name="X-Api-Key", value=self.SECRET)
 
         assert self.SECRET not in repr(_settings(geocoding=settings.GeocodingSettings(credential=credential)))
+
+
+def _weather(uri=None, *, allowed_hosts=(), **changes):
+    jasil_settings = _settings(
+        weather=settings.WeatherSettings(uri=uri, **changes),
+        network=settings.NetworkSettings(ssrf_allowed_hosts=allowed_hosts),
+    )
+    return container._build_weather(jasil_settings, MemoryState(SystemClock()), SystemClock())
+
+
+class TestWeatherResolution:
+    """As for geocoding, a misconfiguration disables weather and says why; it never fails startup."""
+
+    SECRET = "S3CRETKEY"
+
+    def test_it_is_disabled_by_default_and_quietly(self, caplog):
+        with caplog.at_level("WARNING"):
+            assert isinstance(_weather(), NullWeather)
+
+        assert caplog.text == ""
+
+    @pytest.mark.parametrize(
+        ("uri", "service", "recent"),
+        [
+            ("open-meteo://", "open-meteo", "https://api.open-meteo.com/v1/forecast"),
+            ("open-meteo://93.184.216.34:8443/w/", "open-meteo", "https://93.184.216.34:8443/w/v1/forecast"),
+            ("open-meteo+http://10.0.0.5:8080", "open-meteo", "http://10.0.0.5:8080/v1/forecast"),
+            (
+                "visual-crossing://",
+                "visual-crossing",
+                "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline",
+            ),
+            (
+                "visual-crossing://weather.visualcrossing.com",
+                "visual-crossing",
+                "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline",
+            ),
+        ],
+    )
+    def test_the_uri_selects_the_service_and_where_it_answers(self, uri, service, recent):
+        provider = _weather(uri, allowed_hosts=("10.0.0.0/8",))
+
+        assert isinstance(provider, HttpWeather)
+        assert (provider._service, provider._endpoints.recent) == (service, recent)
+
+    @pytest.mark.parametrize(
+        "uri",
+        [
+            "open-meteo",
+            "open-meteo:",
+            "accuweather://",
+            "open-meteo+http://",
+            "open-meteo:///v1",
+            "open-meteo+http://api.open-meteo.com",
+            "open-meteo://user:S3CRETKEY@93.184.216.34",
+            "open-meteo://93.184.216.34?apikey=S3CRETKEY",
+            "open-meteo://93.184.216.34/a/../b",
+            "open-meteo://93.184.216.34:notaport",
+            "open-meteo://127.0.0.1",
+            "open-meteo+http://93.184.216.34",
+            "visual-crossing://93.184.216.34",
+            "visual-crossing:///x",
+            "visual-crossing+http://",
+            "openweather://",
+            "openweather+http://",
+        ],
+    )
+    def test_a_uri_that_cannot_be_used_disables_it_and_says_so(self, uri, caplog):
+        with caplog.at_level("WARNING"):
+            assert isinstance(_weather(uri), NullWeather)
+
+        assert "weather is disabled" in caplog.text
+        assert self.SECRET not in caplog.text
+
+    @pytest.mark.parametrize("api_key", ["", SECRET + "\n", " " + SECRET, SECRET + "\u20ac"])
+    def test_a_key_that_cannot_be_sent_disables_it(self, api_key, caplog):
+        with caplog.at_level("DEBUG"):
+            assert isinstance(_weather("open-meteo://", api_key=api_key), NullWeather)
+
+        assert "weather.api_key" in caplog.text
+        assert self.SECRET not in caplog.text
+
+    def test_a_key_is_never_sent_in_cleartext(self, caplog):
+        with caplog.at_level("DEBUG"):
+            provider = _weather("open-meteo+http://10.0.0.5", api_key=self.SECRET, allowed_hosts=("10.0.0.0/8",))
+
+        assert isinstance(provider, NullWeather)
+        assert "cleartext" in caplog.text
+        assert self.SECRET not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("changes", "named"), [({"rate_limit": 1e-6}, "rate_limit"), ({"daily_limit": -1}, "daily")]
+    )
+    def test_a_limit_out_of_range_disables_it(self, changes, named, caplog):
+        with caplog.at_level("WARNING"):
+            assert isinstance(_weather("open-meteo://", **changes), NullWeather)
+
+        assert named in caplog.text
+
+    def test_the_settings_reach_the_backend(self):
+        provider = _weather("open-meteo://", api_key=self.SECRET, rate_limit=2.0, daily_limit=7, user_agent="MyApp/1.0")
+
+        assert provider._api_key == self.SECRET
+        assert (provider._min_interval, provider._daily_limit, provider._user_agent) == (0.5, 7, "MyApp/1.0")
+
+    def test_the_defaults_hold_back_the_requests_and_name_the_library(self):
+        provider = _weather("open-meteo://")
+
+        assert (provider._min_interval, provider._daily_limit, provider._user_agent) == (1.0, 1000, "jasil (Weather)")
+
+    @pytest.mark.parametrize("rate_limit", [0, -1.0])
+    def test_either_limit_can_be_turned_off(self, rate_limit):
+        provider = _weather("open-meteo://", rate_limit=rate_limit, daily_limit=0)
+
+        assert (provider._min_interval, provider._daily_limit) == (0.0, 0)
+
+    def test_openweather_takes_a_key_and_no_other_host(self):
+        provider = _weather("openweather://", api_key=self.SECRET)
+
+        assert isinstance(provider, HttpWeather)
+        assert provider._endpoints.recent == "https://api.openweathermap.org/data/4.0/onecall/timeline/1h"
+        assert isinstance(_weather("openweather://93.184.216.34", api_key=self.SECRET), NullWeather)
+
+    def test_a_key_selects_the_hosts_for_customers(self):
+        endpoints = _weather("open-meteo://", api_key=self.SECRET)._endpoints
+
+        assert endpoints.recent == "https://customer-api.open-meteo.com/v1/forecast"
+        assert endpoints.archive == "https://customer-archive-api.open-meteo.com/v1/archive"
+
+    def test_a_host_that_does_not_resolve_disables_it(self, monkeypatch, caplog):
+        def refuse(*args, **kwargs):
+            raise socket.gaierror("no such host")
+
+        monkeypatch.setattr("jasil._core.network.socket.getaddrinfo", refuse)
+
+        with caplog.at_level("WARNING"):
+            assert isinstance(_weather("open-meteo://meteo.test"), NullWeather)
+
+        assert "weather is disabled" in caplog.text
+
+    def test_the_startup_line_names_the_host_without_the_path_or_key(self, caplog):
+        with caplog.at_level("DEBUG"):
+            _weather("open-meteo://93.184.216.34/S3CRETPATH", api_key=self.SECRET)
+
+        assert "Weather enabled via open-meteo (93.184.216.34)" in caplog.text
+        assert "S3CRETPATH" not in caplog.text
+        assert self.SECRET not in caplog.text
+
+    def test_the_settings_repr_hides_the_uri_and_the_key(self):
+        rendered = repr(_settings(weather=settings.WeatherSettings(uri="open-meteo://S3CRETPW", api_key=self.SECRET)))
+
+        assert self.SECRET not in rendered
+        assert "S3CRETPW" not in rendered
+
+    def test_the_platform_carries_it_on_its_own_state_and_clock(self, tmp_path):
+        platform = container.build_platform(
+            _settings(data_dir=str(tmp_path), weather=settings.WeatherSettings(uri="visual-crossing://"))
+        )
+
+        assert isinstance(platform.weather, HttpWeather)
+        assert platform.weather._state is platform.state
+        assert platform.weather._clock is platform.clock
+
+
+SECRET_VALUE = "S3CRETVALUE"
+CREDENTIAL = settings.GeocodingCredential(placement="header", name="X-Api-Key", value=SECRET_VALUE)
+#: Each capability with its settings, a URI that needs no DNS and what it falls back to.
+OPTIONAL_SERVICES = {
+    "geocoding": (settings.GeocodingSettings, "photon://93.184.216.34", NullGeocoding),
+    "weather": (settings.WeatherSettings, "open-meteo://", NullWeather),
+}
+
+
+class TestOptionalServicesNeverFailTheBuild:
+    """Geocoding and weather are enrichment: a setting neither can use disables it and is named in the log."""
+
+    def _build(self, capability, tmp_path, **changes):
+        section, uri, _ = OPTIONAL_SERVICES[capability]
+        platform = container.build_platform(
+            _settings(data_dir=str(tmp_path), **{capability: section(**{"uri": uri, **changes})})
+        )
+        return getattr(platform, capability)
+
+    @pytest.mark.parametrize(
+        ("capability", "changes"),
+        [
+            *(
+                (capability, changes)
+                for capability in OPTIONAL_SERVICES
+                for changes in (
+                    {"uri": 123},
+                    {"uri": SECRET_VALUE.encode()},
+                    {"rate_limit": None},
+                    {"rate_limit": SECRET_VALUE},
+                    {"rate_limit": math.nan},
+                    {"rate_limit": 10**400},
+                    {"user_agent": None},
+                    {"user_agent": 5},
+                    {"user_agent": f"{SECRET_VALUE} \u2013 1.0"},
+                    {"user_agent": f"{SECRET_VALUE}\n1.0"},
+                    {"user_agent": f"{SECRET_VALUE}\r1.0"},
+                    {"user_agent": f"{SECRET_VALUE}\r\n 1.0"},
+                    {"user_agent": f" {SECRET_VALUE}"},
+                )
+            ),
+            ("weather", {"api_key": 123}),
+            ("weather", {"api_key": SECRET_VALUE.encode()}),
+            ("weather", {"daily_limit": None}),
+            ("weather", {"daily_limit": SECRET_VALUE}),
+            ("weather", {"daily_limit": math.nan}),
+            ("geocoding", {"credential": SECRET_VALUE}),
+            ("geocoding", {"credential": dataclasses.replace(CREDENTIAL, placement=["header"])}),
+            ("geocoding", {"credential": dataclasses.replace(CREDENTIAL, name=5)}),
+            ("geocoding", {"credential": dataclasses.replace(CREDENTIAL, value=SECRET_VALUE.encode())}),
+        ],
+    )
+    def test_a_setting_that_cannot_be_used_disables_it(self, capability, changes, tmp_path, caplog):
+        with caplog.at_level("DEBUG"):
+            provider = self._build(capability, tmp_path, **changes)
+
+        assert isinstance(provider, OPTIONAL_SERVICES[capability][2])
+        [name] = changes
+        assert f"{capability}.{name}" in caplog.text
+        assert SECRET_VALUE not in caplog.text
+
+    @pytest.mark.parametrize("section", [None, {"uri": SECRET_VALUE}])
+    @pytest.mark.parametrize("capability", OPTIONAL_SERVICES)
+    def test_settings_that_are_no_settings_disable_it(self, capability, section, tmp_path, caplog):
+        with caplog.at_level("DEBUG"):
+            platform = container.build_platform(_settings(data_dir=str(tmp_path), **{capability: section}))
+
+        assert isinstance(getattr(platform, capability), OPTIONAL_SERVICES[capability][2])
+        assert f"{capability} cannot be a {type(section).__name__}" in caplog.text
+        assert SECRET_VALUE not in caplog.text
+
+    @pytest.mark.parametrize(
+        "network",
+        [
+            None,
+            settings.NetworkSettings(ssrf_allowed_hosts=None),
+            settings.NetworkSettings(ssrf_allowed_hosts=(None,)),
+            settings.NetworkSettings(ssrf_allowed_hosts=("10.0.0.0/8", 5)),
+            settings.NetworkSettings(ssrf_allowed_hosts="10.0.0.0/8"),
+            # Read once to check it, it would have nothing left to allow.
+            settings.NetworkSettings(ssrf_allowed_hosts=(host for host in ["10.0.0.0/8"])),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("capability", "uri"), [("geocoding", "photon://10.0.0.5"), ("weather", "open-meteo://10.0.0.5")]
+    )
+    def test_an_allowlist_that_cannot_be_read_disables_it(self, capability, uri, network, tmp_path, caplog):
+        section, _, null = OPTIONAL_SERVICES[capability]
+
+        with caplog.at_level("WARNING"):
+            platform = container.build_platform(
+                _settings(data_dir=str(tmp_path), network=network, **{capability: section(uri=uri)})
+            )
+
+        assert isinstance(getattr(platform, capability), null)
+        assert "network.ssrf_allowed_hosts" in caplog.text
+
+    @pytest.mark.parametrize("capability", OPTIONAL_SERVICES)
+    def test_a_missing_extra_disables_it_and_is_named(self, capability, tmp_path, monkeypatch, caplog):
+        """Each lookup would otherwise be a final answer of nothing, after a startup line that says it is enabled."""
+        monkeypatch.setitem(sys.modules, "requests", None)
+
+        with caplog.at_level("INFO"):
+            provider = self._build(capability, tmp_path)
+
+        assert isinstance(provider, OPTIONAL_SERVICES[capability][2])
+        assert f"jasil[{capability}]" in caplog.text
+        assert "enabled via" not in caplog.text
+
+    @pytest.mark.parametrize("user_agent", ["", "Caf\u00e9/1.0", "MyApp ", "MyApp\t1.0"])
+    @pytest.mark.parametrize("capability", OPTIONAL_SERVICES)
+    def test_a_user_agent_that_can_be_sent_is_kept(self, capability, user_agent, tmp_path):
+        assert self._build(capability, tmp_path, user_agent=user_agent)._user_agent == user_agent
+
+    @pytest.mark.parametrize("capability", OPTIONAL_SERVICES)
+    def test_a_whole_number_is_a_rate(self, capability, tmp_path):
+        assert self._build(capability, tmp_path, rate_limit=2)._min_interval == 0.5
 
 
 class TestIsolationResolution:
@@ -946,7 +1231,7 @@ class TestMailResolution:
                 continue
             raise AssertionError(f"{uri!r} built in a multi-process deployment")
 
-    def test_a_platform_built_by_hand_defaults_geocoding_and_mail(self):
+    def test_a_platform_built_by_hand_defaults_geocoding_weather_and_mail(self):
         from jasil.backends.geocoding_http import NullGeocoding
 
         base = container.build_platform(_settings())
@@ -961,6 +1246,7 @@ class TestMailResolution:
 
         assert isinstance(bare.mail, NullMail)
         assert isinstance(bare.geocoding, NullGeocoding)
+        assert isinstance(bare.weather, NullWeather)
         assert isinstance(bare.realtime, InProcessRealtime)
         assert bare.recorder is None
 

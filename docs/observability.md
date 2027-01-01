@@ -599,15 +599,16 @@ server still loading its dataset, is logged as a WARNING without a traceback:
   retrying" once per outage, with the exception's class name in `error`, and
   "Event bus consumer recovered" at INFO once a poll succeeds. An entry it cannot
   ack in an outage stays pending and is logged at WARNING too.
-- The HTTP geocoder logs a rate gate it cannot read, or an upstream back-off it
-  cannot share, because the state backend is unavailable, and defers the lookup.
+- The HTTP geocoder and the weather backend log a rate gate they cannot read, or
+  an upstream back-off they cannot share, because the state backend is unavailable,
+  and defer the lookup. The weather backend does the same for its daily count.
 
 In the event bus, a refused login, a lost consumer group (`NOGROUP`, which means
 Redis came back without its data) and any other Redis error keep their ERROR and
-traceback. The geocoder sees Redis only through the state backend, which reports
+traceback. Those two see Redis only through the state backend, which reports
 every Redis failure but a refused value as unavailable, so a refused command
 (`NOPERM`, `READONLY`, out of memory) is a WARNING there too. Only a rate-gate
-value the state cannot read keeps its ERROR.
+value or a daily count that cannot be read keeps its ERROR.
 
 One worth routing deliberately: `jasil._core.network` logs every time the SSRF
 allowlist permits a private destination, at INFO for a CIDR entry and at WARNING

@@ -6,18 +6,19 @@ library handles this" and "you handle this" has to be explicit rather than
 assumed.
 
 JASIL's attack surface is narrow by design: it serves no requests, and it makes
-exactly **two** kinds of outbound call to a third party: reverse geocoding, and —
-only when configured — SMTP. Most of what follows is about
+exactly **three** kinds of outbound call to a third party, each only when configured:
+reverse geocoding, weather, and SMTP. Most of what follows is about
 values flowing *through* it from your application.
 
 ## Server-side request forgery (CWE-918)
 
-**Where.** Reverse geocoding is the capability that dials a host JASIL did
-not choose and then returns its response (SMTP is covered under
+**Where.** Reverse geocoding and weather are the capabilities that dial a host JASIL did
+not choose and then return its response (SMTP is covered under
 [Outbound mail](#outbound-mail)). The host is operator-configured, which makes it attacker-influenced
 whenever configuration is.
 
-**Mitigations.**
+**Mitigations.** Both capabilities make their requests through the same code, so each of these holds for
+both. The hosts of the hosted weather services are fixed in JASIL and are not looked up first.
 
 - The configured value must be a bare `host[:port]`. One carrying a scheme,
   path, or credentials is refused, because it would otherwise be interpolated
@@ -33,7 +34,7 @@ whenever configuration is.
   onto an internal target.
 - An `https` request goes through the egress proxy the environment names
   (`HTTPS_PROXY`, `ALL_PROXY`), as `requests` does by default. The proxy resolves
-  and dials the geocoder's host itself, so the address check does not cover that
+  and dials the upstream's host itself, so the address check does not cover that
   connection; the proxy is yours to trust. The cleartext `+http` forms never use a
   proxy, which would read the coordinates.
 - The response body is read under a 1 MiB cap, streamed, so a hostile upstream
@@ -48,12 +49,15 @@ whenever configuration is.
   same holds for the SMTP deadline below.
 - Failures are logged by exception type and status code only. The `requests`
   error message embeds the request URL, which carries the coordinates and a
-  credential with `placement="query"`.
+  credential with `placement="query"`, and for weather the times and the key.
 - A `GeocodingCredential` is never sent in cleartext (a `+http` scheme with one
   disables geocoding) nor to a redirect target, and a `.netrc` login for the host
   does not replace a header credential. One with a line break or another character
   a header may not hold is refused, so it cannot add a header of its own. The
   startup line names the host without its path, which may hold a token.
+- `WeatherSettings.api_key` is excluded from `repr`, and is never sent in cleartext or to a
+  redirect target. The services take it in the query string only, so it is part of the URL. A `.netrc`
+  login is never sent to a weather service.
 
 **Escape hatch.** `NetworkSettings.ssrf_allowed_hosts` exempts hostnames and
 CIDRs so a self-hosted instance on a private network stays reachable. Every use
@@ -71,18 +75,23 @@ resolves to — including a cloud metadata endpoint — and taking one logs at
   was private when configured is checked once, and every later request re-resolves
   the name. If its record later points at a public address, the coordinates travel
   unencrypted to it. Mail re-resolves and dials the address it validated on every
-  send; geocoding does not, so keep `+http` for an address you control.
+  send; geocoding and weather do not, so keep `+http` for an address you control.
 - `socket.getaddrinfo` takes no timeout, so resolution is bounded by your
   resolver configuration rather than by JASIL. At startup this shows up as a
   slow boot rather than a hung request.
 - `urllib3` logs each request line at `DEBUG`: the path, and the query string with the
-  coordinates and a credential with `placement="query"`. JASIL keeps them out of its own
+  coordinates and a credential with `placement="query"`, or for weather the coordinates, the
+  times and the key. JASIL keeps them out of its own
   log lines, but a host that turns the root logger to `DEBUG` writes them. Keep `urllib3`
   at `INFO` or above in production, and send a credential in a header where the service
   takes one.
 - The text an upstream returns is untrusted: a place name longer than 256
   characters (1024 for `display_name`) or containing a control character is
-  dropped, not passed on.
+  dropped, not passed on. A weather value is passed on only as a number within what weather can
+  be, a member of `WeatherCondition` or a boolean, never as the upstream's text.
+- **A weather lookup discloses more than a place.** The service receives coordinates **and**
+  the time someone was there, tied to your server's address and key. JASIL sends the
+  coordinates it is given, to six decimals: rounding them first is the host's decision.
 
 ## Outbound mail
 
@@ -128,8 +137,8 @@ excluded from `repr(settings)`, and credentials are refused in the URI so they
 cannot end up in a logged string.
 
 **The SSRF address denylist is not applied to the SMTP host — a decision, not an
-omission.** The denylist exists for geocoding because that backend fetches a
-response from an operator-named host and hands it to the caller. A mail relay is
+omission.** The denylist exists for geocoding and weather because those backends fetch a
+response from an operator-named host and hand it to the caller. A mail relay is
 normally on a private network or loopback, and the SMTP backend returns nothing
 from the server to its caller.
 
@@ -232,10 +241,13 @@ never interpolated from input.
 - Job claims and outbox relays are batch-size limited.
 - Stored failure text is truncated; the joined subscriber list is clamped to its
   column width.
-- The geocoding response body is capped (above).
-- A geocoding upstream's `Retry-After` is clamped to one hour. A 429 or 503 holds
+- The geocoding and weather response bodies are capped (above), after decompression.
+- A geocoding or weather upstream's `Retry-After` is clamped to one hour. A 429 or 503 holds
   back every process sharing the state, so an upstream that is hostile or broken
-  can pause geocoding for at most an hour per answer, and never forever.
+  can pause that capability for at most an hour per answer, and never forever.
+- `weather.daily_limit` bounds the requests a weather service gets in a day, and so its bill.
+  It is as durable as the platform's state: a restart on `memory://`, or a flushed Redis,
+  starts the count again, so set a cap in the service's own account too where it has one.
 - Streaming and resumable storage writes accept a host-owned `max_bytes` limit.
   Resumable parts are read under an exact declared size and never buffered whole
   in memory: S3 stages a part in memory up to 8 MiB and in a temporary file

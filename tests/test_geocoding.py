@@ -16,6 +16,7 @@ intercepts the requests.
 """
 
 import contextlib
+import io
 import itertools
 import math
 import os
@@ -29,12 +30,12 @@ import requests
 import responses
 
 import jasil._core.network as network
+import jasil.backends._upstream_http as upstream_http
 import jasil.backends.geocoding_http as geocoding_http
+from jasil.backends._upstream_http import _MAX_RESPONSE_BYTES, _failure_detail
 from jasil.backends.geocoding_http import (
-    _MAX_RESPONSE_BYTES,
     HttpGeocoding,
     NullGeocoding,
-    _failure_detail,
     resolve_reverse_endpoint,
 )
 from jasil.backends.state_memory import MemoryState
@@ -489,6 +490,15 @@ class TestRequestBehaviour:
         assert backend.reverse(38.7, -9.1) is None
         assert len(responses.calls) == 1
 
+    @responses.activate
+    def test_each_read_is_bounded_and_the_body_is_not_read_ahead_of_its_cap(self, backend):
+        responses.add(responses.GET, "https://geo.test/reverse", json={"address": {"country": "Portugal"}})
+
+        backend.reverse(38.7, -9.1)
+
+        sent = responses.calls[0].request.req_kwargs
+        assert (sent["timeout"], sent["stream"]) == (upstream_http._TIMEOUT_SECONDS, True)
+
 
 class TestEnvironmentProxies:
     """An egress proxy from the environment is honoured over TLS, which it cannot read; a cleartext ``+http``
@@ -630,6 +640,28 @@ class TestTheResponseBodyIsCapped:
 
         assert backend.reverse(38.7, -9.1) == GeocodedPlace(country="Portugal")
 
+    @responses.activate
+    def test_the_body_of_a_redirect_is_never_read(self, backend):
+        """``requests`` reads it whole, past the cap, to prepare the next request, even one it is told not to send."""
+        reads = []
+
+        class Body(io.BytesIO):
+            def readinto(self, buffer):
+                reads.append(len(buffer))
+                return super().readinto(buffer)
+
+        responses.add(
+            responses.GET,
+            "https://geo.test/reverse",
+            body=io.BufferedReader(Body(b"x" * (_MAX_RESPONSE_BYTES + 1))),
+            status=302,
+            headers={"Location": "https://10.0.0.1/"},
+        )
+
+        assert backend.reverse(38.7, -9.1) is None
+        assert len(responses.calls) == 1
+        assert reads == []
+
 
 class TestTheTransferHasADeadline:
     """The request timeout bounds each read; an upstream dripping bytes must not hold the caller indefinitely."""
@@ -637,7 +669,7 @@ class TestTheTransferHasADeadline:
     @responses.activate
     def test_a_transfer_past_the_deadline_resolves_to_none(self, monkeypatch, caplog):
         clock = itertools.count(1000, 10)  # every read of the clock is ten seconds after the last
-        monkeypatch.setattr("jasil.backends.geocoding_http.time.monotonic", lambda: next(clock))
+        monkeypatch.setattr("jasil.backends._upstream_http.time.monotonic", lambda: next(clock))
         responses.add(
             responses.GET,
             "https://geo.test/reverse",
@@ -674,7 +706,7 @@ class TestTheWatchdog:
 
     @pytest.fixture
     def deadline(self):
-        deadline = geocoding_http._Deadline()
+        deadline = upstream_http._Deadline()
         yield deadline
         deadline.close()
 
@@ -701,7 +733,7 @@ class TestTheWatchdog:
     def test_expiring_releases_a_tls_handshake_that_detached_the_watched_socket(self):
         """Wrapping a socket in TLS detaches the original, so the deadline must hold a duplicate of it."""
         ours, theirs = socket.socketpair()
-        deadline = geocoding_http._Deadline()
+        deadline = upstream_http._Deadline()
         deadline.watch(ours)
         released = threading.Event()
 
@@ -723,7 +755,7 @@ class TestTheWatchdog:
 
     def test_closing_releases_the_duplicates_and_leaves_the_original_open(self):
         ours, theirs = socket.socketpair()
-        deadline = geocoding_http._Deadline()
+        deadline = upstream_http._Deadline()
         deadline.watch(ours)
         watched = deadline._sockets[0]
 
@@ -735,16 +767,18 @@ class TestTheWatchdog:
         theirs.close()
 
     @CANNOT_INTERRUPT_A_READ
-    def test_an_upstream_that_never_answers_is_cut_off_at_the_deadline(self, monkeypatch, caplog):
+    @pytest.mark.parametrize("scheme", ["http", "https"])
+    def test_an_upstream_that_never_answers_is_cut_off_at_the_deadline(self, scheme, monkeypatch, caplog):
         """Headers come before the body loop, so a deadline checked between body reads never sees them."""
         ours, theirs = socket.socketpair()
-        monkeypatch.setattr(geocoding_http, "_DEADLINE_SECONDS", 0)
+        monkeypatch.setattr(upstream_http, "_DEADLINE_SECONDS", 0)
         # Without the watchdog the read would only end at this timeout, as a ReadTimeout.
-        monkeypatch.setattr(geocoding_http, "_TIMEOUT_SECONDS", 2)
+        monkeypatch.setattr(upstream_http, "_TIMEOUT_SECONDS", 2)
+        ours.settimeout(2)  # as the real connect does, which is what bounds a TLS handshake
         monkeypatch.setattr("urllib3.util.connection.create_connection", lambda *args, **kwargs: ours)
         try:
             with caplog.at_level("ERROR"):
-                assert _geocoder("nominatim", "http://geo.test/reverse").reverse(38.7, -9.1) is None
+                assert _geocoder("nominatim", f"{scheme}://geo.test/reverse").reverse(38.7, -9.1) is None
         finally:
             ours.close()
             theirs.close()
@@ -756,7 +790,7 @@ class TestTheWatchdog:
 class TestTheWatchedAdapter:
     def test_a_proxied_connection_is_watched_too(self):
         """``requests`` builds a separate manager per proxy, and it must not fall back to unwatched pools."""
-        adapter = geocoding_http._watched_adapter()()
+        adapter = upstream_http._watched_adapter()()
 
         proxy_manager = adapter.proxy_manager_for("http://proxy.test:3128")
 
@@ -898,7 +932,7 @@ class TestTheRateGate:
         with caplog.at_level("WARNING"):
             outcome = backend.lookup(38.7, -9.1, max_wait_seconds=5)
 
-        assert outcome == GeocodingOutcome(None, clock.now() + timedelta(seconds=geocoding_http._RETRY_BACKOFF_SECONDS))
+        assert outcome == GeocodingOutcome(None, clock.now() + timedelta(seconds=upstream_http._RETRY_BACKOFF_SECONDS))
         assert len(responses.calls) == 0
         [record] = caplog.records
         assert record.levelname == "WARNING"
@@ -918,7 +952,7 @@ class TestTheRateGate:
         with caplog.at_level("WARNING"):
             outcome = backend.lookup(38.7, -9.1, max_wait_seconds=5)
 
-        assert outcome == GeocodingOutcome(None, clock.now() + timedelta(seconds=geocoding_http._RETRY_BACKOFF_SECONDS))
+        assert outcome == GeocodingOutcome(None, clock.now() + timedelta(seconds=upstream_http._RETRY_BACKOFF_SECONDS))
         assert len(responses.calls) == 0
         [record] = caplog.records
         assert record.levelname == "ERROR"
@@ -1045,9 +1079,9 @@ class TestLookupOutcomes:
         [
             ("120", 120),
             ("Thu, 01 Jan 2026 12:05:00 GMT", 300),
-            (None, geocoding_http._RETRY_BACKOFF_SECONDS),
-            ("soon", geocoding_http._RETRY_BACKOFF_SECONDS),
-            ("999999999", geocoding_http._MAX_RETRY_AFTER_SECONDS),
+            (None, upstream_http._RETRY_BACKOFF_SECONDS),
+            ("soon", upstream_http._RETRY_BACKOFF_SECONDS),
+            ("999999999", upstream_http._MAX_RETRY_AFTER_SECONDS),
             ("Thu, 01 Jan 2026 11:00:00 GMT", 0),
         ],
         ids=["delta-seconds", "http-date", "absent", "unreadable", "clamped", "past"],
@@ -1098,14 +1132,14 @@ class TestLookupOutcomes:
         assert "StateBackendUnavailableError" in warnings[0].getMessage()
 
     @responses.activate
-    @pytest.mark.parametrize("status", [500, 502, 504])
-    def test_a_server_error_says_when_to_retry_without_holding_back_the_others(self, backend, clock, status):
+    @pytest.mark.parametrize("status", [408, 500, 502, 504])
+    def test_a_server_error_or_timeout_says_when_to_retry_without_holding_back_the_others(self, backend, clock, status):
         responses.add(responses.GET, URL, status=status, json={})
         responses.add(responses.GET, URL, json=PORTUGAL)
 
         outcome = backend.lookup(38.7, -9.1, max_wait_seconds=0)
 
-        assert outcome == GeocodingOutcome(None, self._after(clock, geocoding_http._RETRY_BACKOFF_SECONDS))
+        assert outcome == GeocodingOutcome(None, self._after(clock, upstream_http._RETRY_BACKOFF_SECONDS))
         assert backend.lookup(38.7, -9.1, max_wait_seconds=0).place == GeocodedPlace(country="Portugal")
 
     @responses.activate
@@ -1117,7 +1151,29 @@ class TestLookupOutcomes:
 
         outcome = backend.lookup(38.7, -9.1, max_wait_seconds=0)
 
-        assert outcome == GeocodingOutcome(None, self._after(clock, geocoding_http._RETRY_BACKOFF_SECONDS))
+        assert outcome == GeocodingOutcome(None, self._after(clock, upstream_http._RETRY_BACKOFF_SECONDS))
+
+    @responses.activate
+    def test_an_answer_the_deadline_cut_off_before_its_body_says_when_to_retry(self, backend, clock, monkeypatch):
+        """The watchdog ends the read, and a body of no known length then looks complete, and empty."""
+        ticks = itertools.count(1000, upstream_http._DEADLINE_SECONDS + 1)
+        monkeypatch.setattr("jasil.backends._upstream_http.time.monotonic", lambda: next(ticks))
+        responses.add(responses.GET, URL, body=b"")
+
+        outcome = backend.lookup(38.7, -9.1, max_wait_seconds=0)
+
+        assert outcome == GeocodingOutcome(None, self._after(clock, upstream_http._RETRY_BACKOFF_SECONDS))
+
+    @responses.activate
+    @pytest.mark.parametrize("status", [300, 302, 304, 307])
+    def test_the_body_of_a_redirect_is_not_an_answer(self, backend, status, caplog):
+        responses.add(responses.GET, URL, status=status, json=PORTUGAL, headers={"Location": "https://10.0.0.1/"})
+
+        with caplog.at_level("ERROR"):
+            assert backend.lookup(38.7, -9.1, max_wait_seconds=0) == GeocodingOutcome(None, None)
+
+        assert f"HTTP {status}" in caplog.text
+        assert len(responses.calls) == 1
 
     @responses.activate
     @pytest.mark.parametrize("status", [400, 401, 403, 404])
@@ -1141,11 +1197,11 @@ class TestLookupOutcomes:
     @responses.activate
     def test_a_transfer_past_the_deadline_says_when_to_retry(self, backend, clock, monkeypatch):
         ticks = itertools.count(1000, 10)  # every read of the clock is ten seconds after the last
-        monkeypatch.setattr("jasil.backends.geocoding_http.time.monotonic", lambda: next(ticks))
+        monkeypatch.setattr("jasil.backends._upstream_http.time.monotonic", lambda: next(ticks))
         responses.add(
             responses.GET, URL, json={"address": {"country": "Portugal", "note": "P" * (_MAX_RESPONSE_BYTES // 2)}}
         )
 
         outcome = backend.lookup(38.7, -9.1, max_wait_seconds=0)
 
-        assert outcome == GeocodingOutcome(None, self._after(clock, geocoding_http._RETRY_BACKOFF_SECONDS))
+        assert outcome == GeocodingOutcome(None, self._after(clock, upstream_http._RETRY_BACKOFF_SECONDS))

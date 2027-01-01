@@ -12,7 +12,7 @@ Where this skill and either disagree, they win.
 
 - A pure port (`providers`, `events`, `profile`, `capabilities`, `settings`, ...) never imports a backend, `container`, `jobs` or `event_log`; only the composition root selects a backend.
 - A backend's third-party dependency is imported lazily, so an unselected extra is never loaded and `import jasil` stays dependency-light.
-- If a contract blocks you, the design is wrong; do not edit the contract or add `ignore_imports` to pass.
+- If a contract blocks you, the design is wrong; do not edit the contract or add `ignored_imports` to pass.
 - `jasil._core` is a leaf and private; the substrate reaches the jobs layer only through `jasil.publisher`.
 - Never import a host application (`core`, `endurain`); JASIL takes everything from settings, providers and the host's sessionmaker.
 - A new public name goes in `jasil/__init__.py` or a listed module, in the `docs/api-stability.md` table, in the docs page that explains it and in `CHANGELOG.md`.

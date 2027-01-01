@@ -6,6 +6,35 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 What counts as a breaking change — and what does not — is defined in [API stability](docs/api-stability.md). In short: the `jasil` namespace, the capability provider protocols, the event envelope, the capability URI schemes, and the database schema of JASIL's own tables are covered by SemVer; anything under `jasil._core`, log message text, and the wording of error messages are not.
 
+## [0.34.0] - 2027-01-01
+
+This release adds hourly weather, from Open-Meteo, Visual Crossing or OpenWeather, and fixes faults in reverse geocoding that lost lookups for good or stopped the application from starting. Nothing existing is removed, and there is no migration to run.
+
+### Added
+
+- **`Platform.weather`**, a `jasil.providers.WeatherProvider`. `lookup(latitude, longitude, start, end, *, max_wait_seconds, reservation_key=None)` returns a `WeatherOutcome`: an `HourlyWeather` for each hour that overlaps the span, the service that answered, or when to ask again. It is off until `weather.uri` is set, and a bad setting disables it and logs why, as for geocoding. A lookup covers at most `MAX_WEATHER_SPAN`, 12 hours. See [WeatherProvider](docs/providers-and-backends.md#weatherprovider).
+- **`jasil.settings.WeatherSettings`** and **`JasilSettings.weather`**, with the `open-meteo://`, `open-meteo+http://`, `visual-crossing://` and `openweather://` schemes. `daily_limit` caps the requests of a UTC day across the deployment, 1,000 unless you change it. See [Configuration](docs/configuration.md#weathersettings).
+- **`RuntimeSources.weather`**, to follow weather settings edited at runtime, and **`jasil.deps.get_weather`**.
+- **The `weather` extra**, with the same packages as `geocoding`. `all` already has them.
+
+The services require you to credit them where you show their data, and each lookup gives them a place and a time: see the [integration checklist](docs/security/integration-checklist.md#outbound-egress) before turning weather on.
+
+### Changed
+
+- **Higher minimum dependency versions for four extras**: `boto3>=1.45.8` (`s3`), `psycopg[binary]>=3.3.11` (`postgres`), `apscheduler>=3.11.4` (`jobs`) and `fastapi>=0.168.5` (`fastapi`); `all` follows.
+- Refreshed the locked dependency graph, in all extras and groups, to the newest releases allowed by the supply-chain cooldown, and raised the changed direct minimums to their locked versions. Every pinned GitHub Action, and the uv that builds the release (0.14.0), was already on its newest release.
+
+### Fixed
+
+- **A `geocoding.user_agent` that cannot be sent disables geocoding and logs why.** With a line break, a character outside Latin-1 (such as an en dash) or a leading space, every lookup failed before it left and was a final answer of no place, while the startup log said geocoding was enabled. Any other text is still sent as it is.
+- **A geocoding setting of the wrong type disables geocoding and logs which**, instead of failing `build_platform` with a `TypeError` or `AttributeError`: for example a `rate_limit` read from the environment as text, `geocoding=None`, or a `network.ssrf_allowed_hosts` that is `None` or holds an entry that is not text. That includes some values that used to work: a `network.ssrf_allowed_hosts` that is one string or a generator instead of a tuple, a `user_agent` of `None`, which sent the HTTP library's own (leave the field out for JASIL's default), a `user_agent` of `bytes`, and a `rate_limit` that is neither an `int` nor a `float`, such as a `Fraction`. A `rate_limit` of NaN, which used to turn throttling off, disables geocoding too.
+- **A geocoding request the server answers with 408 (request timeout) is worth repeating**: `lookup` returns a `retry_at` 60 seconds ahead, as for any other timeout, where it used to be a final answer of no place.
+- **A geocoding request cut off by the 30-second deadline is always worth repeating.** When the server had declared no length for its answer, or never finished its headers, the cut looked like an empty answer, and `lookup` returned a final answer of no place instead of a `retry_at`.
+- **Geocoding configured without the `geocoding` extra is disabled, and the log names the extra.** The startup log used to say it was enabled, and every lookup then failed.
+- **The body of a redirect is no longer read as a geocoding answer.** A redirect was never followed, but one with a body in the right shape gave a place. It is now final, as documented, and logged with its status.
+- **The body of a redirect from a geocoding server is no longer downloaded.** It was read whole into memory, past the 1 MiB cap on an answer, so a hostile or compromised server could exhaust a worker's memory.
+- **A callable in `RuntimeSources` that is false is followed**, such as a cache that is empty when the platform is built. Mail and geocoding used the static settings instead.
+
 ## [0.33.0] - 2026-12-23
 
 This release makes JASIL work with any reverse geocoding server that speaks the Nominatim, Photon or Pelias API, gives MySQL and MariaDB a coordination lock, and fixes failures that went unreported or appeared only when two calls overlapped, in audit, jobs, events and storage.

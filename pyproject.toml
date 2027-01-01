@@ -1,6 +1,6 @@
 [project]
 name = "jasil"
-version = "0.33.0"
+version = "0.34.0"
 description = "Just Another Substrate & Infrastructure Library"
 authors = [{name = "João Vitória Silva", email = "joao@endurain.com"}]
 license = {text = "MIT"}
@@ -45,25 +45,30 @@ redis = [
 ]
 # S3-compatible object storage backend.
 s3 = [
-    "boto3>=1.45.0",
+    "boto3>=1.45.8",
 ]
 # PostgreSQL advisory locks. JASIL never creates the engine (the host owns it);
 # this extra exists so a host can pull a driver from the same declaration.
 postgres = [
-    "psycopg[binary]>=3.3.10",
+    "psycopg[binary]>=3.3.11",
 ]
 # Durable jobs: the outbox relay and lease-expiry schedules.
 jobs = [
-    "apscheduler>=3.11.3",
+    "apscheduler>=3.11.4",
 ]
 # FastAPI `Depends` helpers exposing the platform providers to routes.
 fastapi = [
-    "fastapi>=0.168.1",
+    "fastapi>=0.168.5",
 ]
 # HTTP reverse-geocoding backend (nominatim / photon / pelias).
 # urllib3 >= 2.6.0 decompresses a streamed body chunk by chunk (CVE-2025-66471), which the 1 MiB
 # response cap relies on; requests alone accepts older releases.
 geocoding = [
+    "requests>=2.34.2",
+    "urllib3>=2.8.1",
+]
+# HTTP weather backend (open-meteo / visual-crossing / openweather). The same client as geocoding, for the same reasons.
+weather = [
     "requests>=2.34.2",
     "urllib3>=2.8.1",
 ]
@@ -79,10 +84,10 @@ audit = [
 # Convenience: every optional backend at once.
 all = [
     "redis>=8.2.1",
-    "boto3>=1.45.0",
-    "psycopg[binary]>=3.3.10",
-    "apscheduler>=3.11.3",
-    "fastapi>=0.168.1",
+    "boto3>=1.45.8",
+    "psycopg[binary]>=3.3.11",
+    "apscheduler>=3.11.4",
+    "fastapi>=0.168.5",
     "requests>=2.34.2",
     "urllib3>=2.8.1",
     "alembic>=1.20.1",
@@ -91,18 +96,18 @@ all = [
 
 [dependency-groups]
 typecheck = [
-    "mypy>=2.4.1",
-    "ty>=1.4.0",
+    "mypy>=2.5.0",
+    "ty>=1.5.0",
     "types-requests>=2.33.0.20261030",
-    "boto3-stubs[s3]>=1.44.23",
+    "boto3-stubs[s3]>=1.45.8",
 ]
 lint = [
-    "ruff>=0.17.7",
-    "import-linter>=2.17",
+    "ruff>=0.17.8",
+    "import-linter>=2.18",
 ]
 test = [
-    "faker>=40.69.0",
-    "hypothesis>=6.174.1",
+    "faker>=40.83.0",
+    "hypothesis>=6.179.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
@@ -111,15 +116,15 @@ test = [
     # Earlier fakeredis releases do not implement XREADGROUP well enough for
     # the Redis Streams bus suite.
     "redis>=8.2.1",
-    "fakeredis[lua]>=2.41.0",
+    "fakeredis[lua]>=2.42.0",
     # The remaining backends and integrations are all exercised by the suite.
-    "boto3>=1.45.0",
-    "apscheduler>=3.11.3",
-    "fastapi>=0.168.1",
+    "boto3>=1.45.8",
+    "apscheduler>=3.11.4",
+    "fastapi>=0.168.5",
     "requests>=2.34.2",
     "responses>=0.26.3",
     # The database-outage tests wrap real psycopg errors, and refuse connections through its dialect.
-    "psycopg[binary]>=3.3.10",
+    "psycopg[binary]>=3.3.11",
     # The migrations suite drives the packaged Alembic revisions.
     "alembic>=1.20.1",
     # The audit checkpoint tests sign and verify with Ed25519.
@@ -129,7 +134,7 @@ test = [
 # in-memory SQLite (built into Python) and needs neither; set
 # JASIL_TEST_DATABASE_URL to run the suite against another backend.
 test-db = [
-    "psycopg[binary]>=3.3.10",
+    "psycopg[binary]>=3.3.11",
     "pymysql>=1.2.4",
 ]
 dev = [
@@ -138,7 +143,7 @@ dev = [
     {include-group = "typecheck"},
 ]
 docs = [
-    "mkdocs-material>=9.8.2",
+    "mkdocs-material>=9.8.3",
     "mkdocstrings[python]>=1.0.8",
 ]
 # The tools the publish and audit workflows run, each in an environment of its own. The lockfile pins them with
@@ -389,7 +394,7 @@ forbidden_modules = ["jasil.backends"]
 # ``jasil.runtime`` names ``Platform`` only in a TYPE_CHECKING block, so no
 # runtime dependency on the composition root (or the backends it selects)
 # exists. Every indirect violation below routes through this one edge.
-ignore_imports = ["jasil.runtime -> jasil.container"]
+ignored_imports = ["jasil.runtime -> jasil.container"]
 
 # The substrate reaches the durable-jobs layer through the publisher facade
 # only, so a deployment that never enables the outbox never loads it.
@@ -412,7 +417,7 @@ source_modules = [
     "jasil.subscribers",
 ]
 forbidden_modules = ["jasil.jobs"]
-ignore_imports = ["jasil.runtime -> jasil.container"]
+ignored_imports = ["jasil.runtime -> jasil.container"]
 
 # The vendored helpers are leaf utilities: they may be imported by anything but
 # must not reach back up into the substrate, or they stop being safely reusable.

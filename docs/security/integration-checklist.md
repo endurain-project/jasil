@@ -68,6 +68,17 @@ through.
 
 - [ ] Leave reverse geocoding unconfigured unless you need it. Unset means the
       capability is a no-op backend and no outbound call is ever made.
+- [ ] Leave weather unconfigured unless you need it, for the same reason. Each lookup
+      gives a third party a place **and** a time, so round the coordinates first, and
+      say so in your privacy notice.
+- [ ] Show the credit the weather service asks for beside its data, wherever you show it.
+      Open-Meteo and OpenWeather require one, and Visual Crossing does on most of its plans;
+      `WeatherOutcome.source` says whose data it is, and
+      [The services](../providers-and-backends.md#the-services) what to show.
+- [ ] If others install your software, do not offer `visual-crossing://` without a key:
+      its terms forbid that without written approval.
+- [ ] Keep `weather.daily_limit` within what you are willing to pay for, on `redis://`
+      state if more than one process asks.
 - [ ] If you allow-list for a self-hosted instance, prefer a **CIDR** over a
       hostname. A hostname entry exempts every address that name resolves to,
       including a cloud metadata endpoint.
@@ -196,8 +207,11 @@ through.
       Route the `jasil.*` loggers wherever your application logs go.
 - [ ] Do not run production at `DEBUG`. The debug lines name every event
       published and every job batch claimed, and at `DEBUG` the `urllib3` logger
-      writes each geocoding request line, with the coordinates and any
-      credential sent in the query string.
+      writes each geocoding and weather request line, with the coordinates, the
+      times and any credential sent in the query string.
+- [ ] The weather key is always in the URL, because the services take it nowhere else. If
+      an egress proxy or gateway of yours logs URLs, redact it there, and use a key made
+      for this alone.
 - [ ] Give `GeocodingCredential` `placement="header"` where the service takes the
       key in a header, so it never becomes part of a URL.
 - [ ] Log wording, levels and structured fields are not covered by SemVer. Re-check

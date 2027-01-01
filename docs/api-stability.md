@@ -19,7 +19,7 @@ modules:
 
 | Module | Surface |
 |---|---|
-| `jasil.providers` | The capability protocols and their method signatures, the value types they exchange (`GeocodedPlace`, `GeocodingOutcome`, `MailMessage`, `SlotReservation`, `UploadSession`, ...), `AuditSink` and `AuditSinkConflictError`, `MAX_REALTIME_KEY_LENGTH`, `MAIL_SEND_DEADLINE_SECONDS` (its value may change in a minor release), and `is_storage_unavailable` (which failures each built-in backend reports as transient may change in a minor release). |
+| `jasil.providers` | The capability protocols and their method signatures, the value types they exchange (`GeocodedPlace`, `GeocodingOutcome`, `HourlyWeather`, `WeatherOutcome`, `MailMessage`, `SlotReservation`, `UploadSession`, ...), `WeatherCondition` (the set may grow in a minor release; a member is never renamed or reused), the values of `WeatherOutcome.source` (a minor release may add one; one is never renamed or reused), `MAX_WEATHER_SPAN` (its value may grow in a minor release), `AuditSink` and `AuditSinkConflictError`, `MAX_REALTIME_KEY_LENGTH`, `MAIL_SEND_DEADLINE_SECONDS` (its value may change in a minor release), and `is_storage_unavailable` (which failures each built-in backend reports as transient may change in a minor release). |
 | `jasil.events` | `Event`, `new_event`, `META_REQUEST_ID`, `META_SCOPE`, `INITIAL_SCHEMA_VERSION`, `MAX_EVENT_ID_LENGTH`, `MAX_EVENT_TYPE_LENGTH`, `MAX_SOURCE_LENGTH`. |
 | `jasil.event_versioning` | `VersionedPayload`, `parse_payload`, `UnsupportedEventVersionError`. |
 | `jasil.profile` | `DeploymentProfile`, `JobWorkerMode`, `parse_profile`, `parse_job_worker_mode`, `classify_state_uri` with its `StateBackendKind`, `DeploymentTopology` (`multi_process`, `multi_node`, `multi_process_causes`) and `resolve_topology`. |
@@ -34,7 +34,7 @@ modules:
 | `jasil.admin` | `get_jobs_summary`, `get_event_log_summary`, `get_workers_summary`, `get_worker`, `get_job`, `get_event_jobs`, `get_worker_attempts`, `list_jobs`, `list_events`, `list_attempts`, `replay_dead_letter_job` and `replay_dead_letter_jobs` (including their `db` contract: given the caller's session, they join that transaction and never commit it), and the filter and response schemas re-exported alongside them. A cursor is opaque: its contents may change in any release. |
 | `jasil.publisher` | `publish`, `publish_committing`, `publish_many_committing`, `publish_on_commit`, `publish_many_on_commit`. |
 | `jasil.subscribers` | `best_effort`. |
-| `jasil.deps` | `get_platform`, `get_state`, `get_storage`, `get_events`, `get_lock`, `get_clock`, `get_mail`, `get_realtime`, `get_geocoding`, and the order they resolve a platform in. |
+| `jasil.deps` | `get_platform`, `get_state`, `get_storage`, `get_events`, `get_lock`, `get_clock`, `get_mail`, `get_realtime`, `get_geocoding`, `get_weather`, and the order they resolve a platform in. |
 | `jasil.jobs.service` | `start_job_worker`, `run_job_worker` (including its `on_tick` contract: called on the loop's own thread before each batch and each job, never by the heartbeat or while a handler runs, also while the database is unreachable; an `Exception` it raises never ends the worker or fails a job), `stop_job_worker`, `schedule_job_maintenance`, `build_runner`. |
 | `jasil.retention` | `prune_expired_records`, `schedule_retention_maintenance`, `configure_retention_source`, `RecordRetention`. |
 | `jasil.local_pool` | `BoundedPool` (its constructor, `name`, `has_capacity`, `require_capacity`, `submit`, `submit_waiting`, `submit_if_running`, `shutdown`, the bound counting running and queued jobs together, the submitter's context with `prepare_context` applied, and an escaped exception logged rather than raised) and `PoolFullError`. |
@@ -155,8 +155,10 @@ wiring and tests:
 - The limit constants and helpers a public module imports from `jasil._core`:
   `MAX_AUDIT_*`, `MAX_JOB_BATCH_SIZE`, `MAX_PARTITION_DAYS_AHEAD` and
   `MAX_RETENTION_DAYS` in `jasil.settings`, `MAX_DASHBOARD_*` and `check_limit` in
-  `jasil.admin`, `MAX_KEY_LENGTH` in `jasil.providers`, and `SMTP_PORTS`,
-  `credential_rejection_reason` and `resolve_reverse_endpoint` in `jasil.container`.
+  `jasil.admin`, `MAX_KEY_LENGTH` and `MAX_SPAN` in `jasil.providers`, and
+  `SMTP_PORTS`, `credential_rejection_reason`, `user_agent_rejection_reason`,
+  `credential_value_rejection_reason`, `resolve_reverse_endpoint` and `resolve_endpoints` in
+  `jasil.container`.
   Their values are described in the configuration page; the names are not covered.
 - `jasil.testing.DEFAULT_NOW`, `jasil.jobs.registry.normalize_queue_selector` and
   `JobHandler`, and the `profile`, `web_workers` and `job_worker_mode` fields of

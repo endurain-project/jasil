@@ -29,6 +29,7 @@ from jasil.providers import (
     RealtimeProvider,
     StateProvider,
     StorageProvider,
+    WeatherProvider,
 )
 
 
@@ -79,6 +80,11 @@ def get_clock(request: Request) -> ClockProvider:
 def get_geocoding(request: Request) -> GeocodingProvider:
     """Return the reverse-geocoding provider."""
     return get_platform(request).geocoding
+
+
+def get_weather(request: Request) -> WeatherProvider:
+    """Return the weather provider."""
+    return get_platform(request).weather
 
 
 def get_mail(request: Request) -> MailProvider:

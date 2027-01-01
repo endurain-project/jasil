@@ -1,7 +1,7 @@
 """Startup capability report and deployment-consistency checks.
 
 Renders how each infrastructure capability (state, storage, events, realtime, lock,
-mail, geocoding, isolation, clock)
+mail, geocoding, weather, isolation, clock)
 is wired for a human-readable startup log, and detects fatal inconsistencies — a
 deployment that *requires* a shared backend but resolves one to a process- or
 node-local implementation.
@@ -104,7 +104,8 @@ class CapabilityRow:
     """One line of the capability report.
 
     Attributes:
-        name: Capability name (state / storage / events / realtime / lock / mail / geocoding / isolation / clock).
+        name: Capability name (state / storage / events / realtime / lock / mail / geocoding / weather / isolation /
+            clock).
         backend: The resolved backend (e.g. ``memory``, ``local``, ``system``).
         source: Where the value came from (setting name or ``profile default``).
     """
@@ -167,17 +168,28 @@ def _mail_backend_of(uri: str | None, *, secure: bool) -> str:
     return f"{scheme} (cleartext)" if scheme == "smtp" and not secure else scheme
 
 
-def _geocoding_backend_of(uri: str | None) -> str:
-    """Name the geocoding backend for the report without ever echoing the value."""
+def _service_backend_of(uri: object) -> str:
+    """Name the service a geocoding or weather URI selects, without ever echoing the value, which may be of any type."""
     if not uri:
         return "disabled"
+    if not isinstance(uri, str):
+        return "invalid"
     scheme, separator, _ = uri.partition("://")
-    return scheme.lower() if separator and scheme.replace("+", "").isalnum() else "invalid"
+    return scheme.lower() if separator and scheme.replace("+", "").replace("-", "").isalnum() else "invalid"
 
 
 def _source_of(configured: str | None, label: str) -> str:
     """Name what supplied a capability URI: the host's setting, or the profile."""
     return label if configured else _PROFILE_DEFAULT
+
+
+def _service_row(name: str, section: object, *, sourced: bool) -> CapabilityRow:
+    """Report geocoding or weather. Its settings may be of any type, since a bad one disables it and no more."""
+    if sourced:
+        return CapabilityRow(name, "runtime", "runtime source")
+    if not hasattr(section, "uri"):
+        return CapabilityRow(name, "invalid", name)
+    return CapabilityRow(name, _service_backend_of(section.uri), f"{name}.uri" if section.uri else "not configured")
 
 
 def build_capability_report(settings: JasilSettings, sources: RuntimeSources | None = None) -> CapabilityReport:
@@ -201,20 +213,11 @@ def build_capability_report(settings: JasilSettings, sources: RuntimeSources | N
     sources = sources if sources is not None else RuntimeSources()
     mail_row = (
         CapabilityRow("mail", "runtime", "runtime source")
-        if sources.mail
+        if sources.mail is not None
         else CapabilityRow(
             "mail",
             _mail_backend_of(settings.mail.uri, secure=settings.mail.secure),
             "mail.uri" if settings.mail.uri else "not configured",
-        )
-    )
-    geocoding_row = (
-        CapabilityRow("geocoding", "runtime", "runtime source")
-        if sources.geocoding
-        else CapabilityRow(
-            "geocoding",
-            _geocoding_backend_of(settings.geocoding.uri),
-            "geocoding.uri" if settings.geocoding.uri else "not configured",
         )
     )
     rows = (
@@ -236,7 +239,8 @@ def build_capability_report(settings: JasilSettings, sources: RuntimeSources | N
         ),
         CapabilityRow("lock", _scheme_of(settings.resolved_lock_uri), _source_of(settings.lock_uri, "lock_uri")),
         mail_row,
-        geocoding_row,
+        _service_row("geocoding", settings.geocoding, sourced=sources.geocoding is not None),
+        _service_row("weather", settings.weather, sourced=sources.weather is not None),
         CapabilityRow(
             "isolation",
             _scheme_of(settings.resolved_isolation_uri),

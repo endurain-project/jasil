@@ -18,8 +18,8 @@ it once at startup::
 Every component reads the installed settings through :func:`get_settings`.
 
 **Shape.** Configuration is grouped by concern — :class:`JobSettings`,
-:class:`EventLogSettings`, :class:`AuditSettings`, :class:`GeocodingSettings`, :class:`MailSettings`,
-:class:`NetworkSettings`, :class:`StorageSettings`, :class:`IsolationSettings` —
+:class:`EventLogSettings`, :class:`AuditSettings`, :class:`GeocodingSettings`, :class:`WeatherSettings`,
+:class:`MailSettings`, :class:`NetworkSettings`, :class:`StorageSettings`, :class:`IsolationSettings` —
 rather than one flat list, so a host enabling durable jobs reads one small class.
 Only the values describing the *deployment shape* sit at the top level.
 
@@ -63,6 +63,7 @@ __all__ = [
     "NetworkSettings",
     "RuntimeSources",
     "StorageSettings",
+    "WeatherSettings",
     "configure",
     "get_settings",
     "is_configured",
@@ -363,13 +364,47 @@ class GeocodingSettings:
         credential: The :class:`GeocodingCredential` the upstream requires, or ``None``. One that cannot be used, or
             is combined with a cleartext ``+http`` scheme, disables geocoding, which is logged.
         user_agent: ``User-Agent`` sent upstream. Nominatim's usage policy
-            requires an identifying value, so hosts should set their own.
+            requires an identifying value, so hosts should set their own. One that cannot be sent disables
+            geocoding, which is logged.
     """
 
     uri: str | None = field(default=None, repr=False)
     rate_limit: float = 1.0
     credential: GeocodingCredential | None = None
     user_agent: str = "jasil (ReverseGeocoding)"
+
+
+@dataclass(frozen=True)
+class WeatherSettings:
+    """Weather backend configuration.
+
+    Attributes:
+        uri: ``open-meteo://`` for the hosted Open-Meteo, ``open-meteo://host[:port][/path]`` for one of your own
+            (HTTPS), or ``open-meteo+http://host...`` (cleartext, for one on a private network), or
+            ``visual-crossing://`` or ``openweather://``, which take no other host. The path is what comes
+            before ``/v1``, in ASCII letters, digits, ``-``, ``.``, ``_`` and ``~``. No userinfo, query or fragment.
+            A host of your own passes SSRF validation (see :class:`NetworkSettings`). Unset disables the capability;
+            so does any value that cannot be used, which is logged. Weather never fails the platform build.
+        api_key: The service's key, or ``None``. OpenWeather needs one, and so does Open-Meteo's customer host when
+            ``uri`` names it. Every service takes it in the query string. Printable ASCII with no space around it.
+            One that cannot be used, or is combined with a cleartext ``+http`` scheme, disables weather, which is
+            logged.
+        rate_limit: Maximum requests per second to the service, shared by every process on the platform's state,
+            as in :class:`GeocodingSettings`; ``<= 0`` disables throttling, and a rate below one request a day
+            disables weather.
+        daily_limit: Most requests per UTC day, counted in the platform's state and so shared in the same way; a
+            lookup past it is deferred to the next UTC midnight. On ``memory://`` a restart starts the count
+            again. ``0`` means no limit, and a negative value disables weather. It counts requests, not what a
+            service bills: Visual Crossing counts each past hour returned. OpenWeather bills for
+            more than 1,000 a day.
+        user_agent: ``User-Agent`` sent upstream. One that cannot be sent disables weather, which is logged.
+    """
+
+    uri: str | None = field(default=None, repr=False)
+    api_key: str | None = field(default=None, repr=False)
+    rate_limit: float = 1.0
+    daily_limit: int = 1000
+    user_agent: str = "jasil (Weather)"
 
 
 @dataclass(frozen=True)
@@ -533,6 +568,7 @@ class JasilSettings:
         network: Outbound-egress configuration.
         storage: Settings of the ``local://`` storage backend.
         isolation: Isolated-execution backend configuration.
+        weather: Weather backend configuration.
     """
 
     profile: DeploymentProfile = DeploymentProfile.LOCAL
@@ -556,6 +592,7 @@ class JasilSettings:
     network: NetworkSettings = field(default_factory=NetworkSettings)
     storage: StorageSettings = field(default_factory=StorageSettings)
     isolation: IsolationSettings = field(default_factory=IsolationSettings)
+    weather: WeatherSettings = field(default_factory=WeatherSettings)
 
     def __post_init__(self) -> None:
         """Take ``profile`` and ``job_worker_mode`` as their names too, the way the parsers read them.
@@ -625,22 +662,24 @@ class RuntimeSources:
     """Callables returning the current settings of capabilities the host edits at runtime.
 
     Passed to :func:`jasil.container.build_platform`. For a capability with a
-    source, :attr:`JasilSettings.mail` / :attr:`JasilSettings.geocoding` are
-    **ignored**: the platform asks the source instead and rebuilds the backend
+    source, :attr:`JasilSettings.mail` / :attr:`JasilSettings.geocoding` /
+    :attr:`JasilSettings.weather` are **ignored**: the platform asks the source instead and rebuilds the backend
     when the returned settings change.
 
     Each callable is invoked on every use of the provider (every ``send``, every
-    ``reverse``), outside any lock, and may raise. Making that cheap — a
+    ``reverse``, every ``lookup``), outside any lock, and may raise. Making that cheap — a
     process-local cache, a version stamp — is the host's job; JASIL has no
     refresh interval.
 
     Attributes:
         mail: Returns the current :class:`MailSettings`.
         geocoding: Returns the current :class:`GeocodingSettings`.
+        weather: Returns the current :class:`WeatherSettings`.
     """
 
     mail: Callable[[], MailSettings] | None = None
     geocoding: Callable[[], GeocodingSettings] | None = None
+    weather: Callable[[], WeatherSettings] | None = None
 
 
 def configure(settings: JasilSettings) -> None:

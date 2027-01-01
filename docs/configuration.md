@@ -56,6 +56,7 @@ fields.
 | `storage` | `StorageSettings()` | Options of the `local://` storage backend. |
 | `mail` | `MailSettings()` | Outbound mail backend. |
 | `network` | `NetworkSettings()` | Outbound egress. |
+| `weather` | `WeatherSettings()` | [Weather](providers-and-backends.md#weatherprovider) backend. |
 | `isolation` | `IsolationSettings()` | [Isolated execution](providers-and-backends.md#isolationprovider). |
 
 ### `JobSettings`
@@ -119,7 +120,7 @@ sink.
 | `uri` | `None` | `nominatim://host[:port][/path]`, `photon://…` or `pelias://…` (HTTPS), or `nominatim+http://…`, `photon+http://…` or `pelias+http://…` (cleartext, for a self-hosted instance on a private network: refused for a host that resolves to any public address, and a private host must also be listed in `network.ssrf_allowed_hosts`). The scheme names the API the server speaks, not the vendor. The path is what comes before `/reverse`, which JASIL appends: ASCII letters, digits and `-._~`, with no `.` or `..` segment. No userinfo, query or fragment. The host is SSRF-checked. Unset disables the capability; so does any value that cannot be used, which is logged. |
 | `rate_limit` | `1.0` | Maximum requests per second to the upstream, for every process sharing the platform's state: with Redis state the whole deployment, with `memory://` the one process. Set it to the provider's limit (Nominatim's public instance allows one request a second). `<= 0` disables throttling; a rate below one request a day disables geocoding, logged. See [One rate limit for the whole deployment](providers-and-backends.md#one-rate-limit-for-the-whole-deployment). |
 | `credential` | `None` | The [`GeocodingCredential`](#geocodingcredential) the server requires. One that cannot be used disables geocoding, logged. |
-| `user_agent` | `"jasil (ReverseGeocoding)"` | Nominatim's usage policy requires an identifying value — set your own. |
+| `user_agent` | `"jasil (ReverseGeocoding)"` | Nominatim's usage policy requires an identifying value — set your own. A line break, a character outside Latin-1 or a leading space cannot be sent, and disables geocoding, logged. |
 
 ### `GeocodingCredential`
 
@@ -132,6 +133,24 @@ sink.
 A credential is never sent in cleartext: with a `+http` scheme it disables geocoding, so a
 self-hosted server that requires a key needs TLS, on a private network too.
 See [Servers that need a key or a path](providers-and-backends.md#servers-that-need-a-key-or-a-path) for examples.
+
+### `WeatherSettings`
+
+| Field | Default | Meaning |
+|---|---|---|
+| `uri` | `None` | The service and, for Open-Meteo, optionally a host of your own; see the table below. Unset disables the capability; so does any value that cannot be used, which is logged. |
+| `api_key` | `None` | The service's key. Printable ASCII with no space around it; an empty string is refused, so pass `None` for no key. Visual Crossing works without one, but not for software that others install: see [The services](providers-and-backends.md#the-services). One that cannot be used, or is combined with `open-meteo+http://`, disables weather, logged. Not shown in `repr`. |
+| `rate_limit` | `1.0` | Maximum requests per second to the service, shared like [`geocoding.rate_limit`](#geocodingsettings). `<= 0` disables throttling; a rate below one request a day disables weather, logged. |
+| `daily_limit` | `1000` | Most requests per UTC day, shared in the same way. A lookup past it is deferred to the next UTC midnight. `0` means no limit; a negative value disables weather, logged. Visual Crossing bills by the hour returned, not by the request, so its free plan needs a lower one. OpenWeather bills for more than 1,000 a day. See [A limit on the day's requests](providers-and-backends.md#a-limit-on-the-days-requests). |
+| `user_agent` | `"jasil (Weather)"` | Sent with every request. Set your own. A line break, a character outside Latin-1 or a leading space cannot be sent, and disables weather, logged. |
+
+| `uri` | Service |
+|---|---|
+| `open-meteo://` | Open-Meteo's hosted service. With an `api_key` JASIL uses its customer hosts. Naming `customer-api.open-meteo.com` without a key disables weather, logged. Its other hosts, such as the archive's, cannot be named. |
+| `open-meteo://host[:port][/path]` | An Open-Meteo server of your own, over HTTPS. The path is what comes before `/v1`, under the same rules as in `geocoding.uri`. The host is SSRF-checked. |
+| `open-meteo+http://host[:port][/path]` | The same in cleartext, for a private network only: refused for a host that resolves to any public address, and a private host must also be listed in `network.ssrf_allowed_hosts`. |
+| `visual-crossing://` | Visual Crossing. Any other host is refused. |
+| `openweather://` | OpenWeather, through its One Call API 4.0. Needs an `api_key` with the One Call subscription; without a key weather is disabled, logged. Any other host is refused. |
 
 ### `StorageSettings`
 
@@ -210,7 +229,7 @@ Leaving a URI unset falls back to the profile's default:
 
 ## Runtime sources
 
-Everything above is read once, at startup. Mail and geocoding can instead follow
+Everything above is read once, at startup. Mail, geocoding and weather can instead follow
 settings a host's operators edit while it runs (stored in the host's database,
 say), without a restart. The host supplies a callable that returns the current
 settings; JASIL decides when to rebuild the backend, caches it, reports it, and
@@ -223,24 +242,24 @@ from jasil.settings import RuntimeSources
 platform = jasil_container.build_platform(settings, sources=RuntimeSources(mail=load_mail))
 ```
 
-`load_mail` and `load_geocoding` are plain callables returning a `MailSettings` /
-`GeocodingSettings`. A capability with a source ignores `JasilSettings.mail` /
-`.geocoding`; a capability without one is built once from them, exactly as before.
+`load_mail` is a plain callable returning a `MailSettings`; `geocoding=` and `weather=` take
+one returning a `GeocodingSettings` or a `WeatherSettings`. A capability with a source ignores
+`JasilSettings.mail` / `.geocoding` / `.weather`; a capability without one is built once from them, exactly as before.
 
 ### The contract
 
-- **Called on every use** of the provider: every `send`, every `reverse`. There is
+- **Called on every use** of the provider: every `send`, `reverse` and `lookup`. There is
   no refresh interval, so the host owns making the call cheap. A process-local
   cache with a short expiry is the usual shape; a version stamp the host bumps on
   save and checks with one cheap read works too. Each process must notice an
   edit on its own: JASIL has no push invalidation.
 - **Not called by `build_platform`.** The host may not be able to read its store
-  yet (migrations have not run). The first call is the first `send` / `reverse`.
+  yet (migrations have not run). The first call is the first `send`, `reverse` or `lookup`.
 - **May raise.** The failure table below says what happens.
 - Called outside JASIL's lock, from whichever thread is sending.
 
 JASIL compares what the source returns with what the cached backend was built
-from (including the mail `password` and the geocoding credential, which are hidden from `repr` but still
+from (including the mail `password`, the geocoding credential and the weather key, which are hidden from `repr` but still
 compared), and rebuilds only on a difference. The result of a build, backend or
 rejection, is cached, so a bad configuration is logged once per change and not on
 every call. The same bad value arriving again after a different one is logged
@@ -255,6 +274,9 @@ again.
 | The settings are invalid | `send` raises `MailNotConfiguredError` whose message carries the reason (never a setting's value), also logged once. The previous backend and its credentials are **never** reused. | `NullGeocoding`; the reason is logged once, as at startup. |
 | The relay or geocoding host does not resolve (mail `secure=False`, geocoding) | `send` raises a plain `MailError`, retryable. The build is retried after 30 seconds, not remembered as a rejection. | `reverse` returns `None` and `lookup` a `retry_at` 30 seconds ahead; the build is retried after 30 seconds. |
 | The settings are unset (`uri` empty) | As `NullMail`: `send` raises `MailNotConfiguredError`. | As `NullGeocoding`. |
+
+Weather behaves as geocoding's `lookup` does in every row, with `NullWeather` for `NullGeocoding`.
+Only a custom `open-meteo://` host is resolved; the services' own hosts are not.
 
 Both mail errors have no SMTP status, so a durable job retries either one.
 
@@ -281,6 +303,8 @@ which needs the topology.
 
 - A geocoding rebuild creates a new `HttpGeocoding` on the same rate gate in the
   platform's state, so an edit does not reset the rate budget.
+- A weather rebuild likewise keeps the service's rate and daily budgets, unless the edit changes the service or its
+  host. Adding a key to `open-meteo://`, or removing it, does: its customers have a host of their own.
 - A `memory://` mail source gets a fresh, empty outbox on every rebuild.
 - A rebuild happens under a lock, once per change, so concurrent senders wait for
   it. For `secure=False` that includes one DNS lookup.
@@ -291,7 +315,7 @@ which needs the topology.
 State, storage, events, the lock and realtime describe the deployment's shape:
 which processes exist and what they share. Changing one under a running process
 would silently split it from its peers, so they stay static and a change needs a
-deploy. Mail and geocoding are leaves: nothing depends on their identity.
+deploy. Mail, geocoding and weather are leaves: nothing depends on their identity.
 
 ## Host integration
 
