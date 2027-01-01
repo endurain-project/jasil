@@ -168,8 +168,8 @@ def _mail_backend_of(uri: str | None, *, secure: bool) -> str:
     return f"{scheme} (cleartext)" if scheme == "smtp" and not secure else scheme
 
 
-def _service_backend_of(uri: str | None) -> str:
-    """Name the service a geocoding or weather URI selects, without ever echoing the value."""
+def _service_backend_of(uri: object) -> str:
+    """Name the service a geocoding or weather URI selects, without ever echoing the value, which may be of any type."""
     if not uri:
         return "disabled"
     if not isinstance(uri, str):
