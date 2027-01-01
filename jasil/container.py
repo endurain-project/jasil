@@ -26,7 +26,7 @@ import importlib.util
 import logging
 import math
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from types import UnionType
 from urllib.parse import SplitResult, urlsplit
@@ -261,7 +261,9 @@ def build_platform(
     recorder = _build_event_recorder(settings, clock)
     # Built first: it does no I/O beyond a DNS lookup (``secure=False`` only), so a
     # mistyped mail setting fails before any Redis client is connected and left open.
-    mail = _build_runtime_mail(settings, clock, sources.mail) if sources.mail else _build_mail(settings, clock)
+    mail = (
+        _build_runtime_mail(settings, clock, sources.mail) if sources.mail is not None else _build_mail(settings, clock)
+    )
     # No I/O either: the fork server starts on the first isolated call.
     isolation = _build_isolation(settings)
     with redis_clients.track_acquisitions() as shared_redis:
@@ -270,12 +272,12 @@ def build_platform(
             # After the state, which holds their rate gates. Neither raises for a bad setting: it disables itself.
             geocoding = (
                 _build_runtime_geocoding(settings, state, clock, sources.geocoding)
-                if sources.geocoding
+                if sources.geocoding is not None
                 else _build_geocoding(settings, state, clock)
             )
             weather = (
                 _build_runtime_weather(settings, state, clock, sources.weather)
-                if sources.weather
+                if sources.weather is not None
                 else _build_weather(settings, state, clock)
             )
             storage = _build_storage(settings, clock)
@@ -314,7 +316,7 @@ def _check_deployment_consistency(settings: JasilSettings, sources: RuntimeSourc
     deployment that starts happily and diverges across replicas.
     """
     # A sourced capability's static value is not what will be used.
-    checked = replace(settings, mail=MailSettings()) if sources is not None and sources.mail else settings
+    checked = replace(settings, mail=MailSettings()) if sources is not None and sources.mail is not None else settings
     issues = capabilities.check_deployment_consistency(checked)
     if not issues:
         return
@@ -580,7 +582,12 @@ def _can_ask_a_service(settings: JasilSettings, *, extra: str, feature: str) -> 
         extra: The extra that installs the HTTP client for this capability.
         feature: What the log says is disabled.
     """
-    if not _has_types(settings.network, {"ssrf_allowed_hosts": Iterable}, setting="network", feature=feature):
+    if not _has_types(settings.network, {"ssrf_allowed_hosts": Collection}, setting="network", feature=feature):
+        return False
+    allowed_hosts = settings.network.ssrf_allowed_hosts
+    # Text is a collection of text too, of its characters.
+    if isinstance(allowed_hosts, str) or not all(isinstance(entry, str) for entry in allowed_hosts):
+        logger.warning("network.ssrf_allowed_hosts must be a tuple of strings; %s is disabled", feature)
         return False
     if importlib.util.find_spec("requests") is None:
         # Every lookup would fail, each a final answer of nothing.

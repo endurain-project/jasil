@@ -723,7 +723,18 @@ class TestOptionalServicesNeverFailTheBuild:
         assert f"{capability} cannot be a {type(section).__name__}" in caplog.text
         assert SECRET_VALUE not in caplog.text
 
-    @pytest.mark.parametrize("network", [None, settings.NetworkSettings(ssrf_allowed_hosts=None)])
+    @pytest.mark.parametrize(
+        "network",
+        [
+            None,
+            settings.NetworkSettings(ssrf_allowed_hosts=None),
+            settings.NetworkSettings(ssrf_allowed_hosts=(None,)),
+            settings.NetworkSettings(ssrf_allowed_hosts=("10.0.0.0/8", 5)),
+            settings.NetworkSettings(ssrf_allowed_hosts="10.0.0.0/8"),
+            # Read once to check it, it would have nothing left to allow.
+            settings.NetworkSettings(ssrf_allowed_hosts=(host for host in ["10.0.0.0/8"])),
+        ],
+    )
     @pytest.mark.parametrize(
         ("capability", "uri"), [("geocoding", "photon://10.0.0.5"), ("weather", "open-meteo://10.0.0.5")]
     )

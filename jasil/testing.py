@@ -172,7 +172,7 @@ def install_test_platform(
                 state_sources=(capabilities.StateSource(label="realtime_uri", uri="memory://"),),
             ),
         )
-    if not configured.mail.uri and not (sources and sources.mail):
+    if not configured.mail.uri and (sources is None or sources.mail is None):
         # Unconfigured mail would raise on every send; a test wants it recorded.
         recording = replace(configured, mail=replace(configured.mail, uri="memory://", secure=True))
         configured = _prefer_memory(

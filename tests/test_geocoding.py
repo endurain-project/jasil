@@ -16,6 +16,7 @@ intercepts the requests.
 """
 
 import contextlib
+import io
 import itertools
 import math
 import os
@@ -638,6 +639,28 @@ class TestTheResponseBodyIsCapped:
         )
 
         assert backend.reverse(38.7, -9.1) == GeocodedPlace(country="Portugal")
+
+    @responses.activate
+    def test_the_body_of_a_redirect_is_never_read(self, backend):
+        """``requests`` reads it whole, past the cap, to prepare the next request, even one it is told not to send."""
+        reads = []
+
+        class Body(io.BytesIO):
+            def readinto(self, buffer):
+                reads.append(len(buffer))
+                return super().readinto(buffer)
+
+        responses.add(
+            responses.GET,
+            "https://geo.test/reverse",
+            body=io.BufferedReader(Body(b"x" * (_MAX_RESPONSE_BYTES + 1))),
+            status=302,
+            headers={"Location": "https://10.0.0.1/"},
+        )
+
+        assert backend.reverse(38.7, -9.1) is None
+        assert len(responses.calls) == 1
+        assert reads == []
 
 
 class TestTheTransferHasADeadline:

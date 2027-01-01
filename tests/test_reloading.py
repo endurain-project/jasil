@@ -17,6 +17,7 @@ import pytest
 import jasil.container as container
 import jasil.settings as settings
 from jasil import _reloading as reloading
+from jasil._reloading import ReloadingGeocoding, ReloadingMail, ReloadingWeather
 from jasil.backends.geocoding_http import HttpGeocoding, NullGeocoding
 from jasil.backends.mail_memory import MemoryMail, NullMail
 from jasil.backends.mail_smtp import SmtpMail
@@ -552,6 +553,28 @@ class TestBuildPlatform:
 
         assert "runtime source" in caplog.text
         assert source.calls == 0
+
+    def test_a_source_that_is_false_is_still_followed(self, tmp_path, caplog):
+        """A host may pass a cache that is callable and, while it is empty, false."""
+
+        class EmptyCache(Source):
+            def __len__(self):
+                return 0
+
+        sources = RuntimeSources(
+            mail=EmptyCache(GOOD_MAIL), geocoding=EmptyCache(GOOD_GEO), weather=EmptyCache(WeatherSettings())
+        )
+        static = JasilSettings(data_dir=str(tmp_path), web_workers=4, mail=MailSettings(uri="memory://"))
+        shared = replace(static, state_uri="redis://c/0", events_uri="redis://c/1", lock_uri="postgres-advisory://")
+
+        container._check_deployment_consistency(shared, sources)
+        with caplog.at_level(logging.INFO):
+            platform = container.build_platform(JasilSettings(data_dir=str(tmp_path)), sources=sources)
+
+        assert isinstance(platform.mail, ReloadingMail)
+        assert isinstance(platform.geocoding, ReloadingGeocoding)
+        assert isinstance(platform.weather, ReloadingWeather)
+        assert caplog.text.count("runtime source") == 3
 
     def test_close_needs_nothing_from_the_reloading_providers(self, tmp_path):
         platform = container.build_platform(

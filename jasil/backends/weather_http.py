@@ -295,7 +295,9 @@ def _openweather_fallen(record: Mapping[str, Any], code: int | None) -> float | 
     if not fallen:
         return 0.0 if code is not None and code >= _OPENWEATHER_DRY else None
     amounts = [_number(kind.get("1h"), _PRECIPITATION) if isinstance(kind, dict) else None for kind in fallen]
-    return sum(amount for amount in amounts if amount is not None) if None not in amounts else None
+    if None in amounts:
+        return None
+    return _number(sum(amount for amount in amounts if amount is not None), _PRECIPITATION)
 
 
 def _openweather_records(payload: Any, archived: bool) -> dict[int, _Record]:

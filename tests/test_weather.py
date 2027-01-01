@@ -664,6 +664,7 @@ class TestOpenWeather:
         ("following", "precipitation"),
         [
             pytest.param({"rain": {"1h": 1.5}, "snow": {"1h": 0.25}}, 1.75, id="rain-and-snow"),
+            pytest.param({"rain": {"1h": 300}, "snow": {"1h": 300}}, None, id="more-together-than-can-fall"),
             pytest.param({"snow": {"1h": 0.25}}, 0.25, id="snow"),
             pytest.param({"weather": [{"id": 800}]}, 0.0, id="a-dry-record-says-so-by-leaving-both-out"),
             pytest.param({"weather": [{"id": 701}]}, 0.0, id="mist-is-dry"),

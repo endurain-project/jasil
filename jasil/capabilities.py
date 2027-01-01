@@ -213,7 +213,7 @@ def build_capability_report(settings: JasilSettings, sources: RuntimeSources | N
     sources = sources if sources is not None else RuntimeSources()
     mail_row = (
         CapabilityRow("mail", "runtime", "runtime source")
-        if sources.mail
+        if sources.mail is not None
         else CapabilityRow(
             "mail",
             _mail_backend_of(settings.mail.uri, secure=settings.mail.secure),

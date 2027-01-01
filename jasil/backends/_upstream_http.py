@@ -162,6 +162,23 @@ def _watched_adapter() -> Any:
     return _WatchedAdapter
 
 
+def _refuse_redirect(response: "requests.Response", **_: Any) -> None:
+    """Fail a request whose answer is neither a success nor an error, before anything reads its body.
+
+    Not followed, so its body is not the answer. This is a ``requests`` response hook because a check on the returned
+    response comes too late: to prepare the next request, even one that ``allow_redirects=False`` never sends,
+    ``requests`` reads the whole body of a redirect, whatever its size.
+
+    Raises:
+        requests.HTTPError: When the status is 300 or more and ``raise_for_status`` would let it through.
+    """
+    import requests  # already imported: only a request that was sent has a response
+
+    if response.status_code >= 300 and response.ok:
+        response.close()
+        raise requests.HTTPError("redirect refused", response=response)
+
+
 def _failure_detail(error: Exception) -> str:
     """Describe a request failure without echoing its message.
 
@@ -309,15 +326,13 @@ class UpstreamBackend:
                     # A permitted host must not 3xx-pivot the request onto an
                     # internal target (SSRF defense in depth, OWASP A10).
                     allow_redirects=False,
+                    hooks={"response": _refuse_redirect},
                     stream=True,
                 ) as response:
                     if response.status_code in _BACK_OFF_STATUSES:
                         self._log.error("%s via %s failed - HTTP %s", self._label, self._service, response.status_code)
                         return Answer(retry_at=self._back_off(response.headers.get("Retry-After")))
                     response.raise_for_status()
-                    if response.status_code >= 300:
-                        # Not followed, so its body is not the answer; ``raise_for_status`` lets it through.
-                        raise requests.HTTPError("redirect refused", response=response)
                     return Answer(parse(json.loads(self._read_capped(response, deadline))))
         except Exception as error:
             self._log.error("%s via %s failed - %s", self._label, self._service, _failure_detail(error))
